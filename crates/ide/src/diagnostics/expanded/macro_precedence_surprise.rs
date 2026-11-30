@@ -211,6 +211,10 @@ fn operators(parsed: &ParsedExpandedForm<'_>) -> Vec<Operator> {
                         .text_range(),
                 ),
                 ast::Expr::UnaryOpExpr(unary) => (OperatorKind::Unary, unary.op()?.1.text_range()),
+                ast::Expr::CatchExpr(caught) => (
+                    OperatorKind::Unary,
+                    caught.syntax().first_token()?.text_range(),
+                ),
                 _ => return None,
             };
             let sealing_parentheses = expr
@@ -778,6 +782,34 @@ mod tests {
             %%                           ^^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
             %%                                     | 💡 <suppression>
             whole_alternatives(X) when is_map(X); ?CHECKS(X) -> ok.
+            "#,
+        );
+    }
+
+    #[test]
+    fn catch_macro_can_capture_a_following_operation() {
+        check_fix(
+            r#"
+            -module(main).
+            -define(RECOVER(X), catch X).
+            f() -> ?~RECOVER(maybe_fail()) + 1.
+            %%     ^^^^^^^^^^^^^^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                           | 💡 Add parens to macro call
+            %%                           | 💡 <suppression>
+            "#,
+            r#"
+            -module(main).
+            -define(RECOVER(X), catch X).
+            f() -> (?RECOVER(maybe_fail())) + 1.
+            "#,
+        );
+        check_diagnostics(
+            r#"
+            -module(main).
+            -define(RECOVER(X), catch X).
+            -define(PROTECTED(X), (catch X)).
+            complete() -> ?RECOVER(maybe_fail()).
+            protected() -> ?PROTECTED(maybe_fail()) + 1.
             "#,
         );
     }
