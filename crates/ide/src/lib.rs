@@ -9,6 +9,7 @@
  */
 
 use std::error::Error;
+use std::panic::RefUnwindSafe;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -245,6 +246,74 @@ impl AnalysisHost {
     }
 }
 
+struct SourceAnalysis<'db> {
+    db: &'db (dyn LineIndexDatabase + RefUnwindSafe),
+}
+
+impl SourceAnalysis<'_> {
+    fn with_source<F, T>(&self, f: F) -> Cancellable<T>
+    where
+        F: FnOnce(&(dyn LineIndexDatabase + RefUnwindSafe)) -> T + std::panic::UnwindSafe,
+    {
+        salsa::Cancelled::catch(|| f(self.db))
+    }
+
+    fn project(&self, file_id: FileId) -> Cancellable<Option<Project>> {
+        // Context for T171541590
+        let _ = stdx::panic_context::enter(format!("\nproject: {file_id:?}"));
+        self.with_source(|db| Some(db.file_app(file_id)?.project(db)))
+    }
+
+    fn project_root(&self, file_id: FileId) -> Cancellable<Option<AbsPathBuf>> {
+        self.with_source(|db| {
+            // Context for T171541590
+            let _ = stdx::panic_context::enter(format!("\nproject_root: {file_id:?}"));
+            let project = db.file_app(file_id)?.project(db);
+            Some(project.root_dir(db).to_path_buf())
+        })
+    }
+
+    fn module_name(&self, file_id: FileId) -> Cancellable<Option<ModuleName>> {
+        self.with_source(|db| module_name(db, file_id))
+    }
+
+    fn module_index(&self, project: Project) -> Cancellable<Arc<ModuleIndex>> {
+        self.with_source(|db| db.module_index(project))
+    }
+
+    fn include_file_index(&self, project: Project) -> Cancellable<Arc<IncludeFileIndex>> {
+        self.with_source(|db| db.include_file_index(project))
+    }
+
+    fn module_file_id(&self, project: Project, module: &str) -> Cancellable<Option<FileId>> {
+        self.with_source(|db| db.module_index(project).file_for_module(module))
+    }
+
+    fn file_text(&self, file_id: FileId) -> Cancellable<Arc<str>> {
+        self.with_source(|db| db.file(file_id).text(db).clone())
+    }
+
+    fn file_path(&self, file_id: FileId) -> VfsPath {
+        self.db.file(file_id).path(self.db).clone()
+    }
+
+    fn file_app_name(&self, file_id: FileId) -> Cancellable<Option<AppName>> {
+        self.with_source(|db| db.file_app_name(file_id))
+    }
+
+    fn file_app_type(&self, file_id: FileId) -> Cancellable<Option<AppType>> {
+        self.with_source(|db| db.file_app_type(file_id))
+    }
+
+    fn file_kind(&self, file_id: FileId) -> Cancellable<FileKind> {
+        self.with_source(|db| db.file_kind(file_id))
+    }
+
+    fn line_index(&self, file_id: FileId) -> Cancellable<Arc<LineIndex>> {
+        self.with_source(|db| db.file_line_index(file_id))
+    }
+}
+
 /// Analysis is a snapshot of a world state at a moment in time. It is the main
 /// entry point for asking semantic information about the world. When the world
 /// state is advanced through `AnalysisHost`, all existing
@@ -259,10 +328,14 @@ pub struct Analysis {
 // we should think in terms of "what API makes most sense" and not in terms of
 // "what types LSP uses". We have at least 2 consumers of the API - LSP and CLI
 impl Analysis {
+    fn source_analysis(&self) -> SourceAnalysis<'_> {
+        SourceAnalysis { db: &self.db }
+    }
+
     /// Gets the file's `LineIndex`: data structure to convert between absolute
     /// offsets and line/column representation.
     pub fn line_index(&self, file_id: FileId) -> Cancellable<Arc<LineIndex>> {
-        self.with_db(|db| db.file_line_index(file_id))
+        self.source_analysis().line_index(file_id)
     }
 
     /// Computes the set of ELP-native diagnostics for the given file.
@@ -411,9 +484,7 @@ impl Analysis {
     }
 
     pub fn project(&self, file_id: FileId) -> Cancellable<Option<Project>> {
-        // Context for T171541590
-        let _ = stdx::panic_context::enter(format!("\nproject: {file_id:?}"));
-        self.with_db(|db| Some(db.file_app(file_id)?.project(db)))
+        self.source_analysis().project(file_id)
     }
 
     /// The loaded projects, without the OTP projects lowering adds after them:
@@ -431,31 +502,26 @@ impl Analysis {
 
     /// The root of the project of the file's app, if it has one.
     pub fn project_root(&self, file_id: FileId) -> Cancellable<Option<AbsPathBuf>> {
-        self.with_db(|db| {
-            // Context for T171541590
-            let _ = stdx::panic_context::enter(format!("\nproject_root: {file_id:?}"));
-            let project = db.file_app(file_id)?.project(db);
-            Some(project.root_dir(db).to_path_buf())
-        })
+        self.source_analysis().project_root(file_id)
     }
 
     /// Returns module name
     pub fn module_name(&self, file_id: FileId) -> Cancellable<Option<ModuleName>> {
-        self.with_db(|db| module_name(db, file_id))
+        self.source_analysis().module_name(file_id)
     }
 
     pub fn module_index(&self, project: Project) -> Cancellable<Arc<ModuleIndex>> {
-        self.with_db(|db| db.module_index(project))
+        self.source_analysis().module_index(project)
     }
 
     /// The header files of a project. They have no `ModuleIndex` entry, so this
     /// is the only way to enumerate them.
     pub fn include_file_index(&self, project: Project) -> Cancellable<Arc<IncludeFileIndex>> {
-        self.with_db(|db| db.include_file_index(project))
+        self.source_analysis().include_file_index(project)
     }
 
     pub fn module_file_id(&self, project: Project, module: &str) -> Cancellable<Option<FileId>> {
-        self.with_db(|db| db.module_index(project).file_for_module(module))
+        self.source_analysis().module_file_id(project, module)
     }
 
     pub fn expand_macro(&self, position: FilePosition) -> Cancellable<Option<ExpandedMacro>> {
@@ -475,13 +541,13 @@ impl Analysis {
 
     /// Returns the contents of a file
     pub fn file_text(&self, file_id: FileId) -> Cancellable<Arc<str>> {
-        self.with_db(|db| db.file(file_id).text(db).clone())
+        self.source_analysis().file_text(file_id)
     }
 
     // Reading an input is never cancelled.
 
     pub fn file_path(&self, file_id: FileId) -> VfsPath {
-        self.db.file(file_id).path(&self.db).clone()
+        self.source_analysis().file_path(file_id)
     }
 
     pub fn file_exists(&self, file_id: FileId) -> bool {
@@ -494,12 +560,12 @@ impl Analysis {
 
     /// Returns the app_type for a file
     pub fn file_app_name(&self, file_id: FileId) -> Cancellable<Option<AppName>> {
-        self.with_db(|db| db.file_app_name(file_id))
+        self.source_analysis().file_app_name(file_id)
     }
 
     /// Returns the app_type for a file
     pub fn file_app_type(&self, file_id: FileId) -> Cancellable<Option<AppType>> {
-        self.with_db(|db| db.file_app_type(file_id))
+        self.source_analysis().file_app_type(file_id)
     }
 
     /// Whether the file is one of its app's sources or extra sources, or neither.
@@ -509,7 +575,7 @@ impl Analysis {
 
     /// Returns the FileKind for a file
     pub fn file_kind(&self, file_id: FileId) -> Cancellable<FileKind> {
-        self.with_db(|db| db.file_kind(file_id))
+        self.source_analysis().file_kind(file_id)
     }
 
     /// When we get a range from the client, limit it to what is in the source file
@@ -941,5 +1007,86 @@ fn unresolved_fix(id: &'static str, label: &str, target: TextRange) -> Assist {
         source_change: None,
         user_input: None,
         original_diagnostic: None,
+    }
+}
+
+#[cfg(test)]
+mod source_analysis_tests {
+    use elp_ide_db::RootDatabase;
+    use elp_ide_db::elp_base_db::SourceDatabase;
+    use elp_ide_db::elp_base_db::assert_eq_expected;
+    use elp_ide_db::elp_base_db::fixture::WithFixture;
+
+    use super::*;
+
+    #[test]
+    fn legacy_source_reads_retain_the_existing_queries() {
+        let (db, fixture) = RootDatabase::with_fixture(
+            r#"//- /app/src/main.erl app:app
+-module(main).
+f() -> ok.
+//- /app/include/main.hrl app:app
+-define(VALUE, ok).
+"#,
+        );
+        let file_id = fixture.files[0];
+        let header_id = fixture.files[1];
+        let project = db.file_app(file_id).unwrap().project(&db);
+        let analysis: Analysis = Analysis { db: db.snapshot() };
+
+        assert_eq!(
+            analysis.file_text(file_id).unwrap(),
+            db.file(file_id).text(&db).clone(),
+            "file text uses the same input"
+        );
+        assert_eq!(
+            analysis.project(file_id).unwrap(),
+            Some(project),
+            "project belongs to the same database"
+        );
+        assert_eq!(
+            analysis.project_root(file_id).unwrap(),
+            Some(project.root_dir(&db).to_path_buf()),
+            "project root uses the same input"
+        );
+        assert_eq!(
+            analysis.module_name(file_id).unwrap(),
+            module_name(&db, file_id),
+            "module name uses the same index"
+        );
+        assert!(Arc::ptr_eq(
+            &analysis.module_index(project).unwrap(),
+            &db.module_index(project)
+        ));
+        assert!(Arc::ptr_eq(
+            &analysis.include_file_index(project).unwrap(),
+            &db.include_file_index(project)
+        ));
+        assert_eq_expected!(
+            Some(file_id),
+            analysis.module_file_id(project, "main").unwrap()
+        );
+        assert_eq_expected!(None, analysis.module_file_id(project, "missing").unwrap());
+        assert_eq!(
+            analysis.file_app_name(file_id).unwrap(),
+            db.file_app_name(file_id),
+            "app name uses the same query"
+        );
+        assert_eq!(
+            analysis.file_app_type(file_id).unwrap(),
+            db.file_app_type(file_id),
+            "app type uses the same query"
+        );
+        assert_eq_expected!(FileKind::SrcModule, analysis.file_kind(file_id).unwrap());
+        assert_eq_expected!(FileKind::Header, analysis.file_kind(header_id).unwrap());
+        assert!(Arc::ptr_eq(
+            &analysis.line_index(file_id).unwrap(),
+            &db.file_line_index(file_id)
+        ));
+        assert_eq!(
+            analysis.file_path(file_id),
+            db.file(file_id).path(&db).clone(),
+            "file path remains an input-only read"
+        );
     }
 }
