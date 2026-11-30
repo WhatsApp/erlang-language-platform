@@ -358,6 +358,11 @@ impl Diagnostic {
         self
     }
 
+    fn with_lint_severity(self, severity: LintSeverity) -> Diagnostic {
+        self.with_severity(severity.regular)
+            .with_cli_severity(severity.cli)
+    }
+
     pub(crate) fn with_tag(mut self, tag: Option<DiagnosticTag>) -> Diagnostic {
         self.tag = tag;
         self
@@ -687,7 +692,6 @@ pub(crate) trait Linter: Sync {
     // A plain-text description for the linter. Displayed to the end user.
     fn description(&self) -> &'static str;
 
-    // The severity for the lint issue. It defaults to `Warning`.
     fn severity(&self, _sema: &Semantic, _file_id: FileId) -> Severity {
         Severity::Warning
     }
@@ -739,6 +743,52 @@ pub(crate) trait Linter: Sync {
     // Default: false (runs on every change).
     fn runs_on_save_only(&self) -> bool {
         false
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LintSeverity {
+    regular: Severity,
+    cli: Severity,
+}
+
+impl LintSeverity {
+    fn resolve(
+        configured: Option<Severity>,
+        linter: &dyn Linter,
+        sema: &Semantic,
+        file_id: FileId,
+    ) -> Self {
+        configured.map_or_else(
+            || Self::from_linter_context(linter, sema, file_id),
+            |severity| Self {
+                regular: severity,
+                cli: severity,
+            },
+        )
+    }
+
+    fn from_linter_context(linter: &dyn Linter, sema: &Semantic, file_id: FileId) -> Self {
+        Self {
+            regular: linter.severity(sema, file_id),
+            cli: linter.cli_severity(sema, file_id),
+        }
+    }
+
+    fn for_function_call(self, defaults: Self, match_severity: impl Fn() -> Severity) -> Self {
+        // Legacy function calls use the match severity for each channel whose
+        // resolved value equals the lint default for that channel.
+        let resolve = |severity, default| {
+            if severity == default {
+                match_severity()
+            } else {
+                severity
+            }
+        };
+        Self {
+            regular: resolve(self.regular, defaults.regular),
+            cli: resolve(self.cli, defaults.cli),
+        }
     }
 }
 
@@ -959,8 +1009,7 @@ pub(crate) trait FunctionCallDiagnostics: Linter {
     fn diagnostics(
         &self,
         ctx: &LinterContext,
-        severity: Severity,
-        cli_severity: Severity,
+        severity: LintSeverity,
         config: &FunctionCallLinterConfig,
         include_fixes: bool,
     ) -> Vec<Diagnostic>;
@@ -970,8 +1019,7 @@ impl<T: FunctionCallLinter> FunctionCallDiagnostics for T {
     fn diagnostics(
         &self,
         ctx: &LinterContext,
-        severity: Severity,
-        cli_severity: Severity,
+        severity: LintSeverity,
         config: &FunctionCallLinterConfig,
         include_fixes: bool,
     ) -> Vec<Diagnostic> {
@@ -992,10 +1040,7 @@ impl<T: FunctionCallLinter> FunctionCallDiagnostics for T {
             .collect();
         let matcher = FunctionMatcher::new(&mfas);
         let excluded_matcher = FunctionMatcher::new(&excluded_mfas);
-        // Check if there's a config-level severity override
-        let base_severity = self.severity(ctx.sema, ctx.file_id);
-        let has_severity_override = severity != base_severity;
-        let has_cli_severity_override = cli_severity != self.cli_severity(ctx.sema, ctx.file_id);
+        let defaults = LintSeverity::from_linter_context(self, ctx.sema, ctx.file_id);
         ctx.sema
             .def_map_local(ctx.file_id)
             .get_functions()
@@ -1018,21 +1063,11 @@ impl<T: FunctionCallLinter> FunctionCallDiagnostics for T {
                             let fixes =
                                 include_fixes.then(|| self.fixes(&match_ctx, ctx)).flatten();
                             let description = self.match_description(extra);
-                            // Use config override if present, otherwise use match_severity
-                            let effective_severity = if has_severity_override {
-                                severity
-                            } else {
-                                self.match_severity(extra, ctx)
-                            };
-                            let effective_cli_severity = if has_cli_severity_override {
-                                cli_severity
-                            } else {
-                                self.match_severity(extra, ctx)
-                            };
+                            let severity = severity
+                                .for_function_call(defaults, || self.match_severity(extra, ctx));
                             let mut diag = Diagnostic::new(self.id(), description, range.range)
                                 .with_fixes(fixes)
-                                .with_severity(effective_severity)
-                                .with_cli_severity(effective_cli_severity);
+                                .with_lint_severity(severity);
                             if let Some(tag) = self.diagnostic_tag(extra) {
                                 diag.tag = Some(tag);
                             }
@@ -1130,8 +1165,7 @@ pub(crate) trait SsrPatternsDiagnostics: Linter {
     fn diagnostics(
         &self,
         ctx: &LinterContext,
-        severity: Severity,
-        cli_severity: Severity,
+        severity: LintSeverity,
         linter_config: &SsrPatternsLinterConfig,
         include_fixes: bool,
     ) -> Vec<Diagnostic>;
@@ -1141,8 +1175,7 @@ impl<T: SsrPatternsLinter> SsrPatternsDiagnostics for T {
     fn diagnostics(
         &self,
         ctx: &LinterContext,
-        severity: Severity,
-        cli_severity: Severity,
+        severity: LintSeverity,
         _linter_config: &SsrPatternsLinterConfig,
         include_fixes: bool,
     ) -> Vec<Diagnostic> {
@@ -1168,8 +1201,7 @@ impl<T: SsrPatternsLinter> SsrPatternsDiagnostics for T {
                     let mut d = Diagnostic::new(self.id(), message, range)
                         .with_fixes(fixes)
                         .add_categories(categories)
-                        .with_severity(severity)
-                        .with_cli_severity(cli_severity);
+                        .with_lint_severity(severity);
                     if include_fixes && self.can_be_suppressed() {
                         d = d.with_default_suppression_fixes(ctx.sema, ctx.file_id);
                     }
@@ -1286,8 +1318,7 @@ trait GenericDiagnostics: Linter {
     fn diagnostics(
         &self,
         ctx: &LinterContext,
-        severity: Severity,
-        cli_severity: Severity,
+        severity: LintSeverity,
         include_fixes: bool,
     ) -> Vec<Diagnostic>;
 }
@@ -1296,8 +1327,7 @@ impl<T: GenericLinter> GenericDiagnostics for T {
     fn diagnostics(
         &self,
         ctx: &LinterContext,
-        severity: Severity,
-        cli_severity: Severity,
+        severity: LintSeverity,
         include_fixes: bool,
     ) -> Vec<Diagnostic> {
         let mut res = Vec::new();
@@ -1318,8 +1348,7 @@ impl<T: GenericLinter> GenericDiagnostics for T {
                     .with_tag(tag)
                     .with_related(related)
                     .add_categories(self.add_categories(&matched.context))
-                    .with_severity(severity)
-                    .with_cli_severity(cli_severity);
+                    .with_lint_severity(severity);
                 if include_fixes && self.can_be_suppressed() {
                     d = d.with_default_suppression_fixes(ctx.sema, ctx.file_id);
                 }
@@ -2517,10 +2546,12 @@ fn diagnostics_from_linters(
         if linter.should_process_file_id(sema, file_id)
             && source.should_run(linter, config, trigger)
         {
-            let severity_override = configured_severity_override(config, &linter.id());
-            let severity = severity_override.unwrap_or_else(|| linter.severity(sema, file_id));
-            let cli_severity =
-                severity_override.unwrap_or_else(|| linter.cli_severity(sema, file_id));
+            let severity = LintSeverity::resolve(
+                configured_severity_override(config, &linter.id()),
+                linter,
+                sema,
+                file_id,
+            );
 
             let skip_test_sections = !source.is_test && !include_tests(linter, config);
 
@@ -2559,7 +2590,6 @@ fn diagnostics_from_linters(
                     let diagnostics = function_linter.diagnostics(
                         ctx,
                         severity,
-                        cli_severity,
                         &linter_config,
                         config.include_fixes,
                     );
@@ -2573,22 +2603,13 @@ fn diagnostics_from_linters(
                     } else {
                         SsrPatternsLinterConfig::default()
                     };
-                    let diagnostics = ssr_linter.diagnostics(
-                        ctx,
-                        severity,
-                        cli_severity,
-                        &linter_config,
-                        config.include_fixes,
-                    );
+                    let diagnostics =
+                        ssr_linter.diagnostics(ctx, severity, &linter_config, config.include_fixes);
                     res.extend(filter_linter_diagnostics(diagnostics));
                 }
                 DiagnosticLinter::Generic(generic_linter) => {
-                    let diagnostics = generic_linter.diagnostics(
-                        ctx,
-                        severity,
-                        cli_severity,
-                        config.include_fixes,
-                    );
+                    let diagnostics =
+                        generic_linter.diagnostics(ctx, severity, config.include_fixes);
                     res.extend(filter_linter_diagnostics(diagnostics));
                 }
             }
@@ -3688,6 +3709,7 @@ pub fn spec_for_undefined_function_from_message(s: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use elp_ide_db::elp_base_db::assert_eq_expected;
+    use elp_ide_db::elp_base_db::fixture::WithFixture;
     use expect_test::expect;
 
     use super::*;
@@ -4707,6 +4729,71 @@ foo() -> XX 3.0.
             garbage_collect() -> ok.
             "#,
         );
+    }
+
+    #[test]
+    fn function_call_severity_preserves_legacy_match_precedence() {
+        let provoke = r#"
+            -module(main).
+            go() -> elp_ci:provoke_diagnostic("boom", error).
+        "#;
+        let debugging = r#"
+            //- /src/main.erl
+            -module(main).
+            go() -> redbug:stop().
+            //- /src/redbug.erl
+            -module(redbug).
+            -export([stop/0]).
+            stop() -> ok.
+        "#;
+        let cases = [
+            (
+                provoke,
+                DiagnosticCode::ElpCiTestDiagnostic,
+                Some(Severity::Warning),
+                (Severity::Error, Some(Severity::Error)),
+            ),
+            (
+                debugging,
+                DiagnosticCode::DebuggingFunction,
+                None,
+                (Severity::WeakWarning, Some(Severity::WeakWarning)),
+            ),
+            (
+                debugging,
+                DiagnosticCode::DebuggingFunction,
+                Some(Severity::Error),
+                (Severity::Error, Some(Severity::WeakWarning)),
+            ),
+        ];
+        for (source, code, severity, expected) in cases {
+            let (db, fixture) = RootDatabase::with_fixture(source);
+            let mut lint_config = LintConfig::default();
+            lint_config.linters.insert(
+                code.clone(),
+                LinterConfig {
+                    severity,
+                    ..Default::default()
+                },
+            );
+            let config = DiagnosticsConfig::default()
+                .configure_diagnostics(&lint_config, &[code.as_code()], &[])
+                .unwrap();
+            let result = native_diagnostics(
+                &db,
+                &config,
+                &DiagnosticsTrigger::Cli,
+                &Vec::new(),
+                fixture.file_id(),
+            );
+            let [diagnostic] = result.normal.as_slice() else {
+                panic!(
+                    "expected one diagnostic for {code}, got {:?}",
+                    result.normal
+                );
+            };
+            assert_eq_expected!(expected, (diagnostic.severity, diagnostic.cli_severity));
+        }
     }
 
     #[test]
