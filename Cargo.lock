@@ -628,6 +628,7 @@ dependencies = [
  "anyhow",
  "elp_eqwalizer",
  "elp_erlang_service",
+ "elp_hir_expanded",
  "elp_ide_assists",
  "elp_ide_completion",
  "elp_ide_db",

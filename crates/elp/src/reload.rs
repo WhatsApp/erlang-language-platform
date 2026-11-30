@@ -12,7 +12,6 @@ use std::cmp;
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
-use elp_ide::elp_ide_db::RootDatabase;
 use elp_ide::elp_ide_db::elp_base_db::ChangeKind;
 use elp_ide::elp_ide_db::elp_base_db::FileMap;
 use elp_ide::elp_ide_db::elp_base_db::FileSetConfig;
@@ -259,7 +258,7 @@ pub struct FileChange {
 /// Reads the database without writing it, so it can run before snapshots are
 /// drained. Interns new paths.
 pub fn file_changes(
-    db: &RootDatabase,
+    db: &dyn SourceDatabase,
     file_map: &FileMap,
     pending: PendingChanges,
 ) -> Vec<FileChange> {
@@ -305,14 +304,14 @@ pub fn file_changes(
 /// Applies changes to the salsa database. The first write waits for every
 /// outstanding snapshot to drop, so the LSP server drains them first, with
 /// `RootDatabase::request_cancellation`, to time that wait on its own.
-pub fn write_file_changes(db: &mut RootDatabase, changes: Vec<FileChange>) {
+pub fn write_file_changes(db: &mut dyn SourceDatabase, changes: Vec<FileChange>) {
     for change in changes {
         db.file(change.file_id).set_contents(db, change.contents);
     }
 }
 
 pub fn apply_source_roots(
-    db: &mut RootDatabase,
+    db: &mut dyn SourceDatabase,
     file_map: &FileMap,
     file_set_config: &FileSetConfig,
 ) {

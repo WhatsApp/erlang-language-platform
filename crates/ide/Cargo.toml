@@ -12,6 +12,7 @@ license.workspace = true
 anyhow.workspace = true
 elp_eqwalizer.workspace = true
 elp_erlang_service.workspace = true
+elp_hir_expanded.workspace = true
 elp_ide_assists.workspace = true
 elp_ide_completion.workspace = true
 elp_ide_db.workspace = true

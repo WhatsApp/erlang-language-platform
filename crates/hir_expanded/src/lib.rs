@@ -13,6 +13,8 @@
 //! EPP is token based, and occurs before parsing. Once this implementation is complete,
 //! and accepted as a successor of the current version, it will replace the original.
 
+use std::fmt;
+use std::panic::RefUnwindSafe;
 use std::sync::Arc;
 
 use elp_base_db::App;
@@ -46,6 +48,11 @@ impl Default for Database {
 }
 
 impl Database {
+    /// Installs the owning host's query-event reporting without semantic dependencies.
+    pub fn with_event_callback(callback: impl Fn(salsa::Event) + Send + Sync + 'static) -> Self {
+        Self::with_storage(salsa::Storage::new(Some(Box::new(callback))))
+    }
+
     fn with_storage(storage: salsa::Storage<Self>) -> Self {
         let mut db = Self {
             storage,
@@ -66,6 +73,14 @@ impl Database {
         self.synthetic_write(salsa::Durability::LOW);
     }
 }
+
+impl fmt::Debug for Database {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Database").finish_non_exhaustive()
+    }
+}
+
+impl RefUnwindSafe for Database {}
 
 #[salsa::db]
 impl salsa::Database for Database {}
@@ -113,6 +128,9 @@ impl SourceDatabase for Database {
         files.set_source_root_app(self, id, app);
     }
 }
+
+#[cfg(test)]
+mod cancellation_tests;
 
 #[cfg(test)]
 mod tests {

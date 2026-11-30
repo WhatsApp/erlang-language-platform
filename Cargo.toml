@@ -46,6 +46,7 @@ either = "1.19.0"
 elp_base_db = { path = "crates/base_db" }
 elp_eqwalizer = { path = "crates/eqwalizer" }
 elp_erlang_service = { path = "crates/erlang_service" }
+elp_hir_expanded = { path = "crates/hir_expanded" }
 elp_ide = { path = "crates/ide" }
 elp_ide_assists = { path = "crates/ide_assists" }
 elp_ide_completion = { path = "crates/ide_completion" }

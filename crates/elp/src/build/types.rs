@@ -12,14 +12,14 @@ use std::mem::ManuallyDrop;
 
 use elp_ide::Analysis;
 use elp_ide::AnalysisHost;
+use elp_ide::HostCleanupGuard;
+use elp_ide::SourceHost;
 use elp_ide::elp_ide_db::EqwalizerProgressReporter;
-use elp_ide::elp_ide_db::SidecarCleanupGuard;
 use elp_ide::elp_ide_db::elp_base_db;
 use elp_ide::elp_ide_db::elp_base_db::ChangeKind;
 use elp_ide::elp_ide_db::elp_base_db::FileId;
 use elp_ide::elp_ide_db::elp_base_db::FileMap;
 use elp_ide::elp_ide_db::elp_base_db::FileSetConfig;
-use elp_ide::elp_ide_db::elp_base_db::SourceDatabase;
 use elp_ide::elp_ide_db::elp_base_db::VfsPath;
 use elp_ide::elp_ide_db::elp_base_db::Workspace;
 use elp_project_model::Project;
@@ -36,9 +36,9 @@ use crate::reload::write_file_changes;
 /// the Salsa and file map destructor cascades. The cleanup guard still releases
 /// external Erlang-service and Eqwalizer processes when this value leaves scope.
 #[derive(Debug)]
-pub struct LoadResult {
-    pub analysis_host: ManuallyDrop<AnalysisHost>,
-    _sidecar_cleanup: SidecarCleanupGuard,
+pub struct LoadResult<H = AnalysisHost> {
+    pub analysis_host: ManuallyDrop<H>,
+    _sidecar_cleanup: HostCleanupGuard,
     pub file_map: ManuallyDrop<FileMap>,
     /// The database's project of `project`.
     pub project_input: elp_base_db::Project,
@@ -46,15 +46,15 @@ pub struct LoadResult {
     pub file_set_config: FileSetConfig,
 }
 
-impl LoadResult {
+impl<H: SourceHost> LoadResult<H> {
     pub fn new(
-        analysis_host: AnalysisHost,
+        analysis_host: H,
         file_map: FileMap,
         project: Project,
         file_set_config: FileSetConfig,
     ) -> Self {
-        let db = analysis_host.raw_database();
-        let sidecar_cleanup = db.sidecar_cleanup_guard();
+        let db = analysis_host.source_database();
+        let sidecar_cleanup = analysis_host.cleanup_guard();
         let project_input = Workspace::get(db).projects(db)[0];
         LoadResult {
             analysis_host: ManuallyDrop::new(analysis_host),
@@ -65,7 +65,9 @@ impl LoadResult {
             file_set_config,
         }
     }
+}
 
+impl LoadResult {
     pub fn into_parts(self) -> (AnalysisHost, FileMap) {
         let LoadResult {
             analysis_host,
@@ -124,13 +126,19 @@ impl LoadResult {
 
         r
     }
+}
 
+impl<H: SourceHost> LoadResult<H> {
     pub fn apply_pending_changes(&mut self, pending: PendingChanges) {
-        let changes = file_changes(self.analysis_host.raw_database(), &self.file_map, pending);
+        let changes = file_changes(
+            self.analysis_host.source_database(),
+            &self.file_map,
+            pending,
+        );
         let created_or_deleted = changes
             .iter()
             .any(|change| change.kind != ChangeKind::Modify);
-        let db = self.analysis_host.raw_database_mut();
+        let db = self.analysis_host.source_database_mut();
         write_file_changes(db, changes);
         if created_or_deleted {
             apply_source_roots(db, &self.file_map, &self.file_set_config);
@@ -139,23 +147,23 @@ impl LoadResult {
 
     /// The id of the file at `path`, if it exists.
     pub fn file_id(&self, path: &VfsPath) -> Option<FileId> {
-        let db = self.analysis_host.raw_database();
+        let db = self.analysis_host.source_database();
         self.file_map
             .file_id(path)
             .filter(|file_id| db.file(*file_id).exists(db))
     }
 
     pub fn file_path(&self, file_id: FileId) -> VfsPath {
-        let db = self.analysis_host.raw_database();
+        let db = self.analysis_host.source_database();
         db.file(file_id).path(db).clone()
     }
 
-    pub fn analysis(&self) -> Analysis {
+    pub fn analysis(&self) -> H::Analysis {
         self.analysis_host.analysis()
     }
 
     pub fn drop_erlang_services(&mut self) {
-        self.analysis_host.raw_database_mut().drop_erlang_services();
+        self.analysis_host.drop_erlang_services();
     }
 }
 

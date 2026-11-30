@@ -19,6 +19,7 @@ use anyhow::bail;
 use crossbeam_channel::Receiver;
 use crossbeam_channel::unbounded;
 use elp_ide::AnalysisHost;
+use elp_ide::SourceHost;
 use elp_ide::elp_ide_db::elp_base_db::AbsPathBuf;
 use elp_ide::elp_ide_db::elp_base_db::FileMap;
 use elp_ide::elp_ide_db::elp_base_db::FileSetConfig;
@@ -182,6 +183,16 @@ pub fn load_project(
     project: Project,
     load_config: LoadConfig,
 ) -> Result<LoadResult> {
+    load_project_into(cli, project, load_config, AnalysisHost::default())
+}
+
+/// Seeds neutral files and project inputs directly into an already-selected host.
+pub fn load_project_into<H: SourceHost>(
+    cli: &dyn Cli,
+    project: Project,
+    load_config: LoadConfig,
+    mut analysis_host: H,
+) -> Result<LoadResult<H>> {
     let (sender, receiver) = unbounded();
     let file_map = FileMap::default();
     let mut loader = {
@@ -200,13 +211,14 @@ pub fn load_project(
     };
     loader.set_config(vfs_loader_config);
 
-    let analysis_host = load_database(
+    load_database(
         cli,
         &project_apps,
         &folders.file_set_config,
         &file_map,
         &receiver,
         &load_config,
+        &mut analysis_host,
     )?;
     Ok(LoadResult::new(
         analysis_host,
@@ -223,12 +235,10 @@ fn load_database(
     file_map: &FileMap,
     receiver: &Receiver<loader::Message>,
     load_config: &LoadConfig,
-) -> Result<AnalysisHost> {
-    let mut analysis_host = AnalysisHost::default();
-
-    let db = analysis_host.raw_database_mut();
-
-    db.set_eqwalizer_mode(load_config.eqwalizer_mode.clone());
+    analysis_host: &mut impl SourceHost,
+) -> Result<()> {
+    analysis_host.set_eqwalizer_mode(load_config.eqwalizer_mode.clone());
+    let db = analysis_host.source_database_mut();
 
     let pb = cli.simple_progress(0, "Loading applications");
 
@@ -295,5 +305,102 @@ fn load_database(
 
     pb.finish();
 
-    Ok(analysis_host)
+    Ok(())
+}
+
+#[cfg(test)]
+mod expanded_loading_tests {
+    use elp_ide::ExpandedAnalysisHost;
+    use elp_ide::elp_ide_db::elp_base_db::AbsPathBuf;
+    use elp_ide::elp_ide_db::elp_base_db::IncludeOtp;
+    use elp_ide::elp_ide_db::elp_base_db::VfsPath;
+    use elp_ide::elp_ide_db::elp_base_db::assert_eq_expected;
+    use elp_project_model::AppName;
+    use elp_project_model::Project;
+    use elp_project_model::ProjectAppData;
+    use elp_project_model::buck::BuckQueryConfig;
+    use elp_project_model::otp::Otp;
+
+    use super::LoadConfig;
+    use super::load_project_into;
+    use crate::cli::Fake;
+
+    #[test]
+    fn disk_loader_seeds_an_expanded_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = AbsPathBuf::assert_utf8(dunce::canonicalize(dir.path()).unwrap());
+        std::fs::create_dir(root.join("src")).unwrap();
+        let path = root.join("src/main.erl");
+        std::fs::write(
+            &path,
+            r#"-module(main).
+f() -> ok.
+"#,
+        )
+        .unwrap();
+        let app = ProjectAppData::fixture_app_data(
+            AppName("selected".to_owned()),
+            root.clone(),
+            vec![],
+            vec![root.join("src")],
+            vec![],
+        );
+        let mut project = Project::empty(Otp {
+            lib_dir: root.join("otp/lib"),
+        });
+        project.add_apps(vec![app]);
+        let config = LoadConfig {
+            include_otp: IncludeOtp::No,
+            ..LoadConfig::new(
+                elp_eqwalizer::Mode::Cli,
+                BuckQueryConfig::BuildGeneratedCode,
+            )
+        };
+        let mut loaded = load_project_into(
+            &Fake::default(),
+            project,
+            config,
+            ExpandedAnalysisHost::default(),
+        )
+        .unwrap();
+        let path = VfsPath::from(path);
+        let id = loaded
+            .file_id(&path)
+            .expect("selected loader must retain the file map's ID");
+        assert_eq_expected!(
+            r#"-module(main).
+f() -> ok.
+"#,
+            &*loaded.analysis().file_text(id).unwrap()
+        );
+        assert_eq!(
+            Some(loaded.project_input),
+            loaded.analysis().project(id).unwrap(),
+            "file and project IDs must belong to the selected storage"
+        );
+        loaded.apply_pending_changes(
+            [(
+                path.clone(),
+                Some(
+                    br#"-module(main).
+f() -> changed.
+"#
+                    .to_vec(),
+                ),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq_expected!(
+            r#"-module(main).
+f() -> changed.
+"#,
+            &*loaded.analysis().file_text(id).unwrap()
+        );
+        loaded.apply_pending_changes([(path.clone(), None)].into_iter().collect());
+        assert!(
+            loaded.file_id(&path).is_none(),
+            "selected deletion must update the same file map and storage"
+        );
+    }
 }
