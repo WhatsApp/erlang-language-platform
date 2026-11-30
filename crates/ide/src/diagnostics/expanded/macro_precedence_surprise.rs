@@ -19,6 +19,7 @@ use elp_hir_expanded::macro_input::MacroBoundary;
 use elp_hir_expanded::macro_input::MacroBoundaryKind;
 use elp_hir_expanded::macro_input::MacroContextError;
 use elp_hir_expanded::macro_input::ParsedExpandedForm;
+use elp_hir_expanded::macro_input::ParsedProjection;
 use elp_hir_expanded::source::SourceRangePurpose;
 use elp_ide_db::assists::Assist;
 use elp_ide_db::elp_base_db::FileId;
@@ -33,6 +34,7 @@ use elp_syntax::ast::AstNode;
 use fxhash::FxHashMap;
 use fxhash::FxHashSet;
 use hir::InFile;
+use itertools::Itertools;
 
 use super::ExpandedDatabase;
 use super::ExpandedGenericLinter;
@@ -234,18 +236,75 @@ fn operators(parsed: &ParsedExpandedForm<'_>) -> Vec<Operator> {
         .collect()
 }
 
+fn guard_separator_escapes(
+    parsed: &ParsedExpandedForm<'_>,
+    projection: &ParsedProjection<'_>,
+    clause: ast::GuardClause,
+    file_id: FileId,
+) -> Result<Vec<PrecedenceMatch>, ExpansionError> {
+    let commas = clause
+        .syntax()
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .filter(|token| token.kind() == SyntaxKind::ANON_COMMA);
+    let tests = clause
+        .exprs()
+        .map(|expr| expr.syntax().text_range())
+        .tuple_windows();
+    let mut matches = Vec::new();
+    for (comma, (left, right)) in commas.zip(tests) {
+        let comma = comma.text_range();
+        let Some(boundary) = parsed.immediate_boundary(comma) else {
+            continue;
+        };
+        let Some(occurrence) = parsed
+            .occurrence_ranges(&boundary)?
+            .into_iter()
+            .find(|range| range.contains_range(comma))
+        else {
+            continue;
+        };
+        let splits_test = [left, right].into_iter().any(|test| {
+            !occurrence.contains_range(test)
+                && occurrence
+                    .intersect(test)
+                    .is_some_and(|overlap| !overlap.is_empty())
+        });
+        if splits_test {
+            let range = projection.expansion_range(boundary.outermost())?;
+            if range.file_id == file_id {
+                matches.push(PrecedenceMatch {
+                    range,
+                    context: PrecedenceFix::ReportOnly,
+                });
+            }
+        }
+    }
+    Ok(matches)
+}
+
 fn boundary_escapes(
     db: &ExpandedDatabase,
     file_id: FileId,
     parsed: &ParsedExpandedForm<'_>,
 ) -> Result<Vec<PrecedenceMatch>, ExpansionError> {
     let projection = parsed.projection();
-    let exact_expressions: FxHashSet<_> = parsed
-        .syntax()
-        .descendants()
-        .filter_map(ast::Expr::cast)
-        .map(|expr| expr.syntax().text_range())
-        .collect();
+    let mut exact_expressions = FxHashSet::default();
+    let mut matches = Vec::new();
+    for node in parsed.syntax().descendants() {
+        if ast::Expr::can_cast(node.kind()) {
+            exact_expressions.insert(node.text_range());
+        } else if let Some(clause) = ast::GuardClause::cast(node) {
+            // A guard list cannot be parenthesized. Keep this finding ahead
+            // of any operator finding at the same macro call.
+            matches.extend(guard_separator_escapes(
+                parsed,
+                &projection,
+                clause,
+                file_id,
+            )?);
+        }
+    }
     let mut escapes: Vec<Escape<'_>> = Vec::new();
     for operator in operators(parsed) {
         let Some(boundary) = parsed.immediate_boundary(operator.token) else {
@@ -323,7 +382,6 @@ fn boundary_escapes(
             });
         }
     }
-    let mut matches = Vec::new();
     for escape in escapes {
         let outer = projection.expansion_range(escape.boundary.outermost())?;
         if outer.file_id != file_id || escape.source.file_id != file_id {
@@ -666,8 +724,6 @@ mod tests {
 
     #[test]
     fn in_guard() {
-        // TODO(T256429482): The comma changes the guard sequence, but W0039
-        // currently checks expression operators only.
         check_diagnostics(
             r#"
              -module(main).
@@ -675,7 +731,35 @@ mod tests {
              foo(A) ->
                case A of
                   X when is_map(X) orelse ?IS_FROBBABLE(X) -> ok
+             %%                           ^^^^^^^^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+             %%                                           | 💡 <suppression>
                end.
+            "#,
+        );
+    }
+
+    #[test]
+    fn guard_macro_can_supply_whole_tests() {
+        check_diagnostics(
+            r#"
+            -module(main).
+            -define(GUARDS(X), is_tuple(X), element(1, X) =:= frob).
+            -define(TUPLE_TAG(X), element(1, X) =:= frob).
+            f(X) when X =/= undefined, ?GUARDS(X) -> ok.
+            g(X) when is_map(X) orelse ?TUPLE_TAG(X) -> ok.
+            "#,
+        );
+    }
+
+    #[test]
+    fn guard_separator_escape_has_no_parenthesis_fix_when_an_operator_also_crosses() {
+        check_diagnostics(
+            r#"
+            -module(main).
+            -define(GUARDS(X), is_tuple(X), element(1, X) + 2).
+            f(X) when is_map(X) orelse ?GUARDS(X) * 3 > 0 -> ok.
+            %%                         ^^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                                   | 💡 <suppression>
             "#,
         );
     }
