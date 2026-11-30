@@ -144,8 +144,11 @@ impl ExpandedAnalysis {
         config: &DiagnosticsConfig,
         trigger: &DiagnosticsTrigger,
         file_id: FileId,
-    ) -> Cancellable<Result<LabeledDiagnostics, ExpandedLintError>> {
-        Cancelled::catch(|| expanded::native_diagnostics(&self.db, config, trigger, file_id))
+    ) -> Cancellable<Result<(LabeledDiagnostics, Option<ExpandedLintError>), ExpandedLintError>>
+    {
+        Cancelled::catch(|| {
+            expanded::native_diagnostics_with_unavailable(&self.db, config, trigger, file_id)
+        })
     }
 }
 

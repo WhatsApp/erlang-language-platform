@@ -14,10 +14,8 @@
 // macro call or argument boundary.
 
 use elp_hir_expanded::macro_input::ExpansionError;
-use elp_hir_expanded::macro_input::FormExpansion;
 use elp_hir_expanded::macro_input::MacroBoundary;
 use elp_hir_expanded::macro_input::MacroBoundaryKind;
-use elp_hir_expanded::macro_input::MacroContextError;
 use elp_hir_expanded::macro_input::ParsedExpandedForm;
 use elp_hir_expanded::macro_input::ParsedProjection;
 use elp_hir_expanded::source::SourceRangePurpose;
@@ -33,7 +31,6 @@ use elp_syntax::ast;
 use elp_syntax::ast::AstNode;
 use fxhash::FxHashMap;
 use fxhash::FxHashSet;
-use hir::InFile;
 use itertools::Itertools;
 
 use super::ExpandedDatabase;
@@ -47,16 +44,10 @@ use crate::diagnostics::macro_precedence_surprise::macro_call_fix;
 impl ExpandedGenericLinter for MacroPrecedenceSurpriseLinter {
     type Context = PrecedenceFix;
 
-    fn matches(
-        &self,
-        ctx: &ExpandedLinterContext<'_>,
-    ) -> Result<Vec<PrecedenceMatch>, ExpansionError> {
-        let ExpandedLinterContext { db, file_id } = *ctx;
-        let forms = db.file_form_list_with_source(file_id).1;
-        let mut matches = Vec::new();
-        for form in forms.forms() {
-            if matches!(
-                forms.kind(form),
+    fn matches(&self, ctx: &ExpandedLinterContext<'_>) -> Vec<PrecedenceMatch> {
+        let forms = ctx.parsed_forms(|kind| {
+            !matches!(
+                kind,
                 Some(
                     SyntaxKind::PP_DEFINE
                         | SyntaxKind::PP_IF
@@ -66,16 +57,12 @@ impl ExpandedGenericLinter for MacroPrecedenceSurpriseLinter {
                         | SyntaxKind::PP_ELSE
                         | SyntaxKind::PP_ENDIF
                 )
-            ) {
-                continue;
-            }
-            let parsed = match InFile::new(file_id, form).parsed_expanded_form(db) {
-                Ok(parsed) => parsed,
-                Err(ExpansionError::Context(MacroContextError::InactiveForm)) => continue,
-                Err(error) => return Err(error),
-            };
-            matches.extend(boundary_escapes(db, file_id, &parsed)?);
-        }
+            )
+        });
+        let mut matches: Vec<_> = forms
+            .filter_map(|parsed| ctx.form_result(boundary_escapes(ctx.db, ctx.file_id, &parsed)))
+            .flatten()
+            .collect();
         let argument_ranges: Vec<_> = matches
             .iter()
             .filter(|matched| matches!(matched.context, PrecedenceFix::Argument(_)))
@@ -109,7 +96,7 @@ impl ExpandedGenericLinter for MacroPrecedenceSurpriseLinter {
                 unique.push(matched);
             }
         }
-        Ok(unique)
+        unique
     }
 
     fn fixes(
@@ -875,6 +862,39 @@ mod tests {
     }
 
     #[test]
+    fn reports_a_comma_splice_alongside_an_unavailable_form() {
+        let source = r#"
+            //- /payd/src/payd.erl app:payd buck_target:cell//payd:lib deps:logging
+            -module(payd).
+            -include_lib("logging/include/log.hrl").
+            start() -> ?LOG().
+            -define(PAIR, 1, 2).
+            local(_, _) -> ok.
+            suffix() -> local(?PAIR + 3).
+            %%                ^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                     | 💡 <suppression>
+            //- /logging/include/log.hrl app:logging buck_target:cell//logging:lib
+            -define(LOG(), ?UNDEFINED_LOG_LOCATION).
+        "#;
+        let (db, fixture) = ExpandedDatabase::with_fixture(source);
+        let file_id = fixture.file_id();
+        let config = w0039_config();
+        let (diagnostics, unavailable) =
+            native_diagnostics_with_unavailable(&db, &config, &DiagnosticsTrigger::Cli, file_id)
+                .unwrap();
+        assert!(matches!(
+            unavailable,
+            Some(ExpandedLintError::UnavailableForm {
+                file_id: failed_file,
+                error: ExpansionError::Context(elp_hir_expanded::macro_input::MacroContextError::Unresolved { name }),
+            }) if failed_file == file_id && name.as_str() == "UNDEFINED_LOG_LOCATION"
+        ));
+        let actual = convert_diagnostics_to_annotations(diagnostics.normal);
+        let files = [FileAnnotations::new(&fixture, file_id, actual)];
+        assert_fixture_annotations(&db, source, fixture.files.len(), &files);
+    }
+
+    #[test]
     fn expanded_w0039_shared_physical_map_preserves_multibyte_skipped_forms_and_inner_fix() {
         check_fix(
             r#"
@@ -1302,10 +1322,7 @@ f() -> ?MISSING.
         );
         assert!(matches!(
             result,
-            Err(ExpandedLintError::UnavailableDiagnostic {
-                code: DiagnosticCode::MacroPrecedenceEscape,
-                ..
-            })
+            Err(ExpandedLintError::UnavailableForm { .. })
         ));
     }
 

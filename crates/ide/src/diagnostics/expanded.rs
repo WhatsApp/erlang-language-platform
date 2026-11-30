@@ -15,11 +15,15 @@
 
 use elp_hir_expanded::Database as ExpandedDatabase;
 use elp_hir_expanded::macro_input::ExpansionError;
+use elp_hir_expanded::macro_input::FormExpansion;
+use elp_hir_expanded::macro_input::MacroContextError;
+use elp_hir_expanded::macro_input::ParsedExpandedForm;
 #[cfg(test)]
 use elp_ide_db::LineIndexDatabase;
 #[cfg(test)]
 use elp_ide_db::elp_base_db::File;
 use elp_ide_db::metadata::elp_metadata;
+use hir::form_list::FormIdMap;
 use thiserror::Error;
 
 use super::*;
@@ -31,9 +35,8 @@ pub enum ExpandedLintError {
     UnsupportedDiagnostics { codes: Vec<DiagnosticCode> },
     #[error("the Expanded HIR backend does not support {0}")]
     UnsupportedMode(&'static str),
-    #[error("the Expanded HIR backend cannot answer {code} in {file_id:?}: {error}")]
-    UnavailableDiagnostic {
-        code: DiagnosticCode,
+    #[error("the Expanded HIR backend could not analyze a form in {file_id:?}: {error}")]
+    UnavailableForm {
         file_id: FileId,
         error: ExpansionError,
     },
@@ -41,18 +44,56 @@ pub enum ExpandedLintError {
 
 /// One diagnostic implemented on Expanded semantics, sharing its Legacy
 /// identity and eligibility metadata.
-pub(crate) trait ExpandedLinter: Linter {
+trait ExpandedLinter: Linter {
     fn diagnostics(
         &self,
-        db: &ExpandedDatabase,
-        file_id: FileId,
+        ctx: &ExpandedLinterContext<'_>,
         severity: LintSeverity,
-    ) -> Result<Vec<Diagnostic>, ExpandedLintError>;
+    ) -> Vec<Diagnostic>;
 }
 
-struct ExpandedLinterContext<'a> {
-    db: &'a ExpandedDatabase,
+struct ExpandedLinterContext<'db> {
+    db: &'db ExpandedDatabase,
     file_id: FileId,
+    form_ids: OnceCell<Arc<FormIdMap>>,
+    unavailable: OnceCell<ExpansionError>,
+}
+
+impl<'db> ExpandedLinterContext<'db> {
+    fn new(db: &'db ExpandedDatabase, file_id: FileId) -> Self {
+        Self {
+            db,
+            file_id,
+            form_ids: OnceCell::new(),
+            unavailable: OnceCell::new(),
+        }
+    }
+
+    fn parsed_forms(
+        &self,
+        mut include: impl FnMut(Option<SyntaxKind>) -> bool,
+    ) -> impl Iterator<Item = ParsedExpandedForm<'db>> {
+        let form_ids = self
+            .form_ids
+            .get_or_init(|| self.db.file_form_list_with_source(self.file_id).1);
+        form_ids
+            .forms()
+            .filter(move |&form| include(form_ids.kind(form)))
+            .filter_map(|form| {
+                self.form_result(InFile::new(self.file_id, form).parsed_expanded_form(self.db))
+            })
+    }
+
+    fn form_result<T>(&self, result: Result<T, ExpansionError>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(ExpansionError::Context(MacroContextError::InactiveForm)) => None,
+            Err(error) => {
+                let _ = self.unavailable.set(error);
+                None
+            }
+        }
+    }
 }
 
 trait ExpandedGenericLinter: Linter {
@@ -61,7 +102,7 @@ trait ExpandedGenericLinter: Linter {
     fn matches(
         &self,
         ctx: &ExpandedLinterContext<'_>,
-    ) -> Result<Vec<GenericLinterMatchContext<Self::Context>>, ExpansionError>;
+    ) -> Vec<GenericLinterMatchContext<Self::Context>>;
 
     fn fixes(
         &self,
@@ -76,29 +117,20 @@ trait ExpandedGenericLinter: Linter {
 impl<T: ExpandedGenericLinter> ExpandedLinter for T {
     fn diagnostics(
         &self,
-        db: &ExpandedDatabase,
-        file_id: FileId,
+        ctx: &ExpandedLinterContext<'_>,
         severity: LintSeverity,
-    ) -> Result<Vec<Diagnostic>, ExpandedLintError> {
-        let ctx = ExpandedLinterContext { db, file_id };
+    ) -> Vec<Diagnostic> {
         let code = self.id();
-        let matches =
-            self.matches(&ctx)
-                .map_err(|error| ExpandedLintError::UnavailableDiagnostic {
-                    code: code.clone(),
-                    file_id,
-                    error,
-                })?;
-        Ok(matches
+        self.matches(ctx)
             .into_iter()
-            .filter(|matched| matched.range.file_id == file_id)
+            .filter(|matched| matched.range.file_id == ctx.file_id)
             .map(|matched| {
                 let range = matched.range.range;
                 Diagnostic::new(code.clone(), self.description(), range)
-                    .with_fixes(self.fixes(&matched.context, range, &ctx))
+                    .with_fixes(self.fixes(&matched.context, range, ctx))
                     .with_lint_severity(severity)
             })
-            .collect())
+            .collect()
     }
 }
 
@@ -113,7 +145,8 @@ fn expanded_linter(
     linters.iter().copied().find(|linter| linter.id() == *code)
 }
 
-pub(crate) fn native_diagnostics(
+#[cfg(test)]
+fn native_diagnostics(
     db: &ExpandedDatabase,
     config: &DiagnosticsConfig,
     trigger: &DiagnosticsTrigger,
@@ -122,6 +155,7 @@ pub(crate) fn native_diagnostics(
     native_diagnostics_with(db, config, trigger, file_id, EXPANDED_LINTERS)
 }
 
+#[cfg(test)]
 fn native_diagnostics_with(
     db: &ExpandedDatabase,
     config: &DiagnosticsConfig,
@@ -129,6 +163,27 @@ fn native_diagnostics_with(
     file_id: FileId,
     producers: &[&'static dyn ExpandedLinter],
 ) -> Result<LabeledDiagnostics, ExpandedLintError> {
+    let (diagnostics, failure) =
+        collect_native_diagnostics(db, config, trigger, file_id, producers)?;
+    failure.map_or(Ok(diagnostics), Err)
+}
+
+pub(crate) fn native_diagnostics_with_unavailable(
+    db: &ExpandedDatabase,
+    config: &DiagnosticsConfig,
+    trigger: &DiagnosticsTrigger,
+    file_id: FileId,
+) -> Result<(LabeledDiagnostics, Option<ExpandedLintError>), ExpandedLintError> {
+    collect_native_diagnostics(db, config, trigger, file_id, EXPANDED_LINTERS)
+}
+
+fn collect_native_diagnostics(
+    db: &ExpandedDatabase,
+    config: &DiagnosticsConfig,
+    trigger: &DiagnosticsTrigger,
+    file_id: FileId,
+    producers: &[&'static dyn ExpandedLinter],
+) -> Result<(LabeledDiagnostics, Option<ExpandedLintError>), ExpandedLintError> {
     if config
         .ad_hoc_lints()
         .is_some_and(|lints| !lints.lints.is_empty())
@@ -168,6 +223,7 @@ fn native_diagnostics_with(
         return Err(ExpandedLintError::UnsupportedDiagnostics { codes: unsupported });
     }
     let mut res = Vec::new();
+    let ctx = ExpandedLinterContext::new(db, file_id);
     if source.reports_diagnostics() {
         let _guard = in_flight::begin("native:linters");
         for producer in selected_producers {
@@ -177,7 +233,7 @@ fn native_diagnostics_with(
                 &sema,
                 file_id,
             );
-            res.extend(producer.diagnostics(db, file_id, severity)?);
+            res.extend(producer.diagnostics(&ctx, severity));
         }
     }
     let labeled_syntax_errors = source.syntax_diagnostics();
@@ -202,7 +258,12 @@ fn native_diagnostics_with(
         config.include_generated,
     );
     let metadata = elp_metadata(db, db.file(file_id), file_id);
-    Ok(source.finish_diagnostics(res, labeled_syntax_errors, config, &metadata))
+    Ok((
+        source.finish_diagnostics(res, labeled_syntax_errors, config, &metadata),
+        ctx.unavailable
+            .into_inner()
+            .map(|error| ExpandedLintError::UnavailableForm { file_id, error }),
+    ))
 }
 
 #[cfg(test)]
@@ -232,10 +293,9 @@ fn only_a_registered_producer_can_skip_a_file() {
     impl ExpandedLinter for SkipsFile {
         fn diagnostics(
             &self,
-            _db: &ExpandedDatabase,
-            _file_id: FileId,
+            _ctx: &ExpandedLinterContext<'_>,
             _severity: LintSeverity,
-        ) -> Result<Vec<Diagnostic>, ExpandedLintError> {
+        ) -> Vec<Diagnostic> {
             panic!("a producer must not run on a file it skips");
         }
     }

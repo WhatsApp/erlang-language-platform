@@ -36,20 +36,19 @@ impl Linter for FixedProducer {
 impl ExpandedLinter for FixedProducer {
     fn diagnostics(
         &self,
-        db: &ExpandedDatabase,
-        file_id: FileId,
+        ctx: &ExpandedLinterContext<'_>,
         severity: LintSeverity,
-    ) -> Result<Vec<Diagnostic>, ExpandedLintError> {
-        let text = db.file(file_id).text(db);
+    ) -> Vec<Diagnostic> {
+        let text = ctx.db.file(ctx.file_id).text(ctx.db);
         let offset = text.find("produce").expect("fixture marks the finding");
-        Ok(vec![
+        vec![
             Diagnostic::new(
                 self.id(),
                 self.description(),
                 TextRange::at(TextSize::from(offset as u32), TextSize::of("produce")),
             )
             .with_lint_severity(severity),
-        ])
+        ]
     }
 }
 
@@ -75,6 +74,33 @@ fn config(filter: &[&str]) -> DiagnosticsConfig {
             &[],
         )
         .expect("fixture configuration is valid")
+}
+
+#[test]
+fn parsed_forms_checks_only_the_requested_kinds_as_they_are_iterated() {
+    let (db, file) = fixture(
+        r#"-module(main).
+good() -> ok.
+bad() -> ?MISSING.
+"#,
+    );
+    let ctx = ExpandedLinterContext::new(&db, file);
+    assert_eq_expected!(
+        1,
+        ctx.parsed_forms(|kind| kind == Some(SyntaxKind::MODULE_ATTRIBUTE))
+            .count()
+    );
+    assert!(ctx.unavailable.get().is_none());
+
+    let mut functions = ctx.parsed_forms(|kind| kind == Some(SyntaxKind::FUN_DECL));
+    assert!(functions.next().is_some());
+    assert!(ctx.unavailable.get().is_none());
+    assert!(functions.next().is_none());
+    assert!(matches!(
+        ctx.unavailable.get(),
+        Some(ExpansionError::Context(MacroContextError::Unresolved { name }))
+            if name.as_str() == "MISSING"
+    ));
 }
 
 #[test]
