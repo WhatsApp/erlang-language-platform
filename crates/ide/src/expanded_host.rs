@@ -22,6 +22,7 @@ use elp_ide_db::elp_base_db::ModuleName;
 use elp_ide_db::elp_base_db::Project;
 use elp_ide_db::elp_base_db::RootQueryDb;
 use elp_ide_db::elp_base_db::VfsPath;
+use elp_ide_db::elp_base_db::salsa::Cancelled;
 use elp_project_model::AppName;
 use elp_project_model::AppType;
 
@@ -29,6 +30,11 @@ use crate::Analysis;
 use crate::AnalysisHost;
 use crate::Cancellable;
 use crate::SourceAnalysis;
+use crate::diagnostics::DiagnosticsConfig;
+use crate::diagnostics::DiagnosticsTrigger;
+use crate::diagnostics::LabeledDiagnostics;
+use crate::diagnostics::expanded;
+use crate::diagnostics::expanded::ExpandedLintError;
 
 /// An owning Expanded host. Legacy runs keep using `AnalysisHost` directly.
 #[derive(Debug)]
@@ -129,6 +135,17 @@ impl ExpandedAnalysis {
     /// Maps physical offsets to line and column positions.
     pub fn line_index(&self, file_id: FileId) -> Cancellable<Arc<LineIndex>> {
         self.source_analysis().line_index(file_id)
+    }
+
+    /// Native lint diagnostics. Unimplemented eligible codes are reported as
+    /// an error, never as an empty result.
+    pub fn native_diagnostics(
+        &self,
+        config: &DiagnosticsConfig,
+        trigger: &DiagnosticsTrigger,
+        file_id: FileId,
+    ) -> Cancellable<Result<LabeledDiagnostics, ExpandedLintError>> {
+        Cancelled::catch(|| expanded::native_diagnostics(&self.db, config, trigger, file_id))
     }
 }
 

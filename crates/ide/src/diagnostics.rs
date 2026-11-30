@@ -61,6 +61,7 @@ use elp_project_model::AppName;
 use elp_syntax::Parse;
 use elp_syntax::SourceFile;
 use elp_syntax::SyntaxKind;
+use elp_syntax::SyntaxNode;
 use elp_syntax::TextRange;
 use elp_syntax::TextSize;
 use elp_syntax::algo;
@@ -128,6 +129,7 @@ mod equality_check_with_unnecessary_operator;
 mod eqwalizer_assists;
 mod eqwalizer_escape_hatches;
 mod ets_lookup_to_lookup_element;
+pub mod expanded;
 mod expression_can_be_simplified;
 mod from_config;
 mod head_mismatch;
@@ -286,6 +288,17 @@ struct SuppressionFixLocation {
     suffix: &'static str,
 }
 
+impl SuppressionFixLocation {
+    fn at_offset(syntax: &SyntaxNode, offset: TextSize) -> Option<Self> {
+        let token = syntax.token_at_offset(offset).right_biased()?;
+        Some(Self {
+            offset: start_of_line(&token),
+            indent: IndentLevel::from_token(&token).to_string(),
+            suffix: "",
+        })
+    }
+}
+
 impl Diagnostic {
     pub fn new(code: DiagnosticCode, message: impl Into<String>, range: TextRange) -> Diagnostic {
         let message = message.into();
@@ -418,11 +431,20 @@ impl Diagnostic {
     }
 
     pub(crate) fn with_default_suppression_fixes(
-        mut self,
+        self,
         sema: &Semantic,
         file_id: FileId,
     ) -> Diagnostic {
-        if let Some(location) = self.suppression_fix_location(sema, file_id) {
+        let location = self.suppression_fix_location(sema, file_id);
+        self.with_default_suppression_fixes_at(file_id, location)
+    }
+
+    fn with_default_suppression_fixes_at(
+        mut self,
+        file_id: FileId,
+        location: Option<SuppressionFixLocation>,
+    ) -> Diagnostic {
+        if let Some(location) = location {
             self.push_suppression_fix(
                 file_id,
                 &location,
@@ -476,38 +498,26 @@ impl Diagnostic {
         file_id: FileId,
     ) -> Option<SuppressionFixLocation> {
         let parsed = sema.parse(file_id);
-        let token = parsed
-            .value
-            .syntax()
-            .token_at_offset(self.range.start())
-            .right_biased()?;
-        let indent = IndentLevel::from_token(&token).to_string();
+        let syntax = parsed.value.syntax();
+        let mut location = SuppressionFixLocation::at_offset(syntax, self.range.start())?;
 
-        let mut offset = start_of_line(&token);
-        let mut suffix = "";
         if self.range == DIAGNOSTIC_WHOLE_FILE_RANGE {
             // Change the location to be just before the module form if it exists
             let form_list = sema.form_list(file_id);
             if let Some(module_attribute) = form_list.module_attribute() {
                 let ma_form = module_attribute.form_id.get(&parsed.value);
-                if let Some(ma_token) = parsed
-                    .value
-                    .syntax()
+                if let Some(ma_token) = syntax
                     .token_at_offset(ma_form.syntax().text_range().start())
                     .right_biased()
                 {
-                    offset = start_of_line(&ma_token);
+                    location.offset = start_of_line(&ma_token);
                 }
             } else {
-                suffix = "\n";
+                location.suffix = "\n";
             }
         }
 
-        Some(SuppressionFixLocation {
-            offset,
-            indent,
-            suffix,
-        })
+        Some(location)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -830,14 +840,7 @@ fn should_run(
     is_test: bool,
     is_header: bool,
 ) -> bool {
-    if !config.diagnostic_filter.is_empty()
-        && !config.diagnostic_filter.contains(&linter.id())
-        && !config.recursive
-        && !config
-            .diagnostic_filter
-            .iter()
-            .any(|filter| filter.requires_all_linters_to_run())
-    {
+    if !config.matches_diagnostic_filter(&linter.id()) {
         return false;
     }
     let runs_on_save_only = if let Some(lint_config) = config.lint_config.as_ref() {
@@ -1442,6 +1445,15 @@ impl Default for DiagnosticsConfig {
 }
 
 impl DiagnosticsConfig {
+    fn matches_diagnostic_filter(&self, code: &DiagnosticCode) -> bool {
+        self.diagnostic_filter.is_empty()
+            || self.diagnostic_filter.contains(code)
+            || self.recursive
+            || self.diagnostic_filter.iter().any(|filter| {
+                filter.requires_all_linters_to_run() && !self.disabled.contains(filter)
+            })
+    }
+
     pub fn configure_diagnostics(
         mut self,
         lint_config: &LintConfig,
@@ -2121,14 +2133,7 @@ pub fn native_diagnostics(
         if config.disabled.contains(code) {
             return false;
         }
-        if !config.diagnostic_filter.is_empty()
-            && !config.diagnostic_filter.contains(code)
-            && !config.recursive
-            && !config
-                .diagnostic_filter
-                .iter()
-                .any(|filter| filter.requires_all_linters_to_run())
-        {
+        if !config.matches_diagnostic_filter(code) {
             return false;
         }
         if !should_process_file(&source.app_name, &source.module_name, config, code) {
@@ -2162,7 +2167,11 @@ pub fn native_diagnostics(
     // Its output bypasses retain — W0081 handles its own internal
     // suppression. Enablement uses the same `should_run` gate as the
     // regular linter registries.
-    let post_pass_diags = if source.should_run(&redundant_suppression::LINTER, config, trigger) {
+    let post_pass_diags = if !config
+        .disabled
+        .contains(&DiagnosticCode::RedundantSuppression)
+        && source.should_run(&redundant_suppression::LINTER, config, trigger)
+    {
         let _guard = in_flight::begin("native:redundant_suppression");
         // Forms excluded by conditional compilation are not lowered, so a
         // suppression annotation inside such a leg can never be matched by a
@@ -2283,6 +2292,16 @@ impl NativeDiagnosticSource {
             labeled_undefined_errors: FxHashMap::default(),
         }
     }
+}
+
+fn configured_severity_override(
+    config: &DiagnosticsConfig,
+    code: &DiagnosticCode,
+) -> Option<Severity> {
+    config
+        .lint_config
+        .as_ref()
+        .and_then(|lint_config| lint_config.get_severity_override(code))
 }
 
 fn filter_generated_diagnostics(
@@ -2498,20 +2517,10 @@ fn diagnostics_from_linters(
         if linter.should_process_file_id(sema, file_id)
             && source.should_run(linter, config, trigger)
         {
-            let severity = if let Some(lint_config) = config.lint_config.as_ref() {
-                lint_config
-                    .get_severity_override(&linter.id())
-                    .unwrap_or_else(|| linter.severity(sema, file_id))
-            } else {
-                linter.severity(sema, file_id)
-            };
-            let cli_severity = if let Some(lint_config) = config.lint_config.as_ref() {
-                lint_config
-                    .get_severity_override(&linter.id())
-                    .unwrap_or_else(|| linter.cli_severity(sema, file_id))
-            } else {
-                linter.cli_severity(sema, file_id)
-            };
+            let severity_override = configured_severity_override(config, &linter.id());
+            let severity = severity_override.unwrap_or_else(|| linter.severity(sema, file_id));
+            let cli_severity =
+                severity_override.unwrap_or_else(|| linter.cli_severity(sema, file_id));
 
             let skip_test_sections = !source.is_test && !include_tests(linter, config);
 

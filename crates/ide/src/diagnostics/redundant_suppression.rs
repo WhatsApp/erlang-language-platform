@@ -1043,4 +1043,22 @@ test() ->
 "#,
         );
     }
+
+    #[test]
+    fn ignored_w0081_does_not_audit_even_when_selected() {
+        let w0081 = ["W0081".to_owned()];
+        let config = DiagnosticsConfig::default()
+            .configure_diagnostics(&Default::default(), &w0081, &w0081)
+            .unwrap();
+        check_diagnostics_with_config(
+            config,
+            r#"
+-module(main).
+
+% elp:ignore W0007
+test() ->
+  ok.
+"#,
+        );
+    }
 }

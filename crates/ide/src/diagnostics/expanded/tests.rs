@@ -1,0 +1,261 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+use elp_ide_db::elp_base_db::assert_eq_expected;
+use elp_ide_db::elp_base_db::fixture::WithFixture;
+
+use super::*;
+
+struct FixedProducer;
+
+impl ExpandedLinter for FixedProducer {
+    fn linter(&self) -> &'static dyn Linter {
+        &macro_precedence_suprise::LINTER
+    }
+
+    fn diagnostics(
+        &self,
+        db: &ExpandedDatabase,
+        file_id: FileId,
+    ) -> Result<Vec<Diagnostic>, ExpandedLintError> {
+        let text = db.file(file_id).text(db);
+        let offset = text.find("produce").expect("fixture marks the finding");
+        Ok(vec![Diagnostic::new(
+            DiagnosticCode::MacroPrecedenceEscape,
+            "fixed finding",
+            TextRange::at(TextSize::from(offset as u32), TextSize::of("produce")),
+        )])
+    }
+}
+
+const FIXED: &[&dyn ExpandedLinter] = &[&FixedProducer];
+
+fn fixture(text: &str) -> (ExpandedDatabase, FileId) {
+    let (db, fixture) = ExpandedDatabase::with_fixture(&format!(
+        r#"//- expect_parse_errors
+//- /app/src/main.erl
+{text}"#
+    ));
+    (db, fixture.files[0])
+}
+
+fn config(filter: &[&str]) -> DiagnosticsConfig {
+    DiagnosticsConfig::default()
+        .configure_diagnostics(
+            &LintConfig::default(),
+            &filter
+                .iter()
+                .map(|code| (*code).to_owned())
+                .collect::<Vec<_>>(),
+            &[],
+        )
+        .expect("fixture configuration is valid")
+}
+
+#[test]
+fn physical_line_index_and_metadata_queries_reuse_and_invalidate() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use elp_ide_db::elp_base_db::LineEndings;
+
+    let executions = Arc::new(AtomicUsize::new(0));
+    let observed = executions.clone();
+    let mut db = ExpandedDatabase::with_event_callback(move |event| {
+        if matches!(event.kind, salsa::EventKind::WillExecute { .. }) {
+            observed.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let file_id = FileId::from_raw(0);
+    let source = r#"f() ->
+% elp:ignore W0039
+produce."#;
+    let file = File::create(
+        &db,
+        file_id,
+        elp_ide_db::elp_base_db::VfsPath::new_virtual_path("/main.erl".to_owned()),
+        Some((Arc::from(source), LineEndings::Unix)),
+    );
+    let first_index = db.file_line_index(file_id);
+    let first_metadata = elp_metadata(&db, file, file_id);
+    assert_eq_expected!(1, first_metadata.annotations.len());
+    let first = executions.load(Ordering::Relaxed);
+    assert!(first > 0);
+    assert!(Arc::ptr_eq(&first_index, &db.file_line_index(file_id)));
+    assert_eq!(first_metadata, elp_metadata(&db, file, file_id));
+    assert_eq!(first, executions.load(Ordering::Relaxed));
+    file.set_contents(&mut db, Some((Arc::from(source), LineEndings::Unix)));
+    assert!(Arc::ptr_eq(&first_index, &db.file_line_index(file_id)));
+    assert_eq!(first_metadata, elp_metadata(&db, file, file_id));
+    assert_eq!(first, executions.load(Ordering::Relaxed));
+    file.set_contents(
+        &mut db,
+        Some((Arc::from("f() -> produce."), LineEndings::Unix)),
+    );
+    assert!(!Arc::ptr_eq(&first_index, &db.file_line_index(file_id)));
+    assert!(elp_metadata(&db, file, file_id).annotations.is_empty());
+    assert!(executions.load(Ordering::Relaxed) > first);
+}
+
+#[test]
+fn unfiltered_lint_names_every_unimplemented_code() {
+    let (db, file) = fixture(
+        r#"-module(main).
+f() -> produce.
+"#,
+    );
+    let Err(ExpandedLintError::UnsupportedDiagnostics { codes }) =
+        native_diagnostics_with(&db, &config(&[]), &DiagnosticsTrigger::Cli, file, FIXED)
+    else {
+        panic!("unimplemented eligible codes must fail");
+    };
+    assert!(codes.contains(&DiagnosticCode::UnusedMacro));
+    assert!(
+        !codes.contains(&DiagnosticCode::MacroPrecedenceEscape),
+        "an implemented producer is not unsupported"
+    );
+}
+
+#[test]
+fn filtered_lint_runs_only_the_implemented_producer() {
+    let (db, file) = fixture(
+        r#"-module(main).
+f() -> produce.
+"#,
+    );
+    let result = native_diagnostics_with(
+        &db,
+        &config(&["W0039"]),
+        &DiagnosticsTrigger::Cli,
+        file,
+        FIXED,
+    )
+    .expect("the selected code is implemented");
+    assert_eq_expected!(
+        vec![DiagnosticCode::MacroPrecedenceEscape],
+        result
+            .normal
+            .iter()
+            .map(|diagnostic| diagnostic.code.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn filtered_unimplemented_code_is_not_empty_success() {
+    let (db, file) = fixture(
+        r#"-module(main).
+f() -> produce.
+"#,
+    );
+    assert_eq_expected!(
+        Err(ExpandedLintError::UnsupportedDiagnostics {
+            codes: vec![DiagnosticCode::MacroPrecedenceEscape],
+        }),
+        native_diagnostics_with(
+            &db,
+            &config(&["W0039"]),
+            &DiagnosticsTrigger::Cli,
+            file,
+            &[]
+        )
+        .map(|_| ())
+    );
+}
+
+#[test]
+fn ignored_unimplemented_codes_do_not_block_selected_diagnostics() {
+    let (db, file) = fixture(
+        r#"-module(main).
+f() -> produce.
+g() -> (.
+"#,
+    );
+    let ignored = ["W0077".to_owned(), "W0081".to_owned()];
+    let selected = ["W0039".to_owned(), ignored[0].clone(), ignored[1].clone()];
+    let config = DiagnosticsConfig::default()
+        .configure_diagnostics(&LintConfig::default(), &selected, &ignored)
+        .unwrap();
+    let result = native_diagnostics_with(&db, &config, &DiagnosticsTrigger::Cli, file, FIXED)
+        .expect("ignored codes do not require a producer");
+    assert_eq_expected!(1, result.normal.len());
+    assert_eq_expected!(DiagnosticCode::MacroPrecedenceEscape, result.normal[0].code);
+    assert!(!result.labeled_syntax_errors.is_empty());
+}
+
+#[test]
+fn comment_suppression_uses_the_shared_retention_rule() {
+    let (db, file) = fixture(
+        r#"-module(main).
+f() ->
+    % elp:ignore W0039
+    produce.
+"#,
+    );
+    let result = native_diagnostics_with(
+        &db,
+        &config(&["W0039"]),
+        &DiagnosticsTrigger::Cli,
+        file,
+        FIXED,
+    )
+    .expect("the selected code is implemented");
+    assert!(
+        result.normal.is_empty(),
+        "the suppressed finding is retained out"
+    );
+}
+
+#[test]
+fn syntax_errors_are_labeled_alongside_filtered_producers() {
+    let (db, file) = fixture(
+        r#"-module(main).
+f() -> produce.
+g() -> (.
+"#,
+    );
+    let result = native_diagnostics_with(
+        &db,
+        &config(&["W0039"]),
+        &DiagnosticsTrigger::Cli,
+        file,
+        FIXED,
+    )
+    .expect("syntax errors do not need a semantic producer");
+    assert!(
+        result
+            .labeled_syntax_errors
+            .values()
+            .flatten()
+            .any(|diagnostic| diagnostic.code == DiagnosticCode::SyntaxError)
+    );
+}
+
+#[test]
+fn ad_hoc_lints_are_an_explicit_unsupported_mode() {
+    let (db, file) = fixture("-module(main).\n");
+    let lint_config = LintConfig {
+        ad_hoc_lints: LintsFromConfig {
+            lints: vec![Lint::ReplaceCall(ReplaceCall {
+                matcher: FunctionMatch::mfa("m", "f", 0),
+                action: ReplaceCallAction::Replace(replace_call::Replacement::UseOk),
+            })],
+        },
+        ..LintConfig::default()
+    };
+    let config = DiagnosticsConfig::default()
+        .configure_diagnostics(&lint_config, &["W0039".to_owned()], &[])
+        .expect("fixture configuration is valid");
+    assert_eq_expected!(
+        Err(ExpandedLintError::UnsupportedMode("ad hoc lints")),
+        native_diagnostics_with(&db, &config, &DiagnosticsTrigger::Cli, file, FIXED).map(|_| ())
+    );
+}
