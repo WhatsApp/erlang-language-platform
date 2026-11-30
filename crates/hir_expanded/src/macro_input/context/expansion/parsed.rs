@@ -30,7 +30,7 @@ pub(super) struct ParsedData {
     provenance: ExpansionProvenance,
     runs: Vec<OriginRun>,
     origins: Vec<Origin>,
-    sources: Vec<FormId<ast::Form>>,
+    sources: Vec<InFile<FormId<ast::Form>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -410,7 +410,7 @@ pub struct ParsedProjection<'form> {
 
 impl ParsedProjection<'_> {
     fn physical(&self, source: PhysicalSource) -> Result<FileRange, ExpansionError> {
-        physical_range(self.parsed.db, self.parsed.form.file_id, source)
+        physical_range(self.parsed.db, source)
     }
 
     pub fn expansion_range(&self, id: ExpansionId<'_>) -> Result<FileRange, ExpansionError> {
@@ -457,11 +457,14 @@ impl ParsedProjection<'_> {
             let Some(source) = token.source else {
                 continue;
             };
-            use_site &= source.form == self.parsed.form.value;
+            use_site &= source.form == self.parsed.form;
             first_source.get_or_insert(source);
             let physical = self.physical(source)?;
             match segments.last_mut() {
-                Some(previous) if previous.range.end() == physical.range.start() => {
+                Some(previous)
+                    if previous.file_id == physical.file_id
+                        && previous.range.end() == physical.range.start() =>
+                {
                     previous.range = TextRange::new(previous.range.start(), physical.range.end());
                 }
                 _ => segments.push(physical),

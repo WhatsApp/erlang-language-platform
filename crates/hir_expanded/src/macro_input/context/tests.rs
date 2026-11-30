@@ -250,6 +250,42 @@ f() -> ?M."#,
 }
 
 #[test]
+fn equal_incoming_include_environments_reuse_header_analysis() {
+    let (db, fixture) = Database::with_fixture(
+        r#"
+        //- /app/src/main.erl
+        -module(main).
+        -include("settings.hrl").
+        -include("settings.hrl").
+        f() -> ok.
+        //- /app/src/settings.hrl
+        -define(TEMP, ok).
+        -undef(TEMP).
+        "#,
+    );
+    let file = fixture.file_id();
+    let context = file_macro_contexts(&db, file).unwrap();
+    let environment = Arc::new(
+        (*db.project_macro_environment(file))
+            .clone()
+            .for_expanded_forms(),
+    );
+    assert!(Arc::ptr_eq(
+        &context.analysis,
+        &db.file_preprocessor_analysis(file, environment)
+    ));
+    let mut included = context.form_list.includes();
+    let (first, _) = included.next().unwrap();
+    let (second, _) = included.next().unwrap();
+    let first = context.analysis.include_env(first).unwrap();
+    let second = context.analysis.include_env(second).unwrap();
+    assert!(Arc::ptr_eq(
+        &db.file_preprocessor_analysis(fixture.files[1], first.clone()),
+        &db.file_preprocessor_analysis(fixture.files[1], second.clone())
+    ));
+}
+
+#[test]
 fn unsupported_contexts_are_not_empty_green_environments() {
     for (directive, unsupported) in [
         (

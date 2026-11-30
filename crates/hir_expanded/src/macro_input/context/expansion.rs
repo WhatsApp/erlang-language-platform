@@ -54,7 +54,7 @@ pub enum ExpansionError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PhysicalSource {
-    form: FormId<ast::Form>,
+    form: InFile<FormId<ast::Form>>,
     range: TextRange,
 }
 
@@ -257,21 +257,17 @@ impl ExpandedForm<'_> {
     }
 }
 
-fn physical_range(
-    db: &Database,
-    file_id: FileId,
-    source: PhysicalSource,
-) -> Result<FileRange, ExpansionError> {
+fn physical_range(db: &Database, source: PhysicalSource) -> Result<FileRange, ExpansionError> {
     let physical = db
-        .file_form_list_with_source(file_id)
+        .file_form_list_with_source(source.form.file_id)
         .1
-        .range(source.form)
+        .range(source.form.value)
         .ok_or(ExpansionError::InvalidForm)?;
     if source.range.end() > physical.len() {
         return Err(ExpansionError::InvalidForm);
     }
     Ok(FileRange {
-        file_id,
+        file_id: source.form.file_id,
         range: TextRange::new(
             physical.start() + source.range.start(),
             physical.start() + source.range.end(),
@@ -286,7 +282,7 @@ pub struct ExpandedProjection<'form> {
 
 impl ExpandedProjection<'_> {
     fn physical(&self, source: PhysicalSource) -> Result<FileRange, ExpansionError> {
-        physical_range(self.form.db, self.form.form.file_id, source)
+        physical_range(self.form.db, source)
     }
 
     fn display_source(&self, index: usize) -> PhysicalSource {
@@ -323,7 +319,7 @@ impl ExpandedProjection<'_> {
             return Err(ExpansionError::ForeignExpansion);
         }
         let exact = id.token.source.filter(|source| {
-            source.form == self.form.form.value
+            source.form == self.form.form
                 && matches!(id.token.origin, Origin::Direct | Origin::Argument { .. })
         });
         match purpose {
@@ -414,6 +410,7 @@ fn expand_form(
         return Err(ExpansionError::InvalidForm);
     }
     let form = form_id.get(&parse.tree());
+    let in_file = InFile::new(file_id, form_id);
     let requires_definitions = form.syntax().descendants_with_tokens().any(|element| {
         element
             .into_token()
@@ -440,7 +437,7 @@ fn expand_form(
                 kind: token.kind(),
                 text: SmolStr::new(token.text()),
                 source: Some(PhysicalSource {
-                    form: form_id,
+                    form: in_file,
                     range: relative(token.text_range(), start),
                 }),
                 origin: Origin::Direct,
@@ -457,32 +454,8 @@ fn expand_form(
         });
     }
     let input = form_macro_input(db, file_id, form_id).ok_or(ExpansionError::InvalidForm)?;
-    let direct = input
-        .tokens
-        .iter()
-        .map(|token| TokenData {
-            kind: token.kind,
-            text: token.text.clone(),
-            source: Some(PhysicalSource {
-                form: form_id,
-                range: token.range,
-            }),
-            origin: Origin::Direct,
-            recursion_parent: None,
-            membership: MembershipId::default(),
-        })
-        .collect();
-    let mut engine = Engine {
-        db,
-        definitions: &definitions,
-        input: &input,
-        root: form_id,
-        file_id,
-        selected_inputs: FxHashMap::default(),
-        expansions: Vec::new(),
-        memberships: vec![Arc::from([])],
-        membership_ids: FxHashMap::default(),
-    };
+    let mut engine = Engine::new(db, &definitions, &input, in_file);
+    let direct = engine.direct_tokens(&input.tokens);
     let expanded = engine.expand(direct, false)?;
     let tokens = separate_tokens(expanded);
     let expansions = engine.expansions;
@@ -499,7 +472,7 @@ fn expand_form(
 fn definition_input(
     db: &dyn RootQueryDb,
     definition: InFile<DefineId>,
-) -> Result<(FormId<ast::Form>, Arc<MacroInputData>), ExpansionError> {
+) -> Result<(InFile<FormId<ast::Form>>, Arc<MacroInputData>), ExpansionError> {
     if !db.file(definition.file_id).exists(db) {
         return Err(ExpansionError::MissingSource(definition.file_id));
     }
@@ -522,22 +495,56 @@ fn definition_input(
     if input.definition.as_ref().map(|input| input.define) != Some(definition.value) {
         return Err(MacroContextError::InvalidDirective.into());
     }
-    Ok((form, input))
+    Ok((definition.with_value(form), input))
 }
 
 struct Engine<'input> {
     db: &'input dyn RootQueryDb,
     definitions: &'input Definitions,
     input: &'input MacroInputData,
-    root: FormId<ast::Form>,
-    file_id: FileId,
-    selected_inputs: FxHashMap<FormId<ast::Form>, Arc<MacroInputData>>,
+    root: InFile<FormId<ast::Form>>,
+    selected_inputs: FxHashMap<InFile<FormId<ast::Form>>, Arc<MacroInputData>>,
     expansions: Vec<Expansion>,
     memberships: Vec<Arc<[(usize, usize)]>>,
     membership_ids: FxHashMap<Arc<[(usize, usize)]>, MembershipId>,
 }
 
-impl Engine<'_> {
+impl<'input> Engine<'input> {
+    fn new(
+        db: &'input dyn RootQueryDb,
+        definitions: &'input Definitions,
+        input: &'input MacroInputData,
+        root: InFile<FormId<ast::Form>>,
+    ) -> Self {
+        Self {
+            db,
+            definitions,
+            input,
+            root,
+            selected_inputs: FxHashMap::default(),
+            expansions: Vec::new(),
+            memberships: vec![Arc::from([])],
+            membership_ids: FxHashMap::default(),
+        }
+    }
+
+    fn direct_tokens(&self, tokens: &[MacroToken]) -> Vec<TokenData> {
+        tokens
+            .iter()
+            .map(|token| TokenData {
+                kind: token.kind,
+                text: token.text.clone(),
+                source: Some(PhysicalSource {
+                    form: self.root,
+                    range: token.range,
+                }),
+                origin: Origin::Direct,
+                recursion_parent: None,
+                membership: MembershipId::default(),
+            })
+            .collect()
+    }
+
     fn extend_membership(
         &mut self,
         id: MembershipId,
@@ -641,9 +648,6 @@ impl Engine<'_> {
                     return Err(ExpansionError::UnsupportedConfiguredValue);
                 }
                 DefinitionValue::Written(written) => {
-                    if written.file_id != self.file_id {
-                        return Err(ExpansionError::InvalidForm);
-                    }
                     let (form, input) = definition_input(self.db, written)?;
                     self.selected_inputs.insert(form, input.clone());
                     let definition = input
@@ -762,7 +766,7 @@ impl Engine<'_> {
         &mut self,
         input: &MacroInputData,
         definition: &DefinitionData,
-        form: FormId<ast::Form>,
+        form: InFile<FormId<ast::Form>>,
         expansion: usize,
         arguments: &[Vec<TokenData>],
     ) -> Result<Vec<TokenData>, ExpansionError> {

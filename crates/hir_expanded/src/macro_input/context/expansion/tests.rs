@@ -447,6 +447,136 @@ f() -> ok."#,
 }
 
 #[test]
+fn expands_macros_from_guarded_nested_includes() {
+    let (mut db, fixture) = Database::with_fixture(
+        r#"
+        //- /app/src/main.erl app:app buck_target:cell//app:lib deps:logging
+        -module(main).
+        -include_lib("logging/include/log.hrl").
+        f() -> ?LOG().
+        //- /logging/include/log.hrl app:logging buck_target:cell//logging:lib
+        -ifndef(LOG_HRL).
+        -define(LOG_HRL, true).
+        -include("location.hrl").
+        -define(LOG(), ?LOCATION).
+        -else.
+        -include("unreachable.hrl").
+        -endif.
+        //- /logging/include/location.hrl app:logging buck_target:cell//logging:lib
+        -define(LOCATION, 42).
+        "#,
+    );
+    let [module, _, header] = fixture.files[..] else {
+        panic!("expected the module and two headers");
+    };
+    let form = InFile::new(
+        module,
+        db.file_form_list_with_source(module)
+            .1
+            .forms()
+            .last()
+            .unwrap(),
+    );
+    let expanded = form.expanded_form(&db).unwrap();
+    assert_eq_expected!(vec!["f", "(", ")", "->", "42", "."], significant(&expanded));
+
+    let literal = expanded
+        .tokens()
+        .find(|token| token.text() == "42")
+        .unwrap();
+    let projection = expanded.projection();
+    let origin = projection.physical_token_source(literal).unwrap().unwrap();
+    assert_eq_expected!(header, origin.file_id);
+    assert_eq_expected!("42", &db.file(header).text(&db)[origin.range]);
+    let display = projection
+        .token_range(literal, SourceRangePurpose::Display)
+        .unwrap()
+        .unwrap();
+    assert_eq_expected!(module, display.file_id);
+    assert_eq_expected!("?LOG()", &db.file(module).text(&db)[display.range]);
+
+    assert!(
+        form.parsed_expanded_form(&db)
+            .unwrap()
+            .syntax()
+            .text()
+            .to_string()
+            .contains("42")
+    );
+    db.file(header).set_contents(
+        &mut db,
+        Some((
+            Arc::from("% Move the definition as well.\n-define(LOCATION, 7).\n"),
+            elp_base_db::LineEndings::Unix,
+        )),
+    );
+    let expanded = form.expanded_form(&db).unwrap();
+    assert_eq_expected!(vec!["f", "(", ")", "->", "7", "."], significant(&expanded));
+    let literal = expanded.tokens().find(|token| token.text() == "7").unwrap();
+    let current_origin = expanded
+        .projection()
+        .physical_token_source(literal)
+        .unwrap()
+        .unwrap();
+    assert_eq_expected!(header, current_origin.file_id);
+    assert!(current_origin.range.start() > origin.range.start());
+    assert_eq_expected!("7", &db.file(header).text(&db)[current_origin.range]);
+    let parsed = form.parsed_expanded_form(&db).unwrap();
+    assert!(parsed.syntax().text().to_string().contains('7'));
+}
+
+#[test]
+fn header_conditions_use_incoming_bindings_and_publish_removals() {
+    // Erlang EPP selects two and removes the caller's FLAG after this include.
+    let (db, fixture) = Database::with_fixture(
+        r#"
+        //- /app/src/main.erl
+        -module(main).
+        -define(LEVEL, 2).
+        -define(FLAG, true).
+        -include("settings.hrl").
+        -if(?PICK =:= wrong).
+        f() -> wrong_if_branch.
+        -elif(defined(FLAG)).
+        f() -> flag_leaked.
+        -else.
+        f() -> ?PICK.
+        -endif.
+        //- /app/src/settings.hrl
+        -undef(FLAG).
+        -if(?LEVEL =:= 2 andalso ?MODULE =:= main).
+        -define(PICK, two).
+        -elif(?UNDEFINED).
+        -define(PICK, wrong).
+        -endif.
+        "#,
+    );
+    let file = fixture.file_id();
+    let (_, map) = db.file_form_list_with_source(file);
+    let forms: Vec<_> = map.forms().collect();
+    for index in [5, 7] {
+        assert!(matches!(
+            InFile::new(file, forms[index]).expanded_form(&db),
+            Err(ExpansionError::Context(MacroContextError::InactiveForm))
+        ));
+    }
+    let expanded = InFile::new(file, forms[9]).expanded_form(&db).unwrap();
+    assert_eq_expected!(
+        vec!["f", "(", ")", "->", "two", "."],
+        significant(&expanded)
+    );
+
+    let context = file_macro_contexts(&db, file).unwrap();
+    let (include_id, _) = context.form_list.includes().next().unwrap();
+    let environment = context.analysis.include_env(include_id).unwrap();
+    assert_eq_expected!(Some(Name::resolve("main")), environment.module_name);
+    let flag = MacroName::new(Name::resolve("FLAG"), None);
+    assert!(environment.externally_defined.contains(&flag));
+    let header = db.file_preprocessor_analysis(fixture.files[1], environment.clone());
+    assert!(!header.final_state.as_ref().unwrap().defined.contains(&flag));
+}
+
+#[test]
 fn direct_stream_preserves_trivia_after_its_final_dot() {
     let (db, _, form) = setup("f() -> ok.");
     let input = form_macro_input(&db, form.file_id, form.value).unwrap();

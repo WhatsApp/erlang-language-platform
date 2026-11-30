@@ -10,6 +10,7 @@
 
 //! Preprocessor state machine for conditional compilation.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -57,6 +58,7 @@ pub struct MacroEnvironment {
     /// originating app's dependency graph instead of the current file's.
     pub orig_app: Option<App>,
     expanded_forms: bool,
+    inherited_definitions: BTreeMap<MacroName, InFile<DefineId>>,
 }
 
 impl MacroEnvironment {
@@ -65,7 +67,7 @@ impl MacroEnvironment {
         Self::default()
     }
 
-    /// Report incomplete preprocessing contexts for Expanded forms.
+    /// Request complete include bindings and report an incomplete preprocessing context.
     pub fn for_expanded_forms(mut self) -> Self {
         self.expanded_forms = true;
         self
@@ -222,7 +224,11 @@ impl PreprocessorState {
         Self {
             condition_stack: Vec::new(),
             defined_macros: env.externally_defined.clone(),
-            define_attr_macros: FxHashMap::default(),
+            define_attr_macros: env
+                .inherited_definitions
+                .iter()
+                .map(|(name, definition)| (*name, *definition))
+                .collect(),
             is_active: true,
             module_name: env.module_name.clone(),
         }
@@ -243,6 +249,16 @@ impl PreprocessorState {
 
     pub fn define_attr_macros(&self) -> &FxHashMap<MacroName, InFile<DefineId>> {
         &self.define_attr_macros
+    }
+
+    /// Install the bindings returned by an include while retaining the caller's conditional frames.
+    fn replace_macro_bindings(
+        &mut self,
+        defined: BTreeSet<MacroName>,
+        written: FxHashMap<MacroName, InFile<DefineId>>,
+    ) {
+        self.defined_macros = defined;
+        self.define_attr_macros = written;
     }
 
     /// Whether an `-elif` expression must be evaluated for the current chain.
@@ -837,19 +853,24 @@ fn process_pp_directive(
             state.undefine_macro(&macro_name);
         }
         PPDirective::Include(include_id) => {
-            if env.expanded_forms {
-                return Some(PreprocessorFailure::Include);
-            }
             // Resolve the include and process it recursively
             if let Some(included_file_id) =
                 db.resolve_include(env.orig_app, InFile::new(file_id, *include_id))
             {
                 // Guard against cycles
-                if included_file_id != file_id {
+                if included_file_id != file_id || env.expanded_forms {
                     // Create an environment for the included file that inherits
                     // the current module name context and originating app identity
                     let mut include_env = MacroEnvironment::new();
                     include_env.externally_defined = state.defined_macros().clone();
+                    if env.expanded_forms {
+                        include_env.expanded_forms = true;
+                        include_env.inherited_definitions = state
+                            .define_attr_macros()
+                            .iter()
+                            .map(|(name, definition)| (*name, *definition))
+                            .collect();
+                    }
                     include_env.orig_app = env.orig_app;
                     if let Some(module_name) = env.module_name() {
                         include_env.set_module_name(module_name.clone());
@@ -866,6 +887,19 @@ fn process_pp_directive(
                         db.file_preprocessor_analysis(included_file_id, include_env);
 
                     // Merge the final state from the included file
+                    if env.expanded_forms {
+                        if let Some((_, failure)) = include_analysis.first_failure {
+                            return Some(failure);
+                        }
+                        let Some(final_state) = &include_analysis.final_state else {
+                            return Some(PreprocessorFailure::Include);
+                        };
+                        state.replace_macro_bindings(
+                            (*final_state.defined).clone(),
+                            (*final_state.define_attr_macros).clone(),
+                        );
+                        return None;
+                    }
                     if let Some(ref final_state) = include_analysis.final_state {
                         state.merge_from_include(
                             &final_state.defined,
