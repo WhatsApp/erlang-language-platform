@@ -48,15 +48,17 @@ pub enum ExpansionError {
     UnsupportedStringification,
     #[error("the handle belongs to a different expanded stream")]
     ForeignExpansion,
+    #[error("the expanded token stream is not complete valid syntax")]
+    ExpandedSyntax,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct PhysicalSource {
     form: FormId<ast::Form>,
     range: TextRange,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Origin {
     Direct,
     Definition(usize),
@@ -102,15 +104,30 @@ impl MacroTokenLike for TokenData {
 struct Expansion {
     key: MacroName,
     source: PhysicalSource,
+    arguments: Vec<Option<PhysicalSource>>,
     parent: Option<usize>,
     recursion_parent: Option<usize>,
 }
 
 #[derive(Debug, PartialEq)]
-struct ExpansionData {
-    tokens: Vec<TokenData>,
+struct ExpansionProvenance {
     expansions: Vec<Expansion>,
     memberships: Vec<Arc<[(usize, usize)]>>,
+}
+
+#[derive(Debug, PartialEq)]
+struct ExpansionData {
+    tokens: Vec<TokenData>,
+    provenance: ExpansionProvenance,
+}
+
+impl ExpansionProvenance {
+    fn display_source(&self, mut index: usize) -> PhysicalSource {
+        while let Some(parent) = self.expansions[index].parent {
+            index = parent;
+        }
+        self.expansions[index].source
+    }
 }
 
 /// One all-or-nothing token expansion borrowed from the database.
@@ -131,7 +148,7 @@ pub struct ExpandedTokenId<'form> {
 /// A macro operation's identity is local to its immutable expanded stream.
 #[derive(Clone, Copy, Debug)]
 pub struct ExpansionId<'form> {
-    owner: &'form ExpansionData,
+    owner: &'form ExpansionProvenance,
     index: usize,
 }
 
@@ -161,12 +178,12 @@ impl<'form> ExpandedTokenId<'form> {
     }
     /// Complete logical argument memberships, independent of immediate origin.
     pub fn argument_origins(self) -> impl Iterator<Item = (ExpansionId<'form>, usize)> {
-        self.owner.memberships[self.token.membership.0 as usize]
+        self.owner.provenance.memberships[self.token.membership.0 as usize]
             .iter()
             .map(|&(index, argument)| {
                 (
                     ExpansionId {
-                        owner: self.owner,
+                        owner: &self.owner.provenance,
                         index,
                     },
                     argument,
@@ -176,7 +193,7 @@ impl<'form> ExpandedTokenId<'form> {
 
     pub fn origin(self) -> ExpandedTokenOrigin<'form> {
         let expansion = |index| ExpansionId {
-            owner: self.owner,
+            owner: &self.owner.provenance,
             index,
         };
         match self.token.origin {
@@ -223,8 +240,8 @@ impl ExpandedForm<'_> {
     }
 
     pub fn expansions(&self) -> impl Iterator<Item = ExpansionId<'_>> {
-        (0..self.data.expansions.len()).map(|index| ExpansionId {
-            owner: self.data,
+        (0..self.data.provenance.expansions.len()).map(|index| ExpansionId {
+            owner: &self.data.provenance,
             index,
         })
     }
@@ -272,15 +289,12 @@ impl ExpandedProjection<'_> {
         physical_range(self.form.db, self.form.form.file_id, source)
     }
 
-    fn display_source(&self, mut index: usize) -> PhysicalSource {
-        while let Some(parent) = self.form.data.expansions[index].parent {
-            index = parent;
-        }
-        self.form.data.expansions[index].source
+    fn display_source(&self, index: usize) -> PhysicalSource {
+        self.form.data.provenance.display_source(index)
     }
 
     pub fn expansion_range(&self, id: ExpansionId<'_>) -> Result<FileRange, ExpansionError> {
-        if !std::ptr::eq(self.form.data, id.owner) {
+        if !std::ptr::eq(&self.form.data.provenance, id.owner) {
             return Err(ExpansionError::ForeignExpansion);
         }
         self.physical(self.display_source(id.index))
@@ -343,9 +357,27 @@ impl ExpandedProjection<'_> {
 /// Macro expansion for a shared physical form in the current database borrow.
 pub trait FormExpansion {
     fn expanded_form<'db>(&self, db: &'db Database) -> Result<ExpandedForm<'db>, ExpansionError>;
+
+    /// Parse directly without retaining an independently requested token view.
+    fn parsed_expanded_form<'db>(
+        &self,
+        db: &'db Database,
+    ) -> Result<ParsedExpandedForm<'db>, ExpansionError>;
 }
 
 impl FormExpansion for InFile<FormId<ast::Form>> {
+    fn parsed_expanded_form<'db>(
+        &self,
+        db: &'db Database,
+    ) -> Result<ParsedExpandedForm<'db>, ExpansionError> {
+        let data = parsed::parse_expanded_form(db, self.file_id, self.value)?;
+        Ok(ParsedExpandedForm {
+            form: *self,
+            db,
+            data,
+        })
+    }
+
     fn expanded_form<'db>(&self, db: &'db Database) -> Result<ExpandedForm<'db>, ExpansionError> {
         let data = form_expansion(db, self.file_id, self.value)
             .as_ref()
@@ -360,6 +392,14 @@ impl FormExpansion for InFile<FormId<ast::Form>> {
 
 #[salsa::tracked]
 fn form_expansion(
+    db: &dyn DefDatabase,
+    file_id: FileId,
+    form_id: FormId<ast::Form>,
+) -> Result<ExpansionData, ExpansionError> {
+    expand_form(db, file_id, form_id)
+}
+
+fn expand_form(
     db: &dyn DefDatabase,
     file_id: FileId,
     form_id: FormId<ast::Form>,
@@ -410,8 +450,10 @@ fn form_expansion(
             .collect();
         return Ok(ExpansionData {
             tokens: separate_tokens(tokens),
-            expansions: Vec::new(),
-            memberships: vec![Arc::from([])],
+            provenance: ExpansionProvenance {
+                expansions: Vec::new(),
+                memberships: vec![Arc::from([])],
+            },
         });
     }
     let input = form_macro_input(db, file_id, form_id).ok_or(ExpansionError::InvalidForm)?;
@@ -447,8 +489,10 @@ fn form_expansion(
     let memberships = engine.memberships;
     Ok(ExpansionData {
         tokens,
-        expansions,
-        memberships,
+        provenance: ExpansionProvenance {
+            expansions,
+            memberships,
+        },
     })
 }
 
@@ -566,11 +610,13 @@ impl Engine<'_> {
             if self.expansions.len() >= 128 {
                 return Err(ExpansionError::ExpansionLimit);
             }
-            let source = self.call_source(&tokens[question])?;
+            let (source, written_arguments) =
+                self.call_source(&tokens, question, arguments.as_ref().filter(|_| consumes))?;
             let expansion = self.expansions.len();
             self.expansions.push(Expansion {
                 key,
                 source,
+                arguments: written_arguments,
                 parent: tokens[question].origin.expansion(),
                 recursion_parent,
             });
@@ -643,8 +689,15 @@ impl Engine<'_> {
         Ok(tokens)
     }
 
-    fn call_source(&self, token: &TokenData) -> Result<PhysicalSource, ExpansionError> {
-        let source = token.source.ok_or(ExpansionError::MalformedCall)?;
+    fn call_source(
+        &self,
+        tokens: &[TokenData],
+        question: usize,
+        arguments: Option<&ScannedArguments>,
+    ) -> Result<(PhysicalSource, Vec<Option<PhysicalSource>>), ExpansionError> {
+        let source = tokens[question]
+            .source
+            .ok_or(ExpansionError::MalformedCall)?;
         let input = if source.form == self.root {
             self.input
         } else {
@@ -658,10 +711,51 @@ impl Engine<'_> {
             .iter()
             .find(|call| call.range.start() == source.range.start())
             .ok_or(ExpansionError::MalformedCall)?;
-        Ok(PhysicalSource {
+        let source = PhysicalSource {
             form: source.form,
             range: call.range,
-        })
+        };
+        let Some(arguments) = arguments else {
+            return Ok((source, Vec::new()));
+        };
+        let Some(first) = arguments.argument_ranges.first() else {
+            return Ok((source, Vec::new()));
+        };
+        let opening = tokens[first.start - 1].source;
+        let closing = tokens[arguments.call_end - 1].source;
+        let written = call.arguments.as_ref().filter(|written| {
+            written.complete
+                && written.spans.len() == arguments.argument_ranges.len()
+                && opening.is_some_and(|opening| {
+                    opening.form == source.form && source.range.contains_range(opening.range)
+                })
+                && closing.is_some_and(|closing| {
+                    closing.form == source.form && closing.range.end() == source.range.end()
+                })
+        });
+        let arguments = match written {
+            Some(written) => written
+                .spans
+                .iter()
+                .map(|span| {
+                    let tokens = &input.tokens[span.tokens.clone()];
+                    let first = tokens.iter().find(|token| !token.kind.is_trivia());
+                    let last = tokens.iter().rfind(|token| !token.kind.is_trivia());
+                    Some(PhysicalSource {
+                        form: source.form,
+                        range: first.zip(last).map_or(span.range, |(first, last)| {
+                            TextRange::new(first.range.start(), last.range.end())
+                        }),
+                    })
+                })
+                .collect(),
+            None => arguments
+                .argument_ranges
+                .iter()
+                .map(|range| scanned_argument_source(tokens, range.clone()))
+                .collect(),
+        };
+        Ok((source, arguments))
     }
 
     fn replacement(
@@ -724,6 +818,29 @@ impl Engine<'_> {
     }
 }
 
+fn scanned_argument_source(tokens: &[TokenData], range: Range<usize>) -> Option<PhysicalSource> {
+    let argument = &tokens[range.clone()];
+    let significant = |token: &TokenData| !token.kind.is_trivia();
+    let (span, empty) = match argument.iter().position(significant) {
+        Some(first) => (
+            &argument[first..=argument.iter().rposition(significant)?],
+            false,
+        ),
+        None => (&tokens[range.start - 1..=range.end], true),
+    };
+    let first = span.first()?.source?;
+    let end = span[1..].iter().try_fold(first.range.end(), |end, token| {
+        let source = token.source?;
+        (source.form == first.form && source.range.start() == end).then_some(source.range.end())
+    })?;
+    let range = if empty {
+        TextRange::new(first.range.end(), span.last()?.source?.range.start())
+    } else {
+        TextRange::new(first.range.start(), end)
+    };
+    Some(PhysicalSource { range, ..first })
+}
+
 fn trim_argument(tokens: &[TokenData]) -> &[TokenData] {
     let removable =
         |token: &TokenData| token.kind.is_trivia() && !token.text.contains(['\n', '\r']);
@@ -784,5 +901,11 @@ fn separate_tokens(tokens: Vec<TokenData>) -> Vec<TokenData> {
 
 #[cfg(test)]
 mod demand_tests;
+mod parsed;
+pub use parsed::MacroBoundary;
+pub use parsed::MacroBoundaryKind;
+pub use parsed::ParsedExpandedForm;
+pub use parsed::ParsedProjection;
+
 #[cfg(test)]
 mod tests;

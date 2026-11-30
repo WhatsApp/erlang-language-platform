@@ -236,6 +236,10 @@ pub use expansion::ExpandedTokenOrigin;
 pub use expansion::ExpansionError;
 pub use expansion::ExpansionId;
 pub use expansion::FormExpansion;
+pub use expansion::MacroBoundary;
+pub use expansion::MacroBoundaryKind;
+pub use expansion::ParsedExpandedForm;
+pub use expansion::ParsedProjection;
 
 #[cfg(test)]
 mod tests;

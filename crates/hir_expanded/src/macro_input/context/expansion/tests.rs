@@ -270,7 +270,7 @@ f() -> ?DUP(ok)."#,
         ids[0], ids[1],
         "duplicated tokens share the complete membership table entry"
     );
-    assert_eq_expected!(2, expanded.data.memberships.len());
+    assert_eq_expected!(2, expanded.data.provenance.memberships.len());
 }
 
 #[test]
