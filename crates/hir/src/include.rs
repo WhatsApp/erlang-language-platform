@@ -13,7 +13,6 @@ use elp_base_db::FileId;
 use elp_base_db::IncludeCtx;
 
 use crate::InFile;
-use crate::IncludeAttribute;
 use crate::IncludeAttributeId;
 use crate::InternedResolveInclude;
 use crate::db::DefDatabase;
@@ -32,11 +31,10 @@ pub(crate) fn resolve_inner(db: &dyn DefDatabase, key: InternedResolveInclude) -
     let include_id = key.include_id(db);
     let ctx = &IncludeCtx::new(db.upcast(), orig_app, include_id.file_id);
     let form_list = db.file_form_list(ctx.current_file_id);
-    let (path, file_id) = match &form_list[include_id.value] {
-        IncludeAttribute::Include { path, .. } => (path, ctx.resolve_include(path)),
-        IncludeAttribute::IncludeLib { path, .. } => (path, ctx.resolve_include_lib(path)),
-    };
+    let attribute = &form_list[include_id.value];
+    let file_id = attribute.resolve(ctx);
     if file_id.is_none() {
+        let path = attribute.path();
         let module_str = if let Some(module_attribute) = form_list.module_attribute() {
             module_attribute.name.as_str().to_string()
         } else {
@@ -56,6 +54,7 @@ mod tests {
     use expect_test::expect;
 
     use super::*;
+    use crate::IncludeAttribute;
     use crate::test_db::TestDB;
 
     fn check(ra_fixture: &str, expect: Expect) {

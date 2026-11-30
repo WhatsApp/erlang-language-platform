@@ -166,16 +166,10 @@ impl<'a> Ctx<'a> {
             let directive = self.data.condition_envs[env_id].directive;
             if let Some(pp_id) = directive
                 && let PPDirective::Include(include_id) = &self.data.pp_directives[pp_id]
+                && let Some(resolved_file_id) =
+                    self.data.includes[*include_id].resolve(&include_ctx)
             {
-                let resolved_file_id = match &self.data.includes[*include_id] {
-                    IncludeAttribute::Include { path, .. } => include_ctx.resolve_include(path),
-                    IncludeAttribute::IncludeLib { path, .. } => {
-                        include_ctx.resolve_include_lib(path)
-                    }
-                };
-                if let Some(resolved_file_id) = resolved_file_id {
-                    self.data.condition_envs[env_id].resolved_include = Some(resolved_file_id);
-                }
+                self.data.condition_envs[env_id].resolved_include = Some(resolved_file_id);
             }
         }
     }

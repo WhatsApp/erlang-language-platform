@@ -925,6 +925,13 @@ impl IncludeAttribute {
         }
     }
 
+    pub fn resolve(&self, ctx: &IncludeCtx<'_>) -> Option<FileId> {
+        match self {
+            IncludeAttribute::Include { path, .. } => ctx.resolve_include(path),
+            IncludeAttribute::IncludeLib { path, .. } => ctx.resolve_include_lib(path),
+        }
+    }
+
     pub fn pp_ctx(&self) -> &FormPPContext {
         match self {
             IncludeAttribute::Include { pp_ctx, .. } => pp_ctx,
