@@ -31,12 +31,13 @@ use elp::build::load::LoadConfig;
 use elp::build::types::LoadResult;
 use elp::cli::Cli;
 use elp::memory_usage::MemoryUsage;
-use elp::otp_file_to_ignore;
+use elp::otp_module_to_ignore;
 use elp::read_lint_config_file;
-use elp::sort_by_file_size_descending;
 use elp_eqwalizer::Mode;
 use elp_ide::Analysis;
 use elp_ide::AnalysisHost;
+use elp_ide::Cancellable;
+use elp_ide::SourceHost;
 use elp_ide::diagnostics;
 use elp_ide::diagnostics::DiagnosticsConfig;
 use elp_ide::diagnostics::DiagnosticsTrigger;
@@ -53,6 +54,8 @@ use elp_ide::elp_ide_db::elp_base_db::AbsPath;
 use elp_ide::elp_ide_db::elp_base_db::FileId;
 use elp_ide::elp_ide_db::elp_base_db::FileKind;
 use elp_ide::elp_ide_db::elp_base_db::FilePosition;
+use elp_ide::elp_ide_db::elp_base_db::IncludeFileIndex;
+use elp_ide::elp_ide_db::elp_base_db::ModuleIndex;
 use elp_ide::elp_ide_db::elp_base_db::Project;
 use elp_ide::elp_ide_db::elp_base_db::VfsPath;
 use elp_ide::elp_ide_db::source_change::SourceChange;
@@ -105,6 +108,7 @@ use crate::args::module_completer;
 use crate::cli_timing::CommandTimer;
 use crate::reporting;
 use crate::reporting::IdeDiagnosticContext;
+use crate::reporting::LintSource;
 use crate::reporting::Report;
 
 type DiagnosticsResult = (
@@ -122,6 +126,16 @@ impl DiagnosticOutcome {
     fn merge(&mut self, other: Self) {
         self.seen_diagnostics |= other.seen_diagnostics;
         self.should_fail |= other.should_fail;
+    }
+
+    fn into_lint_outcome(self) -> LintOutcome {
+        if self.seen_diagnostics {
+            LintOutcome::Findings {
+                has_errors: self.should_fail,
+            }
+        } else {
+            LintOutcome::Clean
+        }
     }
 }
 
@@ -323,42 +337,97 @@ pub fn run_lint_command(
     cli: &mut dyn Cli,
     query_config: &BuckQueryConfig,
 ) -> Result<LintOutcome> {
-    let timer = CommandTimer::new();
-    let start_time = timer.start_time();
-    let memory_start = MemoryUsage::now();
+    let setup = LintSetup::discover(args, query_config)?;
 
-    // Discover the project manifest first so the lint config (`.elp_lint.toml`)
-    // is resolved relative to the project root — the same root as the project
-    // (`.elp.toml`) config, and consistent with the daemon and LSP server.
-    let discover_config = DiscoverConfig::new(args.rebar, &args.profile);
-    let (elp_config, manifest) = load::discover_manifest(&args.project, &discover_config)?;
-    let root = load::project_root_dir(&manifest);
-
-    let lint_config = read_lint_config_file(&root, args.config_file.as_deref())?;
-
-    // We load the project after loading config, in case it bails with
-    // errors. No point wasting time if the config is wrong.
-    let mut loaded = load_project(&manifest, &elp_config, cli, query_config, &lint_config)?;
-
-    telemetry::report_elapsed_time("lint operational", start_time);
-    #[cfg(buck_build)]
-    let operation = timer.start_operation();
-
-    let mut report = Report::for_command(cli, args.format);
-    let result = do_lint(args, &lint_config, &mut loaded, &mut report);
-
-    #[cfg(buck_build)]
-    timer.report_done("lint done", Default::default(), Some(operation.finish()));
-
-    let memory_end = MemoryUsage::now();
-    let memory_used = memory_end - memory_start;
+    let (result, loaded, memory_used) = setup.run_loaded(
+        cli,
+        args.format,
+        AnalysisHost::default(),
+        |loaded, report| do_lint(args, &setup.lint_config, loaded, report),
+    )?;
 
     if args.report_system_stats {
         let (analysis_host, file_map) = loaded.into_parts();
-        report.write_system_stats(analysis_host, file_map, memory_used)?;
+        Report::for_command(cli, args.format).write_system_stats(
+            analysis_host,
+            file_map,
+            memory_used,
+        )?;
     }
 
     result
+}
+
+/// Project discovery and lint configuration, shared by both backends.
+struct LintSetup {
+    timer: CommandTimer,
+    memory_start: MemoryUsage,
+    elp_config: ElpConfig,
+    manifest: ProjectManifest,
+    lint_config: LintConfig,
+    query_config: BuckQueryConfig,
+}
+
+impl LintSetup {
+    fn discover(args: &Lint, query_config: &BuckQueryConfig) -> Result<Self> {
+        let timer = CommandTimer::new();
+        let memory_start = MemoryUsage::now();
+
+        // Discover the project manifest first so the lint config (`.elp_lint.toml`)
+        // is resolved relative to the project root — the same root as the project
+        // (`.elp.toml`) config, and consistent with the daemon and LSP server.
+        let discover_config = DiscoverConfig::new(args.rebar, &args.profile);
+        let (elp_config, manifest) = load::discover_manifest(&args.project, &discover_config)?;
+        let root = load::project_root_dir(&manifest);
+
+        let lint_config = read_lint_config_file(&root, args.config_file.as_deref())?;
+        Ok(Self {
+            timer,
+            memory_start,
+            elp_config,
+            manifest,
+            lint_config,
+            query_config: *query_config,
+        })
+    }
+
+    /// Loads the project into `host` and lints it with the shared timing,
+    /// telemetry and memory accounting. The loaded state is returned for
+    /// Legacy-only reporting.
+    fn run_loaded<H: SourceHost>(
+        &self,
+        cli: &mut dyn Cli,
+        format: Format,
+        host: H,
+        lint: impl FnOnce(&mut LoadResult<H>, &mut Report<'_>) -> Result<LintOutcome>,
+    ) -> Result<(Result<LintOutcome>, LoadResult<H>, MemoryUsage)> {
+        // We load the project after loading config, in case it bails with
+        // errors. No point wasting time if the config is wrong.
+        let mut loaded = load_project(
+            &self.manifest,
+            &self.elp_config,
+            cli,
+            &self.query_config,
+            &self.lint_config,
+            host,
+        )?;
+
+        telemetry::report_elapsed_time("lint operational", self.timer.start_time());
+        #[cfg(buck_build)]
+        let operation = self.timer.start_operation();
+
+        let mut report = Report::for_command(cli, format);
+        let result = lint(&mut loaded, &mut report);
+
+        #[cfg(buck_build)]
+        self.timer
+            .report_done("lint done", Default::default(), Some(operation.finish()));
+
+        let memory_end = MemoryUsage::now();
+        let memory_used = memory_end - self.memory_start;
+
+        Ok((result, loaded, memory_used))
+    }
 }
 
 pub fn do_lint(
@@ -367,6 +436,15 @@ pub fn do_lint(
     loaded: &mut LoadResult,
     report: &mut Report<'_>,
 ) -> Result<LintOutcome> {
+    let diagnostics_config = prepare_lint(args, lint_config, report)?;
+    do_codemod(report, loaded, &diagnostics_config, args)
+}
+
+fn prepare_lint(
+    args: &Lint,
+    lint_config: &LintConfig,
+    report: &mut Report<'_>,
+) -> Result<DiagnosticsConfig> {
     if args.include_ct_diagnostics {
         report.human_info(
             "Warning: the --include-ct-diagnostics flag is deprecated and will be removed in an upcoming release. Common Test diagnostics are now always included.",
@@ -387,25 +465,26 @@ pub fn do_lint(
         fs::create_dir_all(to)?
     };
 
-    let diagnostics_config = get_diagnostics_config(args, lint_config)?;
-    do_codemod(report, loaded, &diagnostics_config, args)
+    get_diagnostics_config(args, lint_config)
 }
 
-fn load_project(
+fn load_project<H: SourceHost>(
     manifest: &ProjectManifest,
     elp_config: &ElpConfig,
     cli: &mut dyn Cli,
     query_config: &BuckQueryConfig,
     lint_config: &LintConfig,
-) -> Result<LoadResult> {
-    let mut loaded = load::load_project_from_manifest(
+    host: H,
+) -> Result<LoadResult<H>> {
+    let mut loaded = load::load_project_from_manifest_into(
         cli,
         manifest,
         elp_config,
         LoadConfig::new(Mode::Server, *query_config),
+        host,
     )?;
 
-    elp::apply_lint_config(&mut loaded.analysis_host, lint_config);
+    elp::apply_lint_config(&mut *loaded.analysis_host, lint_config);
 
     Ok(loaded)
 }
@@ -416,18 +495,70 @@ fn canonicalize_or_keep(path: &Path) -> PathBuf {
         .unwrap_or_else(|| path.to_path_buf())
 }
 
-fn run_diagnostics_parallel(
+/// The analysis reads `elp lint` needs, on either selected backend.
+pub(crate) trait LintAnalysis: LintSource + Clone + Send + 'static {
+    fn module_index(&self, project: Project) -> Cancellable<Arc<ModuleIndex>>;
+    fn include_file_index(&self, project: Project) -> Cancellable<Arc<IncludeFileIndex>>;
+    fn module_file_id(&self, project: Project, module: &str) -> Cancellable<Option<FileId>>;
+    fn file_app_name(&self, file_id: FileId) -> Cancellable<Option<AppName>>;
+    fn file_app_type(&self, file_id: FileId) -> Cancellable<Option<AppType>>;
+    fn file_kind(&self, file_id: FileId) -> Cancellable<FileKind>;
+    /// One file's diagnostics; `Err` is a failure that must not read as clean.
+    fn lint_file(
+        &self,
+        config: &DiagnosticsConfig,
+        file_id: FileId,
+        name: &str,
+        args: &Lint,
+    ) -> Result<Option<(String, FileId, DiagnosticCollection)>>;
+}
+
+impl LintAnalysis for Analysis {
+    fn module_index(&self, project: Project) -> Cancellable<Arc<ModuleIndex>> {
+        Analysis::module_index(self, project)
+    }
+    fn include_file_index(&self, project: Project) -> Cancellable<Arc<IncludeFileIndex>> {
+        Analysis::include_file_index(self, project)
+    }
+    fn module_file_id(&self, project: Project, module: &str) -> Cancellable<Option<FileId>> {
+        Analysis::module_file_id(self, project, module)
+    }
+    fn file_app_name(&self, file_id: FileId) -> Cancellable<Option<AppName>> {
+        Analysis::file_app_name(self, file_id)
+    }
+    fn file_app_type(&self, file_id: FileId) -> Cancellable<Option<AppType>> {
+        Analysis::file_app_type(self, file_id)
+    }
+    fn file_kind(&self, file_id: FileId) -> Cancellable<FileKind> {
+        Analysis::file_kind(self, file_id)
+    }
+
+    fn lint_file(
+        &self,
+        config: &DiagnosticsConfig,
+        file_id: FileId,
+        name: &str,
+        args: &Lint,
+    ) -> Result<Option<(String, FileId, DiagnosticCollection)>> {
+        Ok(do_diagnostics_one(self, config, file_id, name, args)
+            .ok()
+            .flatten())
+    }
+}
+
+fn run_diagnostics_parallel<L: LintAnalysis>(
     report: &mut Report<'_>,
-    analysis: &Analysis,
+    analysis: &L,
     config: &DiagnosticsConfig,
     args: &Lint,
-    loaded: &LoadResult,
     files: Vec<(String, FileId)>,
     modules: &[String],
 ) -> Result<DiagnosticsResult> {
     // Sort biggest modules first to reduce long-tail in parallel processing
     let mut files = files;
-    sort_by_file_size_descending(analysis, &mut files, |m| m.1);
+    elp_ide::sort_by_size_descending(&mut files, |(_, file_id)| {
+        analysis.file_text(*file_id).map(|t| t.len()).unwrap_or(0)
+    });
 
     // Create a channel for streaming results
     let (tx, rx) = unbounded();
@@ -446,11 +577,15 @@ fn run_diagnostics_parallel(
             .map_with(
                 (analysis_clone, tx, pb_clone),
                 |(db, tx, pb), (module_name, file_id)| {
-                    if let Ok(Some(result)) =
-                        do_diagnostics_one(db, &config_clone, file_id, &module_name, &args_clone)
-                    {
+                    match db.lint_file(&config_clone, file_id, &module_name, &args_clone) {
                         // Send result through channel
-                        let _ = tx.send(result);
+                        Ok(Some(result)) => {
+                            let _ = tx.send(Ok(result));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                        }
                     }
                     pb.inc(1);
                 },
@@ -460,11 +595,19 @@ fn run_diagnostics_parallel(
 
     let mut results = Vec::new();
     let mut outcome = DiagnosticOutcome::default();
+    let mut failure = None;
 
     for result in rx {
+        let result = match result {
+            Ok(result) => result,
+            Err(err) => {
+                failure.get_or_insert(err);
+                continue;
+            }
+        };
         if !args.skip_stream_print() {
             outcome.merge(report_diagnostic_result(
-                report, analysis, config, args, loaded, modules, &result,
+                report, analysis, config, args, modules, &result,
             )?);
         }
         results.push(result);
@@ -475,16 +618,18 @@ fn run_diagnostics_parallel(
         .expect("Failed to join diagnostics thread");
     pb.finish();
 
+    if let Some(err) = failure {
+        return Err(err);
+    }
     Ok((results, outcome))
 }
 
-fn do_diagnostics_all(
+fn do_diagnostics_all<L: LintAnalysis>(
     report: &mut Report<'_>,
-    analysis: &Analysis,
+    analysis: &L,
     project: &Project,
     config: &DiagnosticsConfig,
     args: &Lint,
-    loaded: &LoadResult,
     modules: &[String],
 ) -> Result<DiagnosticsResult> {
     let module_index = analysis.module_index(*project).unwrap();
@@ -502,7 +647,7 @@ fn do_diagnostics_all(
 
     let should_lint = |file_id: FileId| -> bool {
         if let Some(ref filter_path) = path_filter {
-            match loaded.file_path(file_id).as_path() {
+            match analysis.file_path(file_id).as_path() {
                 Some(path) => {
                     if !canonicalize_or_keep(path.as_ref()).starts_with(filter_path) {
                         return false;
@@ -511,7 +656,11 @@ fn do_diagnostics_all(
                 None => return false,
             }
         }
-        if otp_file_to_ignore(analysis, file_id) {
+        if analysis
+            .module_name(file_id)
+            .unwrap()
+            .is_some_and(|module_name| otp_module_to_ignore(module_name.as_str()))
+        {
             return false;
         }
         // e.g. Common Test suite data, which the header enumeration below
@@ -561,10 +710,10 @@ fn do_diagnostics_all(
     files.extend(
         headers
             .into_iter()
-            .map(|file_id| (file_label(analysis, loaded, file_id), file_id)),
+            .map(|file_id| (file_label(analysis, file_id), file_id)),
     );
 
-    run_diagnostics_parallel(report, analysis, config, args, loaded, files, modules)
+    run_diagnostics_parallel(report, analysis, config, args, files, modules)
 }
 
 fn do_diagnostics_one(
@@ -613,11 +762,11 @@ fn do_diagnostics_one(
 /// The label a file is reported under. Modules are identified by their module
 /// name, anything else — a header file, in particular — by its path relative
 /// to the project root, since header basenames are not unique across a project.
-fn file_label(analysis: &Analysis, loaded: &LoadResult, file_id: FileId) -> String {
+fn file_label(analysis: &impl LintSource, file_id: FileId) -> String {
     if let Ok(Some(name)) = analysis.module_name(file_id) {
         return name.as_str().to_string();
     }
-    let vfs_path = &loaded.file_path(file_id);
+    let vfs_path = &analysis.file_path(file_id);
     match analysis.project_root(file_id) {
         Ok(Some(project_root)) => reporting::get_relative_path(&project_root, vfs_path)
             .to_string_lossy()
@@ -632,9 +781,10 @@ fn file_label(analysis: &Analysis, loaded: &LoadResult, file_id: FileId) -> Stri
 /// Returns `None` when no specific targets were requested (i.e. lint all),
 /// or `Some(files)` when the user expressed intent to select files — even
 /// if the resulting vec is empty because every target was skipped.
-fn resolve_target_files(
-    analysis: &Analysis,
-    loaded: &LoadResult,
+fn resolve_target_files<L: LintAnalysis>(
+    analysis: &L,
+    project: Project,
+    file_id_of: &dyn Fn(&VfsPath) -> Option<FileId>,
     args: &Lint,
     report: &mut Report<'_>,
 ) -> Result<Option<Vec<(FileId, String)>>> {
@@ -643,7 +793,7 @@ fn resolve_target_files(
     if !args.modules.is_empty() {
         user_selected_targets = true;
         for module in &args.modules {
-            if let Some(file_id) = analysis.module_file_id(loaded.project_input, module)? {
+            if let Some(file_id) = analysis.module_file_id(project, module)? {
                 file_ids.push(file_id);
                 report.human_line(format_args!("module specified: {module}"))?;
             } else {
@@ -674,7 +824,7 @@ fn resolve_target_files(
                     file_name.display()
                 )
             })?;
-            if let Some(file_id) = loaded.file_id(&VfsPath::new_real_path(path.to_string())) {
+            if let Some(file_id) = file_id_of(&VfsPath::new_real_path(path.to_string())) {
                 file_ids.push(file_id);
             } else {
                 // Do not let this pass silently: an unlinted file is otherwise
@@ -693,7 +843,7 @@ fn resolve_target_files(
 
     let resolved = file_ids
         .into_iter()
-        .map(|file_id| (file_id, file_label(analysis, loaded, file_id)))
+        .map(|file_id| (file_id, file_label(analysis, file_id)))
         .collect();
 
     if user_selected_targets {
@@ -703,78 +853,129 @@ fn resolve_target_files(
     }
 }
 
+/// Runs the requested files' diagnostics, streaming reports unless deferred.
+fn collect_diagnostics<L: LintAnalysis>(
+    report: &mut Report<'_>,
+    analysis: &L,
+    project: Project,
+    file_id_of: &dyn Fn(&VfsPath) -> Option<FileId>,
+    diagnostics_config: &DiagnosticsConfig,
+    args: &Lint,
+) -> Result<DiagnosticsResult> {
+    let maybe_files = resolve_target_files(analysis, project, file_id_of, args, report)?;
+
+    if let Some(files) = maybe_files {
+        // User specified --module or --file: only process the resolved
+        // targets. If every target was skipped the vec is empty and we
+        // intentionally do *not* fall back to a full analysis.
+        // Verify app membership to preserve existing behaviour.
+        if let Some(app) = &args.app {
+            let expected_app = AppName(app.to_string());
+            for (file_id, name) in &files {
+                if let Ok(Some(file_app)) = analysis.file_app_name(*file_id)
+                    && file_app != expected_app
+                {
+                    panic!("Module {name} does not belong to app {app}")
+                }
+            }
+        }
+        let modules = files
+            .into_iter()
+            .map(|(file_id, name)| (name, file_id))
+            .collect();
+        run_diagnostics_parallel(
+            report,
+            analysis,
+            diagnostics_config,
+            args,
+            modules,
+            &args.modules,
+        )
+    } else {
+        // No specific targets requested: lint all project files.
+        do_diagnostics_all(
+            report,
+            analysis,
+            &project,
+            diagnostics_config,
+            args,
+            &args.modules,
+        )
+    }
+}
+
+/// Reports results deferred by `--no-stream`, sorted by label.
+fn report_collected<L: LintAnalysis>(
+    report: &mut Report<'_>,
+    analysis: &L,
+    diagnostics_config: &DiagnosticsConfig,
+    args: &Lint,
+    mut initial_diags: Vec<(String, FileId, DiagnosticCollection)>,
+    mut primary_outcome: DiagnosticOutcome,
+) -> Result<DiagnosticsResult> {
+    if args.no_stream && !args.apply_fix && !initial_diags.is_empty() {
+        initial_diags.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
+        for result in &initial_diags {
+            primary_outcome.merge(report_diagnostic_result(
+                report,
+                analysis,
+                diagnostics_config,
+                args,
+                &args.modules,
+                result,
+            )?);
+        }
+    }
+    Ok((initial_diags, primary_outcome))
+}
+
+/// Collects and reports diagnostics on either backend. Fixes are applied
+/// afterwards by the Legacy-only `--apply-fix` step in `do_codemod`.
+fn lint_and_report<H>(
+    report: &mut Report<'_>,
+    loaded: &LoadResult<H>,
+    diagnostics_config: &DiagnosticsConfig,
+    args: &Lint,
+) -> Result<DiagnosticsResult>
+where
+    H: SourceHost,
+    H::Analysis: LintAnalysis,
+{
+    let analysis = loaded.analysis();
+    let file_id_of = |path: &VfsPath| loaded.file_id(path);
+    let (initial_diags, primary_outcome) = collect_diagnostics(
+        report,
+        &analysis,
+        loaded.project_input,
+        &file_id_of,
+        diagnostics_config,
+        args,
+    )?;
+    let (initial_diags, primary_outcome) = report_collected(
+        report,
+        &analysis,
+        diagnostics_config,
+        args,
+        initial_diags,
+        primary_outcome,
+    )?;
+    if !args.apply_fix && !primary_outcome.seen_diagnostics {
+        report.human_line(format_args!("No diagnostics reported"))?;
+    }
+    Ok((initial_diags, primary_outcome))
+}
+
 pub fn do_codemod(
     report: &mut Report<'_>,
     loaded: &mut LoadResult,
     diagnostics_config: &DiagnosticsConfig,
     args: &Lint,
 ) -> Result<LintOutcome> {
-    let (mut initial_diags, mut primary_outcome) = {
-        // We put this in its own block so that analysis is
-        // freed before we apply lints. To apply lints
-        // recursively, we need to update the underlying
-        // analysis_host, which will deadlock if there is
-        // still an active analysis().
-        let analysis = loaded.analysis();
-        let maybe_files = resolve_target_files(&analysis, loaded, args, report)?;
-
-        if let Some(files) = maybe_files {
-            // User specified --module or --file: only process the resolved
-            // targets. If every target was skipped the vec is empty and we
-            // intentionally do *not* fall back to a full analysis.
-            // Verify app membership to preserve existing behaviour.
-            if let Some(app) = &args.app {
-                let expected_app = AppName(app.to_string());
-                for (file_id, name) in &files {
-                    if let Ok(Some(file_app)) = analysis.file_app_name(*file_id)
-                        && file_app != expected_app
-                    {
-                        panic!("Module {name} does not belong to app {app}")
-                    }
-                }
-            }
-            let modules = files
-                .into_iter()
-                .map(|(file_id, name)| (name, file_id))
-                .collect();
-            run_diagnostics_parallel(
-                report,
-                &analysis,
-                diagnostics_config,
-                args,
-                loaded,
-                modules,
-                &args.modules,
-            )?
-        } else {
-            // No specific targets requested: lint all project files.
-            do_diagnostics_all(
-                report,
-                &analysis,
-                &loaded.project_input,
-                diagnostics_config,
-                args,
-                loaded,
-                &args.modules,
-            )?
-        }
-    };
-
-    if args.no_stream && !args.apply_fix && !initial_diags.is_empty() {
-        let analysis = loaded.analysis();
-        initial_diags.sort_by(|(a, _, _), (b, _, _)| a.cmp(b));
-        for result in &initial_diags {
-            primary_outcome.merge(report_diagnostic_result(
-                report,
-                &analysis,
-                diagnostics_config,
-                args,
-                loaded,
-                &args.modules,
-                result,
-            )?);
-        }
-    }
+    // `lint_and_report` frees its analysis before we apply lints. To apply
+    // lints recursively, we need to update the underlying analysis_host,
+    // which will deadlock if there is still an active analysis().
+    let (initial_diags, mut primary_outcome) =
+        lint_and_report(report, loaded, diagnostics_config, args)?;
 
     if args.apply_fix {
         if diagnostics_config.diagnostic_filter.is_empty() {
@@ -787,7 +988,7 @@ pub fn do_codemod(
         let mut filtered_diags = {
             let analysis = loaded.analysis();
             filter_diagnostics(
-                &analysis,
+                Some(&analysis),
                 &args.modules,
                 Some(&diagnostics_config.enabled),
                 &initial_diags,
@@ -807,7 +1008,6 @@ pub fn do_codemod(
                     report,
                     &analysis,
                     args,
-                    loaded,
                     &filtered_diags,
                 )?);
             }
@@ -824,31 +1024,22 @@ pub fn do_codemod(
                 report.info(&format!("Apply fix failed: {err:#}")).ok();
             }
         }
-    } else if !primary_outcome.seen_diagnostics {
-        report.human_line(format_args!("No diagnostics reported"))?;
     }
 
-    if primary_outcome.seen_diagnostics {
-        Ok(LintOutcome::Findings {
-            has_errors: primary_outcome.should_fail,
-        })
-    } else {
-        Ok(LintOutcome::Clean)
-    }
+    Ok(primary_outcome.into_lint_outcome())
 }
 
 fn report_diagnostic_result(
     report: &mut Report<'_>,
-    analysis: &Analysis,
+    analysis: &impl LintSource,
     config: &DiagnosticsConfig,
     args: &Lint,
-    loaded: &LoadResult,
     modules: &[String],
     result: &(String, FileId, DiagnosticCollection),
 ) -> Result<DiagnosticOutcome> {
     let min_severity = args.severity.map(arg_severity);
     let Ok(filtered) = filter_diagnostics(
-        analysis,
+        None,
         modules,
         Some(&config.enabled),
         std::slice::from_ref(result),
@@ -857,14 +1048,13 @@ fn report_diagnostic_result(
     ) else {
         return Ok(DiagnosticOutcome::default());
     };
-    report_filtered_diagnostics(report, analysis, args, loaded, &filtered)
+    report_filtered_diagnostics(report, analysis, args, &filtered)
 }
 
 fn report_filtered_diagnostics(
     report: &mut Report<'_>,
-    analysis: &Analysis,
+    analysis: &impl LintSource,
     args: &Lint,
-    loaded: &LoadResult,
     filtered: &[(String, FileId, Vec<diagnostics::Diagnostic>)],
 ) -> Result<DiagnosticOutcome> {
     let mut outcome = DiagnosticOutcome::default();
@@ -882,7 +1072,7 @@ fn report_filtered_diagnostics(
             continue;
         }
 
-        let vfs_path = &loaded.file_path(*file_id);
+        let vfs_path = &analysis.file_path(*file_id);
         let root_path = &analysis
             .project_root(*file_id)
             .unwrap_or_else(|_| panic!("could not find the project root"))
@@ -919,7 +1109,7 @@ fn get_diagnostics_config(args: &Lint, lint_config: &LintConfig) -> Result<Diagn
 }
 
 fn filter_diagnostics<'a>(
-    db: &Analysis,
+    db: Option<&Analysis>,
     modules: &[String],
     allowed_diagnostics: Option<&EnabledDiagnostics>,
     diags: &'a [(String, FileId, DiagnosticCollection)],
@@ -940,10 +1130,14 @@ fn filter_diagnostics<'a>(
                     .diagnostics_for(file_id)
                     .iter()
                     .filter(|d| {
-                        let form_id = get_form_id_at_offset(db, file_id, d.range.start())
-                            .map(|form_id| InFile::new(file_id, form_id));
+                        // Form lookup needs Legacy HIR, and only constrains
+                        // recursive fixing once forms have changed.
+                        let form_id = || {
+                            db.and_then(|db| get_form_id_at_offset(db, file_id, d.range.start()))
+                                .map(|form_id| InFile::new(file_id, form_id))
+                        };
                         diagnostic_is_allowed(d, allowed_diagnostics)
-                            && check_changes(changed_forms, form_id)
+                            && (changed_forms.is_empty() || check_changes(changed_forms, form_id()))
                             && meets_severity_threshold(d.severity, min_severity)
                     })
                     .cloned()
@@ -1099,7 +1293,14 @@ impl<'a> Lints<'a> {
 
             let new_diagnostics = {
                 let analysis = self.analysis_host.analysis();
-                filter_diagnostics(&analysis, &[], None, &new_diags, &self.changed_forms, None)?
+                filter_diagnostics(
+                    Some(&analysis),
+                    &[],
+                    None,
+                    &new_diags,
+                    &self.changed_forms,
+                    None,
+                )?
             };
             self.diags = diagnostics_by_file_id(&new_diagnostics);
             if !self.diags.is_empty() {
@@ -1752,8 +1953,14 @@ mod tests {
         let mut cli = Fake::default();
         let mut report = Report::for_command(&mut cli, lint.format);
 
-        let error = resolve_target_files(&analysis, &loaded, &lint, &mut report)
-            .expect_err("a missing --file path should return an error");
+        let error = resolve_target_files(
+            &analysis,
+            loaded.project_input,
+            &|path| loaded.file_id(path),
+            &lint,
+            &mut report,
+        )
+        .expect_err("a missing --file path should return an error");
         let message = format!("{error:#}");
 
         assert!(

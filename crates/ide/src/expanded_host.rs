@@ -151,6 +151,7 @@ pub trait SourceHost: sealed::Sealed {
 
     fn source_database(&self) -> &dyn RootQueryDb;
     fn source_database_mut(&mut self) -> &mut dyn RootQueryDb;
+    fn request_cancellation(&mut self);
     fn analysis(&self) -> Self::Analysis;
     fn cleanup_guard(&self) -> HostCleanupGuard;
     fn set_eqwalizer_mode(&mut self, mode: Mode);
@@ -165,6 +166,9 @@ impl SourceHost for AnalysisHost {
     }
     fn source_database_mut(&mut self) -> &mut dyn RootQueryDb {
         self.raw_database_mut()
+    }
+    fn request_cancellation(&mut self) {
+        self.request_cancellation();
     }
     fn analysis(&self) -> Analysis {
         self.analysis()
@@ -188,6 +192,9 @@ impl SourceHost for ExpandedAnalysisHost {
     }
     fn source_database_mut(&mut self) -> &mut dyn RootQueryDb {
         &mut self.db
+    }
+    fn request_cancellation(&mut self) {
+        self.request_cancellation();
     }
     fn analysis(&self) -> ExpandedAnalysis {
         self.analysis()

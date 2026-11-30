@@ -163,6 +163,23 @@ pub fn load_project_from_manifest(
     elp_config: &ElpConfig,
     load_config: LoadConfig,
 ) -> Result<LoadResult> {
+    load_project_from_manifest_into(
+        cli,
+        manifest,
+        elp_config,
+        load_config,
+        AnalysisHost::default(),
+    )
+}
+
+/// Builds the project model and seeds it into an already-selected host.
+pub fn load_project_from_manifest_into<H: SourceHost>(
+    cli: &dyn Cli,
+    manifest: &ProjectManifest,
+    elp_config: &ElpConfig,
+    load_config: LoadConfig,
+    analysis_host: H,
+) -> Result<LoadResult<H>> {
     crate::ensure_rayon_pool();
     log::info!("Loading project: {manifest:?}");
     let pb = cli.spinner("Loading build info");
@@ -174,7 +191,7 @@ pub fn load_project_from_manifest(
     )?;
     pb.finish();
 
-    load_project(cli, project, load_config)
+    load_project_into(cli, project, load_config, analysis_host)
 }
 
 /// Load an already-built project model.

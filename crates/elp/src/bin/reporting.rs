@@ -37,12 +37,16 @@ use elp::cli::Cli;
 use elp::convert;
 use elp_ide::Analysis;
 use elp_ide::AnalysisHost;
+use elp_ide::Cancellable;
 use elp_ide::TextRange;
 use elp_ide::diagnostics;
 use elp_ide::elp_ide_db::EqwalizerDiagnostic;
+use elp_ide::elp_ide_db::LineIndex;
 use elp_ide::elp_ide_db::elp_base_db::AbsPath;
+use elp_ide::elp_ide_db::elp_base_db::AbsPathBuf;
 use elp_ide::elp_ide_db::elp_base_db::FileId;
 use elp_ide::elp_ide_db::elp_base_db::FileMap;
+use elp_ide::elp_ide_db::elp_base_db::ModuleName;
 use elp_ide::elp_ide_db::elp_base_db::VfsPath;
 use elp_ide::elp_ide_db::memory_usage::MemoryUsage;
 use elp_ide::elp_ide_db::memory_usage::memory_usage;
@@ -125,9 +129,36 @@ pub(crate) struct Report<'a> {
     lint_header_written: bool,
 }
 
+/// The source reads a lint report needs, on either selected backend.
+pub(crate) trait LintSource {
+    fn line_index(&self, file_id: FileId) -> Cancellable<Arc<LineIndex>>;
+    fn file_text(&self, file_id: FileId) -> Cancellable<Arc<str>>;
+    fn file_path(&self, file_id: FileId) -> VfsPath;
+    fn project_root(&self, file_id: FileId) -> Cancellable<Option<AbsPathBuf>>;
+    fn module_name(&self, file_id: FileId) -> Cancellable<Option<ModuleName>>;
+}
+
+impl LintSource for Analysis {
+    fn line_index(&self, file_id: FileId) -> Cancellable<Arc<LineIndex>> {
+        Analysis::line_index(self, file_id)
+    }
+    fn file_text(&self, file_id: FileId) -> Cancellable<Arc<str>> {
+        Analysis::file_text(self, file_id)
+    }
+    fn file_path(&self, file_id: FileId) -> VfsPath {
+        Analysis::file_path(self, file_id)
+    }
+    fn project_root(&self, file_id: FileId) -> Cancellable<Option<AbsPathBuf>> {
+        Analysis::project_root(self, file_id)
+    }
+    fn module_name(&self, file_id: FileId) -> Cancellable<Option<ModuleName>> {
+        Analysis::module_name(self, file_id)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct IdeDiagnosticContext<'a> {
-    pub analysis: &'a Analysis,
+    pub analysis: &'a dyn LintSource,
     pub file_id: FileId,
     pub path: Option<&'a Path>,
     pub use_cli_severity: bool,
@@ -698,7 +729,7 @@ pub fn get_relative_path<'a>(root: &AbsPath, file: &'a VfsPath) -> &'a Path {
 }
 
 pub(crate) fn related_information_lines(
-    analysis: &Analysis,
+    analysis: &dyn LintSource,
     file_id: FileId,
     diagnostic: &diagnostics::Diagnostic,
 ) -> Result<Vec<String>> {

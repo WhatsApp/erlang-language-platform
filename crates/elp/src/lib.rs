@@ -19,7 +19,7 @@ use std::sync::LazyLock;
 use anyhow::Result;
 use anyhow::anyhow;
 use elp_ide::Analysis;
-use elp_ide::AnalysisHost;
+use elp_ide::SourceHost;
 use elp_ide::diagnostics::LintConfig;
 use elp_ide::elp_ide_db::elp_base_db::FileId;
 use elp_syntax::SmolStr;
@@ -140,6 +140,13 @@ pub fn sort_by_file_size_descending<T>(
 /// Our grammar cannot handle it at the moment, so we keep a list of
 /// these modules to skip when doing elp parsing for CI.
 pub fn otp_file_to_ignore(db: &Analysis, file_id: FileId) -> bool {
+    db.module_name(file_id)
+        .unwrap()
+        .is_some_and(|module_name| otp_module_to_ignore(module_name.as_str()))
+}
+
+/// The module-name test behind `otp_file_to_ignore`, for any selected backend.
+pub fn otp_module_to_ignore(module_name: &str) -> bool {
     static SET: LazyLock<FxHashSet<SmolStr>> = LazyLock::new(|| {
         [
             "ttb",
@@ -162,11 +169,7 @@ pub fn otp_file_to_ignore(db: &Analysis, file_id: FileId) -> bool {
         .collect()
     });
 
-    if let Some(module_name) = db.module_name(file_id).unwrap() {
-        SET.contains(module_name.as_str())
-    } else {
-        false
-    }
+    SET.contains(module_name)
 }
 
 // ---------------------------------------------------------------------
@@ -209,11 +212,11 @@ pub fn read_lint_config_file(
 
 /// Apply dynamic call patterns from a lint config to the database.
 /// Call this whenever a lint config is loaded or updated.
-pub fn apply_lint_config(analysis_host: &mut AnalysisHost, lint_config: &LintConfig) {
+pub fn apply_lint_config(analysis_host: &mut impl SourceHost, lint_config: &LintConfig) {
     analysis_host.request_cancellation();
 
     let patterns = lint_config.dynamic_calls.parse();
-    let db = analysis_host.raw_database_mut();
+    let db = analysis_host.source_database_mut();
     elp_ide::elp_ide_db::elp_base_db::ExtraDynamicCallPatternsInput::set(
         db,
         Arc::new(elp_ide::elp_ide_db::elp_base_db::build_index(patterns)),

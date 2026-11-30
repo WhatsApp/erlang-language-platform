@@ -868,7 +868,7 @@ fn run_daemon_server(args: &DaemonRun, query_config: &BuckQueryConfig) -> Result
     // Read .elp_lint.toml (walks up from the project root); missing → default;
     // parse error at spawn → fail fast. Reloaded on watchman events.
     let lint_config = read_lint_config_file(&root, None)?;
-    elp::apply_lint_config(&mut loaded.analysis_host, &lint_config);
+    elp::apply_lint_config(&mut *loaded.analysis_host, &lint_config);
 
     let mut state = DaemonState {
         loaded,
@@ -1025,7 +1025,7 @@ fn handle_connection(
             };
             state.watchman.set_project_dirs(&state.loaded);
             // Fresh analysis_host loses the lint config; re-apply.
-            elp::apply_lint_config(&mut state.loaded.analysis_host, &state.lint_config);
+            elp::apply_lint_config(&mut *state.loaded.analysis_host, &state.lint_config);
             cli.info(&format!(
                 "Project reloaded in {}",
                 format_duration(reload_start.elapsed())
@@ -1037,7 +1037,7 @@ fn handle_connection(
             match read_lint_config_file(ctx.project, None) {
                 Ok(new_config) => {
                     state.lint_config = new_config;
-                    elp::apply_lint_config(&mut state.loaded.analysis_host, &state.lint_config);
+                    elp::apply_lint_config(&mut *state.loaded.analysis_host, &state.lint_config);
                 }
                 Err(e) => {
                     let _ = writeln!(
