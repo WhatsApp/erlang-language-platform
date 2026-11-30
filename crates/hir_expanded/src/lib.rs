@@ -14,6 +14,7 @@
 //! and accepted as a successor of the current version, it will replace the original.
 
 pub mod macro_input;
+pub mod source;
 
 use std::fmt;
 use std::panic::RefUnwindSafe;

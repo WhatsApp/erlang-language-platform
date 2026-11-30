@@ -16,15 +16,12 @@ use elp_base_db::Project;
 use elp_base_db::eetf::Term;
 use fxhash::FxHashMap;
 use hir::FormList;
-#[cfg(test)]
 use hir::InFile;
 use hir::MacroName;
 use hir::db::DefDatabase;
 use hir::form_list::FormIdMap;
-#[cfg(test)]
 use hir::form_list::PPConditionResult;
 use hir::preprocessor::PreprocessorAnalysis;
-#[cfg(test)]
 use hir::preprocessor::PreprocessorFailure;
 use hir::preprocessor::PreprocessorMacroDefs;
 use thiserror::Error;
@@ -33,14 +30,12 @@ use super::*;
 
 #[derive(Clone, Debug, PartialEq)]
 enum DefinitionValue {
-    #[cfg(test)]
     Written(InFile<DefineId>),
     Flag,
     Configured(Term),
 }
 
 #[derive(Debug, PartialEq)]
-#[cfg(test)]
 struct Definitions {
     written: Arc<FxHashMap<MacroName, InFile<DefineId>>>,
     values: Arc<FxHashMap<MacroName, DefinitionValue>>,
@@ -57,7 +52,6 @@ struct ContextData {
     values: Arc<FxHashMap<MacroName, DefinitionValue>>,
 }
 
-#[cfg(test)]
 impl ContextData {
     fn before_form(&self, id: FormId<ast::Form>) -> Option<Result<Definitions, MacroContextError>> {
         self.form_id_map.range(id)?;
@@ -120,9 +114,10 @@ pub enum MacroContextError {
     Unresolved { name: Name },
     #[error("macro {name} has no matching function-like arity")]
     WrongArity { name: Name },
+    #[error("the definition context has changed")]
+    StaleContext,
 }
 
-#[cfg(test)]
 fn resolve_definition(
     definitions: &Definitions,
     name: MacroName,
@@ -151,7 +146,6 @@ fn resolve_definition(
         .ok_or(MacroContextError::Unresolved { name: *name.name() })
 }
 
-#[cfg(test)]
 fn file_macro_contexts(
     db: &dyn DefDatabase,
     file_id: FileId,
@@ -163,6 +157,22 @@ fn file_macro_contexts(
 fn file_macro_contexts_interned(
     db: &dyn DefDatabase,
     fid: InternedFileId,
+) -> Result<Arc<ContextData>, MacroContextError> {
+    file_macro_contexts_impl(db, fid, true)
+}
+
+#[salsa::tracked(returns(clone))]
+fn file_macro_availability_interned(
+    db: &dyn DefDatabase,
+    fid: InternedFileId,
+) -> Result<Arc<ContextData>, MacroContextError> {
+    file_macro_contexts_impl(db, fid, false)
+}
+
+fn file_macro_contexts_impl(
+    db: &dyn DefDatabase,
+    fid: InternedFileId,
+    compute_macro_defs: bool,
 ) -> Result<Arc<ContextData>, MacroContextError> {
     let file_id = fid.file_id(db);
     let app = db
@@ -200,7 +210,11 @@ fn file_macro_contexts_interned(
             .for_expanded_forms(),
     );
     let analysis = db.file_preprocessor_analysis(file_id, environment.clone());
-    let macro_defs = db.file_macro_defs(file_id, environment);
+    let macro_defs = if compute_macro_defs {
+        db.file_macro_defs(file_id, environment)
+    } else {
+        Arc::default()
+    };
     Ok(Arc::new(ContextData {
         app,
         project: app.project(db),
@@ -214,5 +228,14 @@ fn file_macro_contexts_interned(
 
 #[cfg(test)]
 mod demand_tests;
+mod expansion;
+pub use expansion::ExpandedForm;
+pub use expansion::ExpandedProjection;
+pub use expansion::ExpandedTokenId;
+pub use expansion::ExpandedTokenOrigin;
+pub use expansion::ExpansionError;
+pub use expansion::ExpansionId;
+pub use expansion::FormExpansion;
+
 #[cfg(test)]
 mod tests;

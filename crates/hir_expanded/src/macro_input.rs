@@ -80,7 +80,6 @@ pub(crate) struct MacroInputData {
     calls: Vec<CallData>,
 }
 
-#[cfg(test)]
 fn form_macro_input(
     db: &dyn RootQueryDb,
     file_id: FileId,
@@ -220,23 +219,38 @@ fn token_span(tokens: &[MacroToken], indices: Range<usize>) -> TokenSpan {
     }
 }
 
-fn macro_name_index(tokens: &[MacroToken], question: usize) -> Option<usize> {
-    if tokens[question].kind != SyntaxKind::ANON_QMARK
+pub(super) trait MacroTokenLike {
+    fn kind(&self) -> SyntaxKind;
+    fn text(&self) -> &str;
+}
+
+impl MacroTokenLike for MacroToken {
+    fn kind(&self) -> SyntaxKind {
+        self.kind
+    }
+
+    fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+fn macro_name_index<T: MacroTokenLike>(tokens: &[T], question: usize) -> Option<usize> {
+    if tokens[question].kind() != SyntaxKind::ANON_QMARK
         || tokens[..question]
             .iter()
-            .rfind(|token| !token.kind.is_trivia())
-            .is_some_and(|token| token.kind == SyntaxKind::ANON_QMARK)
+            .rfind(|token| !token.kind().is_trivia())
+            .is_some_and(|token| token.kind() == SyntaxKind::ANON_QMARK)
     {
         return None;
     }
     next_non_trivia_index(tokens, question)
-        .filter(|&index| matches!(tokens[index].kind, SyntaxKind::ATOM | SyntaxKind::VAR))
+        .filter(|&index| matches!(tokens[index].kind(), SyntaxKind::ATOM | SyntaxKind::VAR))
 }
 
-fn next_non_trivia_index(tokens: &[MacroToken], index: usize) -> Option<usize> {
+fn next_non_trivia_index<T: MacroTokenLike>(tokens: &[T], index: usize) -> Option<usize> {
     tokens[index + 1..]
         .iter()
-        .position(|token| !token.kind.is_trivia())
+        .position(|token| !token.kind().is_trivia())
         .map(|offset| index + offset + 1)
 }
 
@@ -246,7 +260,11 @@ struct ScannedArguments {
     call_end: usize,
 }
 
-fn scan_macro_arguments(tokens: &[MacroToken], opening: usize, limit: usize) -> ScannedArguments {
+fn scan_macro_arguments<T: MacroTokenLike>(
+    tokens: &[T],
+    opening: usize,
+    limit: usize,
+) -> ScannedArguments {
     let mut expected_closes = Vec::new();
     let mut argument_ranges = Vec::new();
     let mut argument_start = opening + 1;
@@ -256,11 +274,11 @@ fn scan_macro_arguments(tokens: &[MacroToken], opening: usize, limit: usize) -> 
     let mut index = opening + 1;
     while index < limit.min(tokens.len()) {
         let token = &tokens[index];
-        if !token.kind.is_trivia() {
+        if !token.kind().is_trivia() {
             call_end = index + 1;
         }
         if expected_closes.is_empty() {
-            match token.kind {
+            match token.kind() {
                 SyntaxKind::ANON_COMMA => {
                     argument_ranges.push(argument_start..index);
                     argument_start = index + 1;
@@ -280,7 +298,7 @@ fn scan_macro_arguments(tokens: &[MacroToken], opening: usize, limit: usize) -> 
         }
         if let Some(close) = opening_delimiter(tokens, index) {
             expected_closes.push(close);
-        } else if expected_closes.last() == Some(&token.kind) {
+        } else if expected_closes.last() == Some(&token.kind()) {
             expected_closes.pop();
         }
         index += 1;
@@ -296,13 +314,13 @@ fn scan_macro_arguments(tokens: &[MacroToken], opening: usize, limit: usize) -> 
     }
 }
 
-fn has_non_trivia(tokens: &[MacroToken]) -> bool {
-    tokens.iter().any(|token| !token.kind.is_trivia())
+fn has_non_trivia<T: MacroTokenLike>(tokens: &[T]) -> bool {
+    tokens.iter().any(|token| !token.kind().is_trivia())
 }
 
-fn opening_delimiter(tokens: &[MacroToken], index: usize) -> Option<SyntaxKind> {
+fn opening_delimiter<T: MacroTokenLike>(tokens: &[T], index: usize) -> Option<SyntaxKind> {
     let token = &tokens[index];
-    match token.kind {
+    match token.kind() {
         SyntaxKind::ANON_LPAREN => Some(SyntaxKind::ANON_RPAREN),
         SyntaxKind::ANON_LBRACK => Some(SyntaxKind::ANON_RBRACK),
         SyntaxKind::ANON_LBRACE => Some(SyntaxKind::ANON_RRACE),
@@ -321,20 +339,27 @@ fn opening_delimiter(tokens: &[MacroToken], index: usize) -> Option<SyntaxKind> 
     }
 }
 
-fn fun_opens_block(tokens: &[MacroToken], index: usize) -> bool {
+fn fun_opens_block<T: MacroTokenLike>(tokens: &[T], index: usize) -> bool {
     let mut following = tokens[index + 1..]
         .iter()
-        .filter(|token| !token.kind.is_trivia());
-    match following.next().map(|token| token.kind) {
+        .filter(|token| !token.kind().is_trivia());
+    match following.next().map(MacroTokenLike::kind) {
         Some(SyntaxKind::ANON_LPAREN) => true,
         Some(SyntaxKind::VAR) => {
-            following.next().map(|token| token.kind) == Some(SyntaxKind::ANON_LPAREN)
+            following.next().map(MacroTokenLike::kind) == Some(SyntaxKind::ANON_LPAREN)
         }
         _ => false,
     }
 }
 
 mod context;
+pub use context::ExpandedForm;
+pub use context::ExpandedProjection;
+pub use context::ExpandedTokenId;
+pub use context::ExpandedTokenOrigin;
+pub use context::ExpansionError;
+pub use context::ExpansionId;
+pub use context::FormExpansion;
 pub use context::MacroContextError;
 
 #[cfg(test)]
