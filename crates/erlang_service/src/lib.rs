@@ -736,8 +736,12 @@ fn decode_errors(buf: &[u8]) -> Result<Vec<ParseError>> {
         type Output = String;
         fn try_match(&self, input: &'a eetf::Term) -> pattern::Result<'a, Self::Output> {
             match input {
-                eetf::Term::ByteList(bytes) => std::str::from_utf8(&bytes.bytes)
+                eetf::Term::ByteList(eetf::ByteList { bytes })
+                | eetf::Term::Binary(eetf::Binary { bytes }) => std::str::from_utf8(bytes)
                     .map(ToString::to_string)
+                    .map_err(|_| self.unmatched(input)),
+                eetf::Term::List(_) => pattern::Str(pattern::Unicode)
+                    .try_match(input)
                     .map_err(|_| self.unmatched(input)),
                 _ => Err(self.unmatched(input)),
             }
@@ -1232,6 +1236,505 @@ mod tests {
             Err(err) => err.to_string(),
         };
         expected.assert_eq(&actual);
+    }
+
+    fn unicode_list(text: &str) -> Term {
+        eetf::List::from(
+            text.chars()
+                .map(|c| eetf::FixInteger::from(c as i32).into())
+                .collect::<Vec<_>>(),
+        )
+        .into()
+    }
+
+    fn byte_list(text: &str) -> Term {
+        eetf::ByteList::from(text).into()
+    }
+
+    fn range(start: i32, end: i32) -> Term {
+        eetf::Tuple::from(vec![
+            eetf::FixInteger::from(start).into(),
+            eetf::FixInteger::from(end).into(),
+        ])
+        .into()
+    }
+
+    fn decode_diagnostic(strings: [Term; 4], location: Term) -> Result<Vec<ParseError>> {
+        let [path, error_path, msg, code] = strings;
+        let term: Term = eetf::List::from(vec![
+            eetf::Tuple::from(vec![path, error_path, location, msg, code]).into(),
+        ])
+        .into();
+        let mut buf = Vec::new();
+        term.encode(&mut buf).unwrap();
+        decode_errors(&buf)
+    }
+
+    #[test]
+    fn unicode_diagnostic_strings_and_normal_location() {
+        let actual = decode_diagnostic(
+            [
+                unicode_list("/src/λ_🦀.erl"),
+                byte_list("ignored"),
+                unicode_list("diagnostic λ 🦀"),
+                unicode_list("L1260"),
+            ],
+            range(12, 4),
+        )
+        .unwrap();
+        let expected = vec![ParseError {
+            path: "/src/λ_🦀.erl".into(),
+            location: Some(DiagnosticLocation::Normal(TextRange::new(
+                4.into(),
+                12.into(),
+            ))),
+            msg: "diagnostic λ 🦀".into(),
+            code: "L1260".into(),
+        }];
+        assert_eq_expected!(expected, actual);
+    }
+
+    #[test]
+    fn unicode_diagnostic_included_file_location() {
+        let actual = decode_diagnostic(
+            [
+                unicode_list("/src/λ.erl"),
+                unicode_list("/include/🦀.hrl"),
+                byte_list("Issue in included file"),
+                byte_list("L1260"),
+            ],
+            eetf::List::from(vec![range(30, 10), range(9, 2)]).into(),
+        )
+        .unwrap();
+        let expected = vec![ParseError {
+            path: "/src/λ.erl".into(),
+            location: Some(DiagnosticLocation::Included {
+                file_attribute_location: TextRange::new(10.into(), 30.into()),
+                error_path: "/include/🦀.hrl".into(),
+                error_location: TextRange::new(2.into(), 9.into()),
+            }),
+            msg: "Issue in included file".into(),
+            code: "L1260".into(),
+        }];
+        assert_eq_expected!(expected, actual);
+    }
+
+    #[test]
+    fn unicode_diagnostic_scalar_boundaries_and_empty_list() {
+        for expected_text in [
+            "",
+            "\0\u{7f}\u{80}\u{ff}\u{100}\u{d7ff}\u{e000}\u{ffff}\u{10000}\u{10ffff}",
+        ] {
+            let actual = decode_diagnostic(
+                [
+                    byte_list("test.erl"),
+                    byte_list("ignored"),
+                    unicode_list(expected_text),
+                    byte_list("L1260"),
+                ],
+                eetf::Atom::from("none").into(),
+            )
+            .unwrap();
+            assert_eq_expected!(expected_text, actual[0].msg);
+            assert_eq_expected!(None, actual[0].location);
+        }
+        let big_scalar: Term =
+            eetf::List::from(vec![eetf::BigInteger::from(0x1f980_u32).into()]).into();
+        let actual = decode_diagnostic(
+            [
+                byte_list("test.erl"),
+                byte_list("ignored"),
+                big_scalar,
+                byte_list("L1260"),
+            ],
+            eetf::Atom::from("none").into(),
+        )
+        .unwrap();
+        assert_eq_expected!("🦀", actual[0].msg);
+    }
+
+    #[test]
+    fn unicode_diagnostic_byte_list_compatibility() {
+        for expected_text in ["", "ASCII", "é λ 🦀"] {
+            let actual = decode_diagnostic(
+                [
+                    byte_list("test.erl"),
+                    byte_list("ignored"),
+                    byte_list(expected_text),
+                    byte_list("L1260"),
+                ],
+                eetf::Atom::from("none").into(),
+            )
+            .unwrap();
+            assert_eq_expected!(expected_text, actual[0].msg);
+        }
+    }
+
+    #[test]
+    fn unicode_diagnostic_rejects_invalid_strings_in_every_field() {
+        let invalid_scalars = [-1, 0xd800, 0xdfff, 0x110000, i32::MAX];
+        let mut invalid = invalid_scalars
+            .into_iter()
+            .map(|value| eetf::List::from(vec![eetf::FixInteger::from(value).into()]).into())
+            .collect::<Vec<Term>>();
+        invalid.extend([
+            eetf::List::from(vec![eetf::BigInteger::from(u64::MAX).into()]).into(),
+            eetf::List::from(vec![eetf::BigInteger::from(-1_i64).into()]).into(),
+            eetf::List::from(vec![eetf::Atom::from("bad").into()]).into(),
+            eetf::List::from(vec![eetf::Float::try_from(65.0_f64).unwrap().into()]).into(),
+            eetf::List::from(vec![unicode_list("nested")]).into(),
+            eetf::ImproperList::from((
+                vec![eetf::FixInteger::from(65).into()],
+                eetf::Atom::from("tail").into(),
+            ))
+            .into(),
+            eetf::Atom::from("not_a_string").into(),
+            eetf::Binary::from(vec![0xff]).into(),
+            eetf::Binary::from(vec![0xc0, 0x80]).into(),
+            eetf::Binary::from(vec![0xe2, 0x82]).into(),
+            eetf::Binary::from(vec![0xed, 0xa0, 0x80]).into(),
+            eetf::ByteList::from(vec![0xff]).into(),
+            eetf::ByteList::from(vec![0xc0, 0x80]).into(),
+            eetf::ByteList::from(vec![0xe2, 0x82]).into(),
+        ]);
+        for bad in invalid {
+            for field in 0..4 {
+                let mut strings = [
+                    byte_list("test.erl"),
+                    byte_list("ignored"),
+                    byte_list("message"),
+                    byte_list("L1260"),
+                ];
+                strings[field] = bad.clone();
+                let error = decode_diagnostic(strings, range(0, 1)).unwrap_err();
+                assert!(
+                    error.to_string().starts_with("Failed to decode errors:"),
+                    "field {field}: {bad:?}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_unicode_file_diagnostics_preserve_parse_result() {
+        let connection = Connection::start().unwrap();
+        for expected_filename in ["virtual.erl", "λ_🦀.erl"] {
+            let source = format!(
+                "-module(unicode_diagnostics).\n-file(\"{expected_filename}\", 1).\n-warning(\"native warning\").\n"
+            );
+            let warning_start = source.find("warning").unwrap() as u32;
+            let warning_end = warning_start + "warning".len() as u32;
+            let response = connection.request_parse(
+                ParseRequest {
+                    options: vec![],
+                    file_id: FileId::from_raw(0),
+                    path: "unicode_diagnostics.erl".into(),
+                    format: Format::OffsetEtf,
+                    file_text: source.into(),
+                },
+                || (),
+                &|_, _, _| None,
+            );
+            assert!(
+                response.errors.is_empty(),
+                "{expected_filename}: {:?}",
+                response.errors
+            );
+            assert!(
+                !response.ast.is_empty(),
+                "{expected_filename}: parse result must retain its AST"
+            );
+            Term::decode(response.ast.as_slice()).expect("native AST must remain valid ETF");
+            assert_eq_expected!(2, response.warnings.len());
+            let warning = &response.warnings[1];
+            assert_eq_expected!("unicode_diagnostics.erl", warning.path.to_str().unwrap());
+            assert_eq_expected!("E1523", warning.code);
+            assert_eq_expected!("-warning(\"native warning\").", warning.msg);
+            let Some(DiagnosticLocation::Included {
+                error_path,
+                error_location,
+                ..
+            }) = &warning.location
+            else {
+                panic!("{expected_filename}: expected included FILE location: {warning:?}");
+            };
+            assert_eq_expected!(expected_filename, error_path.to_str().unwrap());
+            let expected_range = TextRange::new(warning_start.into(), warning_end.into());
+            assert_eq_expected!(&expected_range, error_location);
+        }
+    }
+
+    #[test]
+    fn native_unicode_atom_diagnostic_preserves_parse_result() {
+        let connection = Connection::start().unwrap();
+        let response = connection.request_parse(
+            ParseRequest {
+                options: vec![],
+                file_id: FileId::from_raw(0),
+                path: "unicode_atom.erl".into(),
+                format: Format::OffsetEtf,
+                file_text: "-module(unicode_atom).\n'λ_🦀'() -> ok.\n".into(),
+            },
+            || (),
+            &|_, _, _| None,
+        );
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert!(!response.ast.is_empty(), "parse result must retain its AST");
+        Term::decode(response.ast.as_slice()).expect("native AST must remain valid ETF");
+        assert_eq_expected!(1, response.warnings.len());
+        let warning = &response.warnings[0];
+        assert_eq_expected!("unicode_atom.erl", warning.path.to_str().unwrap());
+        assert_eq_expected!("L1230", warning.code);
+        assert_eq_expected!("function 'λ_🦀'/0 is unused", warning.msg);
+        assert!(matches!(
+            warning.location,
+            Some(DiagnosticLocation::Normal(_))
+        ));
+    }
+
+    fn native_latin1_atom_diagnostics(name: &str) -> ParseResult {
+        Connection::start().unwrap().request_parse(
+            ParseRequest {
+                options: vec![],
+                file_id: FileId::from_raw(0),
+                path: "latin1_atom.erl".into(),
+                format: Format::OffsetEtf,
+                file_text: format!("-module(latin1_atom).\n'{name}'() -> ok.\n").into(),
+            },
+            || (),
+            &|_, _, _| None,
+        )
+    }
+
+    #[test]
+    fn native_latin1_atom_diagnostic_preserves_parse_result() {
+        let response = native_latin1_atom_diagnostics("café");
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert!(!response.ast.is_empty(), "parse result must retain its AST");
+        Term::decode(response.ast.as_slice()).expect("native AST must remain valid ETF");
+        assert_eq_expected!(1, response.warnings.len());
+        assert_eq_expected!("L1230", response.warnings[0].code);
+        assert_eq_expected!("function café/0 is unused", response.warnings[0].msg);
+    }
+
+    #[test]
+    fn native_latin1_atom_diagnostic_does_not_reinterpret_utf8_looking_bytes() {
+        let response = native_latin1_atom_diagnostics("Ã©");
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert!(!response.ast.is_empty(), "parse result must retain its AST");
+        Term::decode(response.ast.as_slice()).expect("native AST must remain valid ETF");
+        assert_eq_expected!(1, response.warnings.len());
+        assert_eq_expected!("L1230", response.warnings[0].code);
+        assert_eq_expected!("function 'Ã©'/0 is unused", response.warnings[0].msg);
+    }
+
+    #[test]
+    fn unicode_diagnostic_utf8_binary_fields() {
+        for expected_text in ["binary", "", "é λ 🦀", "Ã©"] {
+            let strings = std::array::from_fn(|_| {
+                eetf::Binary::from(expected_text.as_bytes().to_vec()).into()
+            });
+            let actual = decode_diagnostic(
+                strings,
+                eetf::List::from(vec![range(1, 2), range(3, 4)]).into(),
+            )
+            .unwrap();
+            let expected = vec![ParseError {
+                path: expected_text.into(),
+                location: Some(DiagnosticLocation::Included {
+                    file_attribute_location: TextRange::new(1.into(), 2.into()),
+                    error_path: expected_text.into(),
+                    error_location: TextRange::new(3.into(), 4.into()),
+                }),
+                msg: expected_text.into(),
+                code: expected_text.into(),
+            }];
+            assert_eq_expected!(expected, actual);
+        }
+    }
+
+    #[test]
+    fn native_latin1_file_diagnostics_preserve_filename() {
+        let connection = Connection::start().unwrap();
+        for expected_filename in ["café.erl", "Ã©.erl"] {
+            let source = format!(
+                "-module(latin1_file).\n-file(\"{expected_filename}\", 1).\n-warning(\"native warning\").\n"
+            );
+            let response = connection.request_parse(
+                ParseRequest {
+                    options: vec![],
+                    file_id: FileId::from_raw(0),
+                    path: "latin1_file.erl".into(),
+                    format: Format::OffsetEtf,
+                    file_text: source.into(),
+                },
+                || (),
+                &|_, _, _| None,
+            );
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            assert!(!response.ast.is_empty(), "parse result must retain its AST");
+            Term::decode(response.ast.as_slice()).expect("native AST must remain valid ETF");
+            assert_eq_expected!(2, response.warnings.len());
+            let warning = &response.warnings[1];
+            assert_eq_expected!("E1523", warning.code);
+            assert_eq_expected!("-warning(\"native warning\").", warning.msg);
+            let Some(DiagnosticLocation::Included { error_path, .. }) = &warning.location else {
+                panic!("expected included FILE location: {warning:?}");
+            };
+            assert_eq_expected!(expected_filename, error_path.to_str().unwrap());
+        }
+    }
+
+    #[test]
+    fn native_unicode_request_paths_preserve_filename() {
+        let connection = Connection::start().unwrap();
+        for expected_path in [
+            "/src/plain.erl",
+            "/src/café.erl",
+            "/src/Ã©.erl",
+            "/src/λ_🦀.erl",
+        ] {
+            for format in [Format::OffsetEtf, Format::Text] {
+                let response = connection.request_parse(
+                    ParseRequest {
+                        options: vec![],
+                        file_id: FileId::from_raw(0),
+                        path: expected_path.into(),
+                        format,
+                        file_text: "-module(path_probe).\n-warning(\"native warning\").\n".into(),
+                    },
+                    || (),
+                    &|_, _, _| None,
+                );
+                assert!(response.errors.is_empty(), "{:?}", response.errors);
+                assert!(!response.ast.is_empty(), "parse result must retain its AST");
+                assert_eq_expected!(1, response.warnings.len());
+                let warning = &response.warnings[0];
+                assert_eq_expected!(expected_path, warning.path.to_str().unwrap());
+                assert_eq_expected!("E1523", warning.code);
+                assert_eq_expected!("-warning(\"native warning\").", warning.msg);
+                assert!(matches!(
+                    warning.location,
+                    Some(DiagnosticLocation::Normal(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn native_unicode_include_paths_preserve_filenames() {
+        let connection = Connection::start().unwrap();
+        for (expected_path, expected_include_name, expected_header_path) in [
+            ("/src/plain.erl", "header.hrl", "/include/café.hrl"),
+            ("/src/café.erl", "café.hrl", "/include/café.hrl"),
+            ("/src/Ã©.erl", "header.hrl", "/include/Ã©.hrl"),
+            ("/src/λ_🦀.erl", "λ_🦀.hrl", "/include/λ_🦀.hrl"),
+        ] {
+            for format in [Format::OffsetEtf, Format::Text] {
+                let response = connection.request_parse(
+                    ParseRequest {
+                        options: vec![],
+                        file_id: FileId::from_raw(0),
+                        path: expected_path.into(),
+                        format,
+                        file_text: format!(
+                            "-module(path_probe).\n-include(\"{expected_include_name}\").\n"
+                        )
+                        .into(),
+                    },
+                    || (),
+                    &|file_id, include_type, name| {
+                        (file_id == FileId::from_raw(0)
+                            && include_type == IncludeType::Normal
+                            && name == expected_include_name)
+                            .then(|| {
+                                (
+                                    expected_header_path.into(),
+                                    FileId::from_raw(1),
+                                    "-warning(\"header warning\").\n".into(),
+                                )
+                            })
+                    },
+                );
+                assert!(response.errors.is_empty(), "{:?}", response.errors);
+                assert!(!response.ast.is_empty(), "parse result must retain its AST");
+                assert_eq_expected!(2, response.warnings.len());
+                for warning in &response.warnings {
+                    assert_eq_expected!(expected_path, warning.path.to_str().unwrap());
+                }
+                let warning = &response.warnings[1];
+                assert_eq_expected!("E1523", warning.code);
+                assert_eq_expected!("-warning(\"header warning\").", warning.msg);
+                let Some(DiagnosticLocation::Included {
+                    error_path,
+                    error_location,
+                    file_attribute_location,
+                }) = &warning.location
+                else {
+                    panic!("expected included-file location: {warning:?}");
+                };
+                assert_eq_expected!(expected_header_path, error_path.to_str().unwrap());
+                let expected_range = TextRange::new(1.into(), 8.into());
+                assert_eq_expected!(&expected_range, error_location);
+                assert_eq!(
+                    Some(DiagnosticLocation::Normal(*file_attribute_location)),
+                    response.warnings[0].location,
+                    "the wrapper and included warning must refer to the same include site"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_unicode_lib_and_doc_include_names() {
+        let connection = Connection::start().unwrap();
+        for (expected_name, expected_type, directive, contents) in [
+            (
+                "λ_🦀.hrl",
+                IncludeType::Lib,
+                "-include_lib(\"λ_🦀.hrl\").",
+                "-warning(\"header warning\").\n",
+            ),
+            (
+                "λ_🦀.md",
+                IncludeType::Doc,
+                "-moduledoc {file, \"λ_🦀.md\"}.",
+                "# Unicode documentation\n",
+            ),
+        ] {
+            let callback_seen = std::cell::Cell::new(false);
+            let response = connection.request_parse(
+                ParseRequest {
+                    options: vec![],
+                    file_id: FileId::from_raw(0),
+                    path: "/src/λ_🦀.erl".into(),
+                    format: Format::OffsetEtf,
+                    file_text: format!("-module(path_probe).\n{directive}\n").into(),
+                },
+                || (),
+                &|file_id, include_type, name| {
+                    (file_id == FileId::from_raw(0)
+                        && include_type == expected_type
+                        && name == expected_name)
+                        .then(|| {
+                            callback_seen.set(true);
+                            (
+                                format!("/include/{expected_name}"),
+                                FileId::from_raw(1),
+                                contents.into(),
+                            )
+                        })
+                },
+            );
+            assert!(
+                callback_seen.get(),
+                "expected Unicode include callback: {:?}",
+                response.errors
+            );
+            assert!(response.errors.is_empty(), "{:?}", response.errors);
+            assert!(!response.ast.is_empty(), "parse result must retain its AST");
+            Term::decode(response.ast.as_slice()).expect("native AST must remain valid ETF");
+        }
     }
 
     #[test]

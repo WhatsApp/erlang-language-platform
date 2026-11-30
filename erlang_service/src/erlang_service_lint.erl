@@ -12,7 +12,8 @@
 %% Placeholder module name bound to `?MODULE` when a header is analysed on its own.
 -define(HEADER_MODULE, 'ELP_HEADER').
 
-run(Id, [FileName, FileId, Options0, FileText, PostProcess, Deterministic]) ->
+run(Id, [FileNameUtf8, FileId, Options0, FileText, PostProcess, Deterministic]) ->
+    FileName = unicode:characters_to_list(list_to_binary(FileNameUtf8)),
     Options = parse_options(FileName, Options0, Deterministic),
     case extract_forms(Id, FileName, FileId, FileText, Options) of
         {ok, Forms0} ->
@@ -171,7 +172,17 @@ format_errors(Forms, OriginalPath, Warnings) ->
             format_error(Forms, OriginalPath, Path, Warning)
          || {Path, FileWarnings} <- Warnings, Warning <- FileWarnings
         ]),
-    term_to_binary(Formatted).
+    Utf8Formatted = [
+        {
+            unicode:characters_to_binary(Path),
+            unicode:characters_to_binary(ErrorPath),
+            Location,
+            unicode:characters_to_binary(Message),
+            unicode:characters_to_binary(Code)
+        }
+     || {Path, ErrorPath, Location, Message, Code} <- Formatted
+    ],
+    term_to_binary(Utf8Formatted).
 
 -spec format_error(
     AbsForms,

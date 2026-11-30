@@ -78,7 +78,7 @@ path_open(ReqId, Name, FileId, IncludeType) ->
     of
         {ok, <<SzPath:32, Paths:SzPath/binary, NewFileId:32, Sz:32, FileText:Sz/binary>>} ->
             Pid = elp_io_string:new(FileText),
-            {ok, Pid, binary_to_list(Paths), NewFileId};
+            {ok, Pid, unicode:characters_to_list(Paths), NewFileId};
         X ->
             X
     end.
@@ -214,7 +214,7 @@ handle_request(<<"ACP", _:64/big, Data/binary>>, State) ->
     code:add_pathsa(Paths),
     {noreply, State};
 handle_request(<<"COM", Id:64/big, Sz:32, FileText:Sz/binary, Data/binary>>, State) ->
-    PostProcess = fun(Forms, _FileName) -> term_to_binary({ok, Forms, []}) end,
+    PostProcess = fun(Forms, _FileName) -> encode_ast(Forms) end,
     request(erlang_service_lint, Id, Data, [FileText, PostProcess, true], infinity, State);
 handle_request(<<"TXT", Id:64/big, Sz:32, FileText:Sz/binary, Data/binary>>, State) ->
     PostProcess =
@@ -260,6 +260,20 @@ request(Module, Id, Data, AdditionalParams, Timeout, #{requests := Requests} = S
 collect_paths(<<>>) -> [];
 collect_paths(<<Size:32/big, Data:Size/binary, Rest/binary>>) -> [binary_to_list(Data) | collect_paths(Rest)].
 
+-spec encode_ast([elp_parse:abstract_form()]) -> binary().
+encode_ast(Forms) ->
+    Utf8Forms = [
+        case Form of
+            {attribute, Location, file, {Name, Line}} ->
+                Utf8Name = binary_to_list(unicode:characters_to_binary(Name)),
+                {attribute, Location, file, {Utf8Name, Line}};
+            _ ->
+                Form
+        end
+     || Form <- Forms
+    ],
+    term_to_binary({ok, Utf8Forms, []}).
+
 -spec encode_segments([segment()]) -> iodata().
 encode_segments(Segments) ->
     %% collapse to iovec for efficiently sending between processes
@@ -272,7 +286,7 @@ encode_segment({Tag, Data}) when byte_size(Tag) =:= 3 ->
 -spec add_include_type(string(), file_id(), include_type()) -> io_lib:chars().
 add_include_type(Path, FileId, IncludeType) ->
     case IncludeType of
-        normal -> io_lib:format("~p:N:~s", [FileId, Path]);
-        lib -> io_lib:format("~p:L:~s", [FileId, Path]);
-        doc -> io_lib:format("~p:D:~s", [FileId, Path])
+        normal -> io_lib:format("~p:N:~ts", [FileId, Path]);
+        lib -> io_lib:format("~p:L:~ts", [FileId, Path]);
+        doc -> io_lib:format("~p:D:~ts", [FileId, Path])
     end.

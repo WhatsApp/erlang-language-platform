@@ -572,6 +572,7 @@ dependencies = [
  "dunce",
  "eetf",
  "elp_base_db",
+ "elp_erlang_service",
  "elp_syntax",
  "elp_types_db",
  "fxhash",

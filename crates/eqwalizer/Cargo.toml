@@ -26,6 +26,9 @@ stdx.workspace = true
 tempfile.workspace = true
 timeout-readwrite.workspace = true
 
+[dev-dependencies]
+elp_erlang_service.workspace = true
+
 [build-dependencies]
 dunce.workspace = true
 

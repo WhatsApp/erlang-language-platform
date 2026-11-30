@@ -257,3 +257,112 @@ pub fn native_rec_ids(ast: &AST) -> BTreeMap<StringId, Visibility> {
 pub fn to_bytes(ast: &Vec<&ExternalForm>) -> Vec<u8> {
     serde_json::to_vec(ast).expect("ExternamForms should be JSON serializable")
 }
+
+#[cfg(test)]
+mod tests {
+    use elp_base_db::FileId;
+    use elp_base_db::assert_eq_expected;
+    use elp_erlang_service::Connection;
+    use elp_erlang_service::Format;
+    use elp_erlang_service::IncludeType;
+    use elp_erlang_service::ParseRequest;
+
+    use super::*;
+
+    fn convert_native(path: &str, include_path: Option<&str>, filter_stub: bool) -> AST {
+        let source = if include_path.is_some() {
+            "-module(main).\n-include(\"header.hrl\").\n-export([f/0]).\nf() -> ?FILE.\n"
+        } else {
+            "-module(main).\n-export([f/0]).\nf() -> ?FILE.\n"
+        };
+        let result = Connection::start().unwrap().request_parse(
+            ParseRequest {
+                options: vec![],
+                file_id: FileId::from_raw(0),
+                path: path.into(),
+                format: Format::OffsetEtf,
+                file_text: source.into(),
+            },
+            || (),
+            &|file_id, include_type, name| {
+                if file_id == FileId::from_raw(0)
+                    && include_type == IncludeType::Normal
+                    && name == "header.hrl"
+                {
+                    include_path.map(|resolved| {
+                        (
+                            resolved.into(),
+                            FileId::from_raw(1),
+                            "-record(r, {field}).\n".into(),
+                        )
+                    })
+                } else {
+                    None
+                }
+            },
+        );
+        assert!(
+            result.errors.is_empty(),
+            "native parse errors: {:?}",
+            result.errors
+        );
+        from_bytes(result.ast.as_ref(), filter_stub)
+            .expect("native AST must convert without losing filenames")
+    }
+
+    fn require_file(ast: &AST, expected_path: &str) {
+        assert!(
+            ast.forms.iter().any(|form| {
+                matches!(form, ExternalForm::File(attr) if attr.file == StringId::from(expected_path))
+            }),
+            "missing file attribute {expected_path:?}; converted forms: {:?}",
+            ast.forms
+        );
+    }
+
+    #[test]
+    fn native_request_filenames_survive_conversion() {
+        for expected_path in [
+            "/src/main.erl",
+            "/src/café.erl",
+            "/src/Ã©.erl",
+            "/src/λ_🦀.erl",
+        ] {
+            for filter_stub in [false, true] {
+                let ast = convert_native(expected_path, None, filter_stub);
+                require_file(&ast, expected_path);
+            }
+        }
+    }
+
+    #[test]
+    fn native_include_filenames_and_attribution_survive_conversion() {
+        for expected_path in [
+            "/include/header.hrl",
+            "/include/café.hrl",
+            "/include/Ã©.hrl",
+            "/include/λ_🦀.hrl",
+        ] {
+            for filter_stub in [false, true] {
+                let ast = convert_native("/src/main.erl", Some(expected_path), filter_stub);
+                require_file(&ast, "/src/main.erl");
+                require_file(&ast, expected_path);
+                let mut current_file = None;
+                let mut record_seen = false;
+                for form in &ast.forms {
+                    match form {
+                        ExternalForm::File(attr) => current_file = Some(attr.file),
+                        ExternalForm::ExternalRecDecl(record)
+                            if record.name == StringId::from("r") =>
+                        {
+                            assert_eq_expected!(Some(StringId::from(expected_path)), current_file);
+                            record_seen = true;
+                        }
+                        _ => (),
+                    }
+                }
+                assert!(record_seen, "included record must survive conversion");
+            }
+        }
+    }
+}
