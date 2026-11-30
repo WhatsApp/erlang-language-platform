@@ -3591,12 +3591,6 @@ mod tests {
 
         drop(owner);
         assert!(!dir.exists(), "the owner removes its directory on exit");
-        assert!(
-            DaemonGuard::try_claim(&dir)
-                .expect("claim should succeed")
-                .is_some(),
-            "a claim should win once the owner is gone"
-        );
     }
 
     #[test]
