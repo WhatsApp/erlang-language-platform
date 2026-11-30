@@ -236,48 +236,44 @@ fn operators(parsed: &ParsedExpandedForm<'_>) -> Vec<Operator> {
         .collect()
 }
 
-fn guard_separator_escapes(
+fn separator_escapes(
     parsed: &ParsedExpandedForm<'_>,
     projection: &ParsedProjection<'_>,
-    clause: ast::GuardClause,
-    file_id: FileId,
+    list: &SyntaxNode,
+    separator: SyntaxKind,
 ) -> Result<Vec<PrecedenceMatch>, ExpansionError> {
-    let commas = clause
-        .syntax()
+    let items = list
         .children_with_tokens()
-        .filter_map(|element| element.into_token())
-        .filter(|token| token.kind() == SyntaxKind::ANON_COMMA);
-    let tests = clause
-        .exprs()
-        .map(|expr| expr.syntax().text_range())
-        .tuple_windows();
+        .filter(|element| !element.kind().is_trivia());
     let mut matches = Vec::new();
-    for (comma, (left, right)) in commas.zip(tests) {
-        let comma = comma.text_range();
-        let Some(boundary) = parsed.immediate_boundary(comma) else {
+    for (left, token, right) in items.tuple_windows() {
+        if token.kind() != separator || left.as_node().is_none() || right.as_node().is_none() {
+            continue;
+        }
+        let separator_range = token.text_range();
+        let Some(boundary) = parsed.immediate_boundary(separator_range) else {
             continue;
         };
         let Some(occurrence) = parsed
             .occurrence_ranges(&boundary)?
             .into_iter()
-            .find(|range| range.contains_range(comma))
+            .find(|range| range.contains_range(separator_range))
         else {
             continue;
         };
-        let splits_test = [left, right].into_iter().any(|test| {
-            !occurrence.contains_range(test)
-                && occurrence
-                    .intersect(test)
-                    .is_some_and(|overlap| !overlap.is_empty())
-        });
-        if splits_test {
-            let range = projection.expansion_range(boundary.outermost())?;
-            if range.file_id == file_id {
-                matches.push(PrecedenceMatch {
-                    range,
-                    context: PrecedenceFix::ReportOnly,
-                });
-            }
+        let splits_item = [left.text_range(), right.text_range()]
+            .into_iter()
+            .any(|item| {
+                !occurrence.contains_range(item)
+                    && occurrence
+                        .intersect(item)
+                        .is_some_and(|overlap| !overlap.is_empty())
+            });
+        if splits_item {
+            matches.push(PrecedenceMatch {
+                range: projection.expansion_range(boundary.outermost())?,
+                context: PrecedenceFix::ReportOnly,
+            });
         }
     }
     Ok(matches)
@@ -294,15 +290,20 @@ fn boundary_escapes(
     for node in parsed.syntax().descendants() {
         if ast::Expr::can_cast(node.kind()) {
             exact_expressions.insert(node.text_range());
-        } else if let Some(clause) = ast::GuardClause::cast(node) {
+        }
+        let separator = match node.kind() {
+            SyntaxKind::GUARD => Some(SyntaxKind::ANON_SEMI),
+            SyntaxKind::GUARD_CLAUSE => Some(SyntaxKind::ANON_COMMA),
+            _ => None,
+        };
+        if let Some(separator) = separator {
             // A guard list cannot be parenthesized. Keep this finding ahead
             // of any operator finding at the same macro call.
-            matches.extend(guard_separator_escapes(
-                parsed,
-                &projection,
-                clause,
-                file_id,
-            )?);
+            matches.extend(
+                separator_escapes(parsed, &projection, &node, separator)?
+                    .into_iter()
+                    .filter(|matched| matched.range.file_id == file_id),
+            );
         }
     }
     let mut escapes: Vec<Escape<'_>> = Vec::new();
@@ -760,6 +761,23 @@ mod tests {
             f(X) when is_map(X) orelse ?GUARDS(X) * 3 > 0 -> ok.
             %%                         ^^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
             %%                                   | 💡 <suppression>
+            "#,
+        );
+    }
+
+    #[test]
+    fn guard_macro_can_split_an_alternative() {
+        check_diagnostics(
+            r#"
+            -module(main).
+            -define(CHECKS(X), is_tuple(X); is_list(X)).
+            with_andalso(X) when X =/= [] andalso ?CHECKS(X) -> ok.
+            %%                                    ^^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                                              | 💡 <suppression>
+            with_comma(X) when X =/= [], ?CHECKS(X) -> ok.
+            %%                           ^^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                                     | 💡 <suppression>
+            whole_alternatives(X) when is_map(X); ?CHECKS(X) -> ok.
             "#,
         );
     }
