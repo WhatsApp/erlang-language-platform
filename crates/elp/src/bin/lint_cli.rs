@@ -37,6 +37,8 @@ use elp_eqwalizer::Mode;
 use elp_ide::Analysis;
 use elp_ide::AnalysisHost;
 use elp_ide::Cancellable;
+use elp_ide::ExpandedAnalysis;
+use elp_ide::ExpandedAnalysisHost;
 use elp_ide::SourceHost;
 use elp_ide::diagnostics;
 use elp_ide::diagnostics::DiagnosticsConfig;
@@ -116,6 +118,16 @@ type DiagnosticsResult = (
     DiagnosticOutcome,
 );
 
+struct CollectedDiagnostics {
+    result: DiagnosticsResult,
+    failure: Option<anyhow::Error>,
+}
+
+struct FileDiagnostics {
+    result: Option<(String, FileId, DiagnosticCollection)>,
+    failure: Option<anyhow::Error>,
+}
+
 #[derive(Clone, Copy, Default)]
 struct DiagnosticOutcome {
     seen_diagnostics: bool,
@@ -175,6 +187,10 @@ pub struct Lint {
     #[arg(long = "no-connect")]
     #[serde(default)]
     pub no_connect: bool,
+    /// Use the experimental Expanded HIR backend
+    #[arg(long)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hir_expanded: bool,
 
     /// Also generate diagnostics for generated files
     #[arg(long)]
@@ -337,7 +353,27 @@ pub fn run_lint_command(
     cli: &mut dyn Cli,
     query_config: &BuckQueryConfig,
 ) -> Result<LintOutcome> {
+    if args.hir_expanded {
+        reject_unsupported_expanded_modes(args)?;
+    }
     let setup = LintSetup::discover(args, query_config)?;
+
+    if args.hir_expanded {
+        let diagnostics_config = {
+            let mut report = Report::for_command(cli, args.format);
+            prepare_expanded_lint(args, &setup.lint_config, &mut report)?
+        };
+        let (result, _, _) = setup.run_loaded(
+            cli,
+            args.format,
+            ExpandedAnalysisHost::default(),
+            |loaded, report| {
+                let (_, outcome) = lint_and_report(report, loaded, &diagnostics_config, args)?;
+                Ok(outcome.into_lint_outcome())
+            },
+        )?;
+        return result;
+    }
 
     let (result, loaded, memory_used) = setup.run_loaded(
         cli,
@@ -430,6 +466,66 @@ impl LintSetup {
     }
 }
 
+fn prepare_expanded_lint(
+    args: &Lint,
+    lint_config: &LintConfig,
+    report: &mut Report<'_>,
+) -> Result<DiagnosticsConfig> {
+    let mut config = prepare_lint(args, lint_config, report)?;
+    skip_expanded_erlang_service_diagnostics(&mut config, report)?;
+    if config.diagnostic_filter.is_empty() {
+        config.restrict_to_expanded_default_linters();
+        report.info(EXPANDED_DEFAULT_LINTERS_WARNING)?;
+    }
+    Ok(config)
+}
+
+const EXPANDED_DEFAULT_LINTERS_WARNING: &str =
+    "Warning: Expanded HIR runs only implemented native linters by default.";
+
+/// The Expanded backend has no Erlang service producers, so it lints the
+/// native codes only, with one warning naming the enabled service codes.
+fn skip_expanded_erlang_service_diagnostics(
+    config: &mut DiagnosticsConfig,
+    report: &mut Report<'_>,
+) -> Result<()> {
+    if !config.request_erlang_service_diagnostics {
+        return Ok(());
+    }
+    let codes = if config.enabled.all_enabled() {
+        "all".to_string()
+    } else {
+        config
+            .enabled
+            .codes()
+            .filter(|code| matches!(code, diagnostics::DiagnosticCode::ErlangService(_)))
+            .map(diagnostics::DiagnosticCode::as_code)
+            .sorted()
+            .join(", ")
+    };
+    report.info(&format!(
+        "Warning: Erlang service diagnostics ({codes}) are not supported by the experimental Expanded HIR backend and are skipped."
+    ))?;
+    config.request_erlang_service_diagnostics = false;
+    Ok(())
+}
+
+fn reject_unsupported_expanded_modes(args: &Lint) -> Result<()> {
+    let unsupported = [
+        (args.apply_fix, "--apply-fix"),
+        (args.report_system_stats, "--report-system-stats"),
+        (args.include_erlc_diagnostics, "--include-erlc-diagnostics"),
+        (
+            args.include_eqwalizer_diagnostics,
+            "--include-eqwalizer-diagnostics",
+        ),
+    ];
+    match unsupported.iter().find(|(set, _)| *set) {
+        Some((_, flag)) => bail!("the Expanded HIR backend does not support {flag}"),
+        None => Ok(()),
+    }
+}
+
 pub fn do_lint(
     args: &Lint,
     lint_config: &LintConfig,
@@ -496,7 +592,7 @@ fn canonicalize_or_keep(path: &Path) -> PathBuf {
 }
 
 /// The analysis reads `elp lint` needs, on either selected backend.
-pub(crate) trait LintAnalysis: LintSource + Clone + Send + 'static {
+trait LintAnalysis: LintSource + Clone + Send + 'static {
     fn module_index(&self, project: Project) -> Cancellable<Arc<ModuleIndex>>;
     fn include_file_index(&self, project: Project) -> Cancellable<Arc<IncludeFileIndex>>;
     fn module_file_id(&self, project: Project, module: &str) -> Cancellable<Option<FileId>>;
@@ -510,7 +606,7 @@ pub(crate) trait LintAnalysis: LintSource + Clone + Send + 'static {
         file_id: FileId,
         name: &str,
         args: &Lint,
-    ) -> Result<Option<(String, FileId, DiagnosticCollection)>>;
+    ) -> Result<FileDiagnostics>;
 }
 
 impl LintAnalysis for Analysis {
@@ -539,10 +635,57 @@ impl LintAnalysis for Analysis {
         file_id: FileId,
         name: &str,
         args: &Lint,
-    ) -> Result<Option<(String, FileId, DiagnosticCollection)>> {
-        Ok(do_diagnostics_one(self, config, file_id, name, args)
-            .ok()
-            .flatten())
+    ) -> Result<FileDiagnostics> {
+        Ok(FileDiagnostics {
+            result: do_diagnostics_one(self, config, file_id, name, args)
+                .ok()
+                .flatten(),
+            failure: None,
+        })
+    }
+}
+
+impl LintAnalysis for ExpandedAnalysis {
+    fn module_index(&self, project: Project) -> Cancellable<Arc<ModuleIndex>> {
+        ExpandedAnalysis::module_index(self, project)
+    }
+    fn include_file_index(&self, project: Project) -> Cancellable<Arc<IncludeFileIndex>> {
+        ExpandedAnalysis::include_file_index(self, project)
+    }
+    fn module_file_id(&self, project: Project, module: &str) -> Cancellable<Option<FileId>> {
+        ExpandedAnalysis::module_file_id(self, project, module)
+    }
+    fn file_app_name(&self, file_id: FileId) -> Cancellable<Option<AppName>> {
+        ExpandedAnalysis::file_app_name(self, file_id)
+    }
+    fn file_app_type(&self, file_id: FileId) -> Cancellable<Option<AppType>> {
+        ExpandedAnalysis::file_app_type(self, file_id)
+    }
+    fn file_kind(&self, file_id: FileId) -> Cancellable<FileKind> {
+        ExpandedAnalysis::file_kind(self, file_id)
+    }
+
+    fn lint_file(
+        &self,
+        config: &DiagnosticsConfig,
+        file_id: FileId,
+        name: &str,
+        _args: &Lint,
+    ) -> Result<FileDiagnostics> {
+        if config.request_erlang_service_diagnostics {
+            bail!("the Expanded HIR backend does not support erlang service diagnostics");
+        }
+        let (native, failure) = self
+            .native_diagnostics(config, &DiagnosticsTrigger::Cli, file_id)
+            .map_err(|_| anyhow::anyhow!("Expanded lint of {name} was cancelled"))?
+            .with_context(|| format!("Expanded lint of {name}"))?;
+        let mut diagnostics = DiagnosticCollection::default();
+        diagnostics.set_native(file_id, native);
+        Ok(FileDiagnostics {
+            result: (!diagnostics.is_empty()).then(|| (name.to_string(), file_id, diagnostics)),
+            failure: failure
+                .map(|error| anyhow::Error::new(error).context(format!("Expanded lint of {name}"))),
+        })
     }
 }
 
@@ -553,7 +696,7 @@ fn run_diagnostics_parallel<L: LintAnalysis>(
     args: &Lint,
     files: Vec<(String, FileId)>,
     modules: &[String],
-) -> Result<DiagnosticsResult> {
+) -> Result<CollectedDiagnostics> {
     // Sort biggest modules first to reduce long-tail in parallel processing
     let mut files = files;
     elp_ide::sort_by_size_descending(&mut files, |(_, file_id)| {
@@ -578,11 +721,14 @@ fn run_diagnostics_parallel<L: LintAnalysis>(
                 (analysis_clone, tx, pb_clone),
                 |(db, tx, pb), (module_name, file_id)| {
                     match db.lint_file(&config_clone, file_id, &module_name, &args_clone) {
-                        // Send result through channel
-                        Ok(Some(result)) => {
-                            let _ = tx.send(Ok(result));
+                        Ok(FileDiagnostics { result, failure }) => {
+                            if let Some(result) = result {
+                                let _ = tx.send(Ok(result));
+                            }
+                            if let Some(error) = failure {
+                                let _ = tx.send(Err(error));
+                            }
                         }
-                        Ok(None) => {}
                         Err(err) => {
                             let _ = tx.send(Err(err));
                         }
@@ -618,10 +764,10 @@ fn run_diagnostics_parallel<L: LintAnalysis>(
         .expect("Failed to join diagnostics thread");
     pb.finish();
 
-    if let Some(err) = failure {
-        return Err(err);
-    }
-    Ok((results, outcome))
+    Ok(CollectedDiagnostics {
+        result: (results, outcome),
+        failure,
+    })
 }
 
 fn do_diagnostics_all<L: LintAnalysis>(
@@ -631,7 +777,7 @@ fn do_diagnostics_all<L: LintAnalysis>(
     config: &DiagnosticsConfig,
     args: &Lint,
     modules: &[String],
-) -> Result<DiagnosticsResult> {
+) -> Result<CollectedDiagnostics> {
     let module_index = analysis.module_index(*project).unwrap();
 
     let ignored_apps: FxHashSet<Option<Option<AppName>>> = args
@@ -861,7 +1007,7 @@ fn collect_diagnostics<L: LintAnalysis>(
     file_id_of: &dyn Fn(&VfsPath) -> Option<FileId>,
     diagnostics_config: &DiagnosticsConfig,
     args: &Lint,
-) -> Result<DiagnosticsResult> {
+) -> Result<CollectedDiagnostics> {
     let maybe_files = resolve_target_files(analysis, project, file_id_of, args, report)?;
 
     if let Some(files) = maybe_files {
@@ -943,7 +1089,10 @@ where
 {
     let analysis = loaded.analysis();
     let file_id_of = |path: &VfsPath| loaded.file_id(path);
-    let (initial_diags, primary_outcome) = collect_diagnostics(
+    let CollectedDiagnostics {
+        result: (initial_diags, primary_outcome),
+        failure,
+    } = collect_diagnostics(
         report,
         &analysis,
         loaded.project_input,
@@ -959,6 +1108,9 @@ where
         initial_diags,
         primary_outcome,
     )?;
+    if let Some(err) = failure {
+        return Err(err);
+    }
     if !args.apply_fix && !primary_outcome.seen_diagnostics {
         report.human_line(format_args!("No diagnostics reported"))?;
     }
@@ -2624,6 +2776,365 @@ mod tests {
                 {"path":"app_a/src/lints.erl","line":5,"char":3,"endLine":5,"endChar":16,"code":"ELP","severity":"error","name":"P1700 (head_mismatch)","original":null,"replacement":null,"description":"head mismatch 'head_mismatcX' vs 'head_mismatch'\n\nFor more information see: <BASE_URL>/erlang-error-index/p/P1700","docPath":null}
             "#]],
             expect![""],
+        );
+    }
+
+    fn expanded_lint_from_fixture(
+        args_vec: Vec<OsString>,
+        fixture: &str,
+    ) -> (anyhow::Result<LintOutcome>, String, String) {
+        expanded_lint_from_fixture_with_config(args_vec, fixture, &LintConfig::default())
+    }
+
+    fn expanded_lint_from_fixture_with_config(
+        args_vec: Vec<OsString>,
+        fixture: &str,
+        lint_config: &LintConfig,
+    ) -> (anyhow::Result<LintOutcome>, String, String) {
+        use elp::build::types::LoadResult;
+        use elp_ide::ExpandedAnalysisHost;
+        use elp_ide::SourceHost;
+        use elp_ide::elp_ide_db::elp_base_db::FileSetConfig;
+        use elp_ide::elp_ide_db::elp_base_db::fixture::Fixture;
+
+        let mut host = ExpandedAnalysisHost::default();
+        let (_, file_map, project) = Fixture::load(host.source_database_mut(), fixture);
+        let loaded = LoadResult::new(host, file_map, project, FileSetConfig::default());
+        let mut full_args = vec![OsString::from("elp")];
+        full_args.extend(args_vec);
+        let args = args::Args::try_parse_from(full_args).expect("lint arguments should parse");
+        let Some(Command::Lint(mut lint)) = args.command else {
+            panic!("expecting lint command");
+        };
+        lint.normalize();
+        let mut cli = Fake::default();
+        let outcome = {
+            let mut report = Report::for_command(&mut cli, lint.format);
+            super::prepare_expanded_lint(&lint, lint_config, &mut report).and_then(|config| {
+                super::lint_and_report(&mut report, &loaded, &config, &lint)
+                    .map(|(_, outcome)| outcome.into_lint_outcome())
+            })
+        };
+        let (stdout, stderr) = cli.to_strings();
+        (outcome, stdout, stderr)
+    }
+
+    const EXPANDED_SYNTAX_FIXTURE: &str = r#"
+            //- /app_a/src/lints.erl app:app_a
+              -module(lints).
+
+              foo( -> ok.
+        "#;
+
+    #[test]
+    fn expanded_lint_reports_syntax_errors_with_shared_output() {
+        let (outcome, stdout, stderr) = expanded_lint_from_fixture(
+            args_vec![
+                "lint",
+                "--hir-expanded",
+                "--no-stream",
+                "--module",
+                "lints",
+                "--diagnostic-filter",
+                "P1711",
+            ],
+            EXPANDED_SYNTAX_FIXTURE,
+        );
+        assert_eq_expected!(
+            LintOutcome::Findings { has_errors: true },
+            outcome.expect("syntax errors need no semantic producer")
+        );
+        expect![[r#"
+            module specified: lints
+            Diagnostics reported:
+            app_a/src/lints.erl:3:7-3:8::[Error] [W0004] Missing ')'
+        "#]]
+        .assert_eq(&stdout);
+        assert_eq_expected!("", stderr);
+    }
+
+    #[test]
+    fn expanded_lint_reports_macro_precedence_through_the_cli() {
+        let (outcome, stdout, stderr) = expanded_lint_from_fixture(
+            args_vec!["lint", "--no-connect", "--hir-expanded", "--no-stream"],
+            r#"
+            //- /app_a/src/lints.erl app:app_a
+            -module(lints).
+            -define(ADD(A, B), A + B).
+            foo(A, B, C) -> A * ?ADD(B, C).
+            "#,
+        );
+        assert_eq_expected!(
+            LintOutcome::Findings { has_errors: false },
+            outcome.expect("the registered Expanded W0039 producer runs through the CLI")
+        );
+        expect![[r#"
+            Diagnostics reported:
+            app_a/src/lints.erl:3:21-3:31::[Warning] [W0039] The macro expansion can have unexpected precedence here
+        "#]]
+        .assert_eq(&stdout);
+        assert!(
+            stderr.contains(super::EXPANDED_DEFAULT_LINTERS_WARNING),
+            "{stderr}"
+        );
+    }
+
+    #[test]
+    fn expanded_lint_reports_form_failure_with_module_name() {
+        let (outcome, _, _) = expanded_lint_from_fixture(
+            args_vec![
+                "lint",
+                "--no-connect",
+                "--hir-expanded",
+                "--diagnostic-filter",
+                "W0039"
+            ],
+            r#"
+            //- /app_a/src/lints.erl app:app_a
+            -module(lints).
+            f() -> ?MISSING.
+            "#,
+        );
+        let error = outcome.expect_err("the missing macro should cause a form expansion failure");
+        let mut stderr = Vec::new();
+        let result = crate::handle_res(Err(error), &mut stderr);
+        assert_eq_expected!(101, result.process_exit_code());
+        assert_eq_expected!(
+            "Expanded lint of lints: the Expanded HIR backend could not analyze a form: macro MISSING is unavailable in this context\n",
+            String::from_utf8(stderr).expect("error should be UTF-8")
+        );
+    }
+
+    #[test]
+    fn expanded_lint_fails_on_unimplemented_eligible_codes() {
+        let (outcome, _, _) = expanded_lint_from_fixture(
+            args_vec![
+                "lint",
+                "--hir-expanded",
+                "--module",
+                "lints",
+                "--diagnostic-filter",
+                "W0081"
+            ],
+            EXPANDED_SYNTAX_FIXTURE,
+        );
+        let error = format!(
+            "{:#}",
+            outcome.expect_err("an explicitly requested code must be implemented")
+        );
+        assert!(error.contains("does not yet implement W0081"), "{error}");
+    }
+
+    #[test]
+    fn expanded_lint_skips_configured_erlang_service_with_one_warning() {
+        let lint_config: LintConfig =
+            toml::from_str("[linters.L1230]\nenabled = true").expect("lint config should parse");
+        for format in ["human", "json"] {
+            let (outcome, stdout, stderr) = expanded_lint_from_fixture_with_config(
+                args_vec![
+                    "lint",
+                    "--hir-expanded",
+                    "--no-stream",
+                    "--format",
+                    format,
+                    "--diagnostic-filter",
+                    "L1230",
+                    "--diagnostic-filter",
+                    "P1711",
+                ],
+                EXPANDED_SYNTAX_FIXTURE,
+                &lint_config,
+            );
+            assert!(matches!(
+                outcome.expect("native syntax diagnostics should complete"),
+                LintOutcome::Findings { has_errors: true }
+            ));
+            assert!(stdout.contains("W0004"), "native diagnostics: {stdout}");
+            assert_eq_expected!(
+                "Warning: Erlang service diagnostics (L1230) are not supported by the experimental Expanded HIR backend and are skipped.\n",
+                stderr
+            );
+        }
+        let (outcome, _, stderr) = expanded_lint_from_fixture_with_config(
+            args_vec!["lint", "--hir-expanded", "--diagnostic-filter", "L1230"],
+            r#"//- /app_a/src/lints.erl app:app_a
+-module(lints).
+f() -> ok.
+"#,
+            &lint_config,
+        );
+        assert_eq_expected!(
+            0,
+            outcome
+                .expect("skipped service diagnostics should complete")
+                .process_exit_code()
+        );
+        assert_eq_expected!(1, stderr.lines().count());
+    }
+
+    #[test]
+    fn expanded_lint_normalizes_all_before_loading_and_preserves_legacy_config() {
+        let args = super::Lint {
+            hir_expanded: true,
+            ..Default::default()
+        };
+        let lint_config: LintConfig =
+            toml::from_str("[linters.L1230]\nenabled = true").expect("lint config should parse");
+        let legacy_config = super::get_diagnostics_config(&super::Lint::default(), &lint_config)
+            .expect("legacy config should parse");
+        assert!(legacy_config.request_erlang_service_diagnostics);
+        let mut cli = Fake::default();
+        let config = super::prepare_expanded_lint(
+            &args,
+            &lint_config,
+            &mut Report::for_command(&mut cli, Format::Json),
+        )
+        .expect("Expanded config should parse");
+        assert!(!config.request_erlang_service_diagnostics);
+        assert!(
+            config.enabled.all_enabled(),
+            "all produced diagnostics, including syntax errors, remain reportable"
+        );
+        let (stdout, stderr) = cli.to_strings();
+        assert_eq_expected!("", stdout);
+        let expected_stderr = format!(
+            "Warning: Erlang service diagnostics (all) are not supported by the experimental Expanded HIR backend and are skipped.\n{}\n",
+            super::EXPANDED_DEFAULT_LINTERS_WARNING,
+        );
+        assert_eq_expected!(expected_stderr, stderr);
+    }
+
+    #[test]
+    fn expanded_lint_warning_names_enabled_erlang_service_codes() {
+        use super::DiagnosticsConfig;
+        use super::EnabledDiagnostics;
+
+        let mut config = DiagnosticsConfig {
+            enabled: EnabledDiagnostics::from_set(
+                ["L1230", "L1227", "W0039"]
+                    .into_iter()
+                    .map(diagnostics::DiagnosticCode::from)
+                    .collect(),
+            ),
+            request_erlang_service_diagnostics: true,
+            ..Default::default()
+        };
+        assert!(config.diagnostic_filter.is_empty(), "no filter is set");
+        let mut cli = Fake::default();
+        super::skip_expanded_erlang_service_diagnostics(
+            &mut config,
+            &mut Report::for_command(&mut cli, Format::Human),
+        )
+        .expect("skipping service diagnostics should succeed");
+        assert!(!config.request_erlang_service_diagnostics);
+        let (stdout, stderr) = cli.to_strings();
+        assert_eq_expected!("", stdout);
+        assert_eq_expected!(
+            "Warning: Erlang service diagnostics (L1227, L1230) are not supported by the experimental Expanded HIR backend and are skipped.\n",
+            stderr
+        );
+    }
+
+    #[test]
+    fn expanded_lint_rejects_explicit_erlc_before_project_discovery() {
+        let args = super::Lint {
+            hir_expanded: true,
+            include_erlc_diagnostics: true,
+            project: "/project-that-does-not-exist".into(),
+            ..Default::default()
+        };
+        let mut cli = Fake::default();
+        let result = super::run_lint_command(
+            &args,
+            &mut cli,
+            &elp_project_model::buck::BuckQueryConfig::BuildGeneratedCode,
+        );
+        let mut error_output = Vec::new();
+        let result = crate::handle_res(result.map(crate::CommandOutcome::Lint), &mut error_output);
+        assert_eq_expected!(101, result.process_exit_code());
+        assert_eq_expected!(
+            "the Expanded HIR backend does not support --include-erlc-diagnostics\n",
+            String::from_utf8(error_output).expect("error should be UTF-8")
+        );
+        let (stdout, stderr) = cli.to_strings();
+        assert_eq_expected!("", stdout);
+        assert_eq_expected!("", stderr);
+    }
+
+    #[test]
+    fn expanded_parallel_file_error_has_a_normal_exit_and_message() {
+        let (outcome, _, _) = expanded_lint_from_fixture(
+            args_vec!["lint", "--hir-expanded", "--diagnostic-filter", "W0081"],
+            EXPANDED_SYNTAX_FIXTURE,
+        );
+        let error = outcome.expect_err("unsupported native diagnostic should fail");
+        let mut stderr = Vec::new();
+        let result = crate::handle_res(Err(error), &mut stderr);
+        assert_eq_expected!(101, result.process_exit_code());
+        let message = String::from_utf8(stderr).expect("error should be UTF-8");
+        assert!(message.contains("does not yet implement"), "{message}");
+        assert!(message.contains("W0081"), "{message}");
+        assert!(!message.contains("panicked"), "{message}");
+    }
+
+    #[test]
+    fn expanded_lint_rejects_unsupported_modes_by_name() {
+        for flag in [
+            "--apply-fix",
+            "--report-system-stats",
+            "--include-erlc-diagnostics",
+            "--include-eqwalizer-diagnostics",
+        ] {
+            let args =
+                args::Args::try_parse_from(args_vec!["elp", "lint", "--hir-expanded", flag,])
+                    .expect("lint arguments should parse");
+            let Some(Command::Lint(lint)) = args.command else {
+                panic!("expecting lint command");
+            };
+            let error = super::reject_unsupported_expanded_modes(&lint)
+                .expect_err("unsupported mode must fail")
+                .to_string();
+            assert!(error.contains(flag), "{error}");
+        }
+    }
+
+    #[test]
+    fn default_lint_backend_is_legacy() {
+        let args = args::Args::try_parse_from(args_vec!["elp", "lint"])
+            .expect("lint arguments should parse");
+        let Some(Command::Lint(lint)) = args.command else {
+            panic!("expecting lint command");
+        };
+        assert!(!lint.hir_expanded, "Legacy should remain the default");
+        assert!(
+            serde_json::to_value(&lint)
+                .expect("lint arguments should serialize")
+                .get("hir_expanded")
+                .is_none(),
+            "the default backend should be omitted from the daemon payload"
+        );
+    }
+
+    #[test]
+    fn hir_expanded_flag_selects_expanded() {
+        let args = args::Args::try_parse_from(args_vec!["elp", "lint", "--hir-expanded"])
+            .expect("lint arguments should parse");
+        let Some(Command::Lint(lint)) = args.command else {
+            panic!("expecting lint command");
+        };
+        assert!(lint.hir_expanded, "the flag should select Expanded");
+        let json = serde_json::to_value(&lint).expect("lint arguments should serialize");
+        assert_eq_expected!(serde_json::Value::Bool(true), json["hir_expanded"]);
+        let decoded: super::Lint =
+            serde_json::from_value(json).expect("lint arguments should deserialize");
+        assert!(
+            decoded.hir_expanded,
+            "the selected backend should round-trip"
+        );
+        assert!(
+            crate::daemon::lint_daemon_incompatibility(&lint)
+                .expect("Expanded should run standalone")
+                .contains("--hir-expanded")
         );
     }
 }

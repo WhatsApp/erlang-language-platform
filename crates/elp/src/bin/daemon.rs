@@ -1911,6 +1911,11 @@ pub(crate) fn eqwalize_daemon_incompatibility(
 /// options. [`connect_lint`] also validates them so direct callers cannot send
 /// a request the daemon cannot serve correctly.
 pub(crate) fn lint_daemon_incompatibility(args: &Lint) -> Option<&'static str> {
+    if args.hir_expanded {
+        return Some(
+            "--hir-expanded is not supported with --connect; the daemon owns a Legacy host",
+        );
+    }
     if args.read_config {
         return Some(
             "--read-config is not supported with --connect; the daemon reads .elp_lint.toml at startup",

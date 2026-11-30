@@ -38,6 +38,7 @@ use elp::convert;
 use elp_ide::Analysis;
 use elp_ide::AnalysisHost;
 use elp_ide::Cancellable;
+use elp_ide::ExpandedAnalysis;
 use elp_ide::TextRange;
 use elp_ide::diagnostics;
 use elp_ide::elp_ide_db::EqwalizerDiagnostic;
@@ -153,6 +154,24 @@ impl LintSource for Analysis {
     }
     fn module_name(&self, file_id: FileId) -> Cancellable<Option<ModuleName>> {
         Analysis::module_name(self, file_id)
+    }
+}
+
+impl LintSource for ExpandedAnalysis {
+    fn line_index(&self, file_id: FileId) -> Cancellable<Arc<LineIndex>> {
+        ExpandedAnalysis::line_index(self, file_id)
+    }
+    fn file_text(&self, file_id: FileId) -> Cancellable<Arc<str>> {
+        ExpandedAnalysis::file_text(self, file_id)
+    }
+    fn file_path(&self, file_id: FileId) -> VfsPath {
+        ExpandedAnalysis::file_path(self, file_id)
+    }
+    fn project_root(&self, file_id: FileId) -> Cancellable<Option<AbsPathBuf>> {
+        ExpandedAnalysis::project_root(self, file_id)
+    }
+    fn module_name(&self, file_id: FileId) -> Cancellable<Option<ModuleName>> {
+        ExpandedAnalysis::module_name(self, file_id)
     }
 }
 

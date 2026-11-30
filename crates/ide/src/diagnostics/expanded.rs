@@ -35,7 +35,7 @@ pub enum ExpandedLintError {
     UnsupportedDiagnostics { codes: Vec<DiagnosticCode> },
     #[error("the Expanded HIR backend does not support {0}")]
     UnsupportedMode(&'static str),
-    #[error("the Expanded HIR backend could not analyze a form in {file_id:?}: {error}")]
+    #[error("the Expanded HIR backend could not analyze a form: {error}")]
     UnavailableForm {
         file_id: FileId,
         error: ExpansionError,
@@ -137,6 +137,10 @@ impl<T: ExpandedGenericLinter> ExpandedLinter for T {
 mod macro_precedence_surprise;
 
 const EXPANDED_LINTERS: &[&dyn ExpandedLinter] = &[&super::macro_precedence_surprise::LINTER];
+
+pub(super) fn lint_codes() -> impl Iterator<Item = DiagnosticCode> {
+    EXPANDED_LINTERS.iter().map(|linter| linter.id())
+}
 
 fn expanded_linter(
     linters: &[&'static dyn ExpandedLinter],

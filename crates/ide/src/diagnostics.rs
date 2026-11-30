@@ -1423,6 +1423,11 @@ impl EnabledDiagnostics {
     pub fn all_enabled(&self) -> bool {
         self.enable_all
     }
+
+    /// The individually enabled codes, regardless of `all_enabled`.
+    pub fn codes(&self) -> impl Iterator<Item = &DiagnosticCode> {
+        self.enabled.iter()
+    }
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
@@ -1474,6 +1479,13 @@ impl Default for DiagnosticsConfig {
 }
 
 impl DiagnosticsConfig {
+    /// Restrict an unfiltered Expanded CLI run to its implemented native linters.
+    pub fn restrict_to_expanded_default_linters(&mut self) {
+        if self.diagnostic_filter.is_empty() {
+            self.diagnostic_filter.extend(expanded::lint_codes());
+        }
+    }
+
     fn matches_diagnostic_filter(&self, code: &DiagnosticCode) -> bool {
         self.diagnostic_filter.is_empty()
             || self.diagnostic_filter.contains(code)
