@@ -13,6 +13,8 @@
 //! EPP is token based, and occurs before parsing. Once this implementation is complete,
 //! and accepted as a successor of the current version, it will replace the original.
 
+pub mod macro_input;
+
 use std::fmt;
 use std::panic::RefUnwindSafe;
 use std::sync::Arc;
@@ -23,6 +25,7 @@ use elp_base_db::File;
 use elp_base_db::FileId;
 use elp_base_db::FileSourceRootInput;
 use elp_base_db::Files;
+use elp_base_db::InternedFileId;
 use elp_base_db::RootQueryDb;
 use elp_base_db::SourceDatabase;
 use elp_base_db::SourceRoot;
@@ -31,6 +34,8 @@ use elp_base_db::SourceRootId;
 use elp_base_db::SourceRootInput;
 use elp_base_db::Upcast;
 use elp_base_db::Workspace;
+use hir::FormList;
+use hir::form_list::FormIdMap;
 use salsa::Database as _;
 
 /// A persistent Expanded query database. Clones are read snapshots of the same run.
@@ -63,6 +68,11 @@ impl Database {
         db
     }
 
+    /// Returns source-only typed forms and their corresponding physical map.
+    pub fn file_form_list_with_source(&self, file_id: FileId) -> (Arc<FormList>, Arc<FormIdMap>) {
+        file_form_list_with_source(self, file_id)
+    }
+
     /// Retains the current query storage and its source identities for a reader.
     pub fn snapshot(&self) -> Self {
         self.clone()
@@ -72,6 +82,23 @@ impl Database {
     pub fn request_cancellation(&mut self) {
         self.synthetic_write(salsa::Durability::LOW);
     }
+}
+
+pub(crate) fn file_form_list_with_source(
+    db: &dyn RootQueryDb,
+    file_id: FileId,
+) -> (Arc<FormList>, Arc<FormIdMap>) {
+    file_form_list_with_source_interned(db, InternedFileId::new(db, file_id))
+}
+
+#[salsa::tracked(returns(clone))]
+fn file_form_list_with_source_interned(
+    db: &dyn RootQueryDb,
+    fid: InternedFileId,
+) -> (Arc<FormList>, Arc<FormIdMap>) {
+    let source = db.parse(fid.file_id(db)).tree();
+    let (forms, form_id_map) = FormList::from_source_with_map(db, &source);
+    (Arc::new(forms), Arc::new(form_id_map))
 }
 
 impl fmt::Debug for Database {
@@ -131,6 +158,11 @@ impl SourceDatabase for Database {
 
 #[cfg(test)]
 mod cancellation_tests;
+
+#[cfg(test)]
+mod physical_input_tests;
+#[cfg(test)]
+mod source_cancellation_tests;
 
 #[cfg(test)]
 mod tests {

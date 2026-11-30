@@ -253,22 +253,19 @@ pub fn project_macro_environment_inner(
 }
 
 pub struct MacroExpCtx<'a> {
-    db: &'a dyn DefDatabase,
+    /// Condition evaluation is available only after form-list construction is complete.
+    /// Absent while extracting source forms; otherwise holds the database, completed
+    /// FormList and file ID for filtering inactive definitions (and, in `find_define`,
+    /// inactive undefs).
+    condition_eval: Option<(&'a dyn DefDatabase, &'a FormList, FileId)>,
     form_list: &'a FormListData,
-    /// Optional reference to the full FormList for condition evaluation.
-    /// Only available after form list construction is complete.
-    form_list_for_conditions: Option<&'a FormList>,
-    /// File ID for condition evaluation with database access.
-    file_id: Option<FileId>,
 }
 
 impl<'a> MacroExpCtx<'a> {
-    pub(crate) fn new(form_list: &'a FormListData, db: &'a dyn DefDatabase) -> Self {
+    pub(crate) fn new(form_list: &'a FormListData) -> Self {
         MacroExpCtx {
             form_list,
-            db,
-            form_list_for_conditions: None,
-            file_id: None,
+            condition_eval: None,
         }
     }
 
@@ -279,9 +276,7 @@ impl<'a> MacroExpCtx<'a> {
     ) -> Self {
         MacroExpCtx {
             form_list: form_list.data(),
-            db,
-            form_list_for_conditions: Some(form_list),
-            file_id: Some(file_id),
+            condition_eval: Some((db, form_list, file_id)),
         }
     }
 
@@ -332,9 +327,8 @@ impl<'a> MacroExpCtx<'a> {
                 PPDirective::Define(idx) => {
                     let define = &self.form_list.defines[*idx];
                     // Skip inactive defines when condition evaluation is available
-                    if let (Some(form_list), Some(file_id)) =
-                        (self.form_list_for_conditions, self.file_id)
-                        && form_list.is_form_active(self.db, file_id, &define.pp_ctx, None)
+                    if let Some((db, form_list, file_id)) = self.condition_eval
+                        && form_list.is_form_active(db, file_id, &define.pp_ctx, None)
                             == PPConditionResult::Inactive
                     {
                         continue;
@@ -349,9 +343,8 @@ impl<'a> MacroExpCtx<'a> {
                     form_id: _,
                 } if name == target.name() => {
                     // Skip inactive undefs when condition evaluation is available
-                    if let (Some(form_list), Some(file_id)) =
-                        (self.form_list_for_conditions, self.file_id)
-                        && form_list.is_form_active(self.db, file_id, pp_ctx, None)
+                    if let Some((db, form_list, file_id)) = self.condition_eval
+                        && form_list.is_form_active(db, file_id, pp_ctx, None)
                             == PPConditionResult::Inactive
                     {
                         continue;
@@ -376,9 +369,8 @@ impl<'a> MacroExpCtx<'a> {
                 PPDirective::Define(idx) => {
                     let define = &self.form_list.defines[*idx];
                     // Skip inactive defines when condition evaluation is available
-                    if let (Some(form_list), Some(file_id)) =
-                        (self.form_list_for_conditions, self.file_id)
-                        && form_list.is_form_active(self.db, file_id, &define.pp_ctx, None)
+                    if let Some((db, form_list, file_id)) = self.condition_eval
+                        && form_list.is_form_active(db, file_id, &define.pp_ctx, None)
                             == PPConditionResult::Inactive
                     {
                         continue;

@@ -55,6 +55,8 @@ use std::ops::Index;
 use std::sync::Arc;
 
 use elp_base_db::FileId;
+use elp_base_db::IncludeCtx;
+use elp_base_db::RootQueryDb;
 use elp_syntax::AstNode;
 use elp_syntax::AstPtr;
 use elp_syntax::SmolStr;
@@ -76,9 +78,12 @@ mod form_id;
 mod lower;
 mod pretty;
 #[cfg(test)]
+mod source_tests;
+#[cfg(test)]
 mod tests;
 
 pub use form_id::FormId;
+pub use form_id::FormIdMap;
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct FormList {
@@ -103,8 +108,22 @@ impl FormList {
         let file_id = fid.file_id(db);
         let _p = tracing::info_span!("form_list_query").entered();
         let syntax = db.parse(file_id).tree();
-        let ctx = lower::Ctx::new(db, file_id, &syntax);
-        Arc::new(ctx.lower_forms())
+        let external_defines = db.file_external_defines(file_id);
+        let mut ctx = lower::Ctx::new(&syntax, (*external_defines).clone());
+        let forms = ctx.lower_forms(db.upcast());
+        ctx.resolve_includes(IncludeCtx::new(db.upcast(), db.file_app(file_id), file_id));
+        Arc::new(ctx.finish(forms).0)
+    }
+
+    /// Extracts source forms and their physical map without project enrichment.
+    /// The database supplies cancellation polls only; the pair belongs to `source`.
+    pub fn from_source_with_map(
+        db: &dyn RootQueryDb,
+        source: &ast::SourceFile,
+    ) -> (FormList, FormIdMap) {
+        let mut ctx = lower::Ctx::new(source, Vec::new());
+        let forms = ctx.lower_forms(db);
+        ctx.finish(forms)
     }
 
     pub fn forms(&self) -> &[FormIdx] {

@@ -21,11 +21,13 @@ use std::marker::PhantomData;
 
 use elp_base_db::FileId;
 use elp_syntax::AstNode;
+use elp_syntax::SyntaxKind;
 use elp_syntax::SyntaxNodePtr;
 use elp_syntax::TextRange;
 use elp_syntax::ast;
 use fxhash::FxHashMap;
 
+use super::FormIdx;
 use crate::db::DefDatabase;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -63,6 +65,13 @@ impl<N> fmt::Debug for FormId<N> {
     }
 }
 
+impl<N> FormId<N> {
+    /// Returns this form's zero-based position in its source file.
+    pub fn index(self) -> usize {
+        self.raw.0 as usize
+    }
+}
+
 impl<N: AstNode> FormId<N> {
     pub fn get(&self, source_file: &ast::SourceFile) -> N {
         source_file
@@ -92,10 +101,11 @@ impl<T: Into<ast::Form>> FormId<T> {
     }
 }
 
-// Temporary struct used during form lowering for resolving ids
-#[derive(Debug, Default, Clone)]
+/// Physical form ordinals and current pointers, paired with their source form list.
+#[derive(Debug, Default, Clone, Eq, PartialEq)]
 pub struct FormIdMap {
     arena: FxHashMap<SyntaxNodePtr, RawId>,
+    source: Vec<(SyntaxNodePtr, SyntaxKind, Option<FormIdx>)>,
 }
 
 impl FormIdMap {
@@ -105,8 +115,47 @@ impl FormIdMap {
             let ptr = SyntaxNodePtr::new(form.syntax());
             let raw_id = RawId(id.try_into().expect("form count fits in u32"));
             map.arena.insert(ptr, raw_id);
+            map.source.push((ptr, form.syntax().kind(), None));
         }
         map
+    }
+
+    /// Enumerates all castable recovered forms, including forms skipped by lowering.
+    pub fn forms(&self) -> impl Iterator<Item = FormId<ast::Form>> + '_ {
+        (0..self.source.len()).map(|id| FormId {
+            raw: RawId(id.try_into().expect("form count fits in u32")),
+            _ty: PhantomData,
+        })
+    }
+
+    /// Returns the range in the parse paired with this map.
+    pub fn range(&self, id: FormId<ast::Form>) -> Option<TextRange> {
+        self.source.get(id.index()).map(|(ptr, _, _)| ptr.range())
+    }
+
+    /// Returns the recovered physical syntax kind, not an expanded form kind.
+    pub fn kind(&self, id: FormId<ast::Form>) -> Option<SyntaxKind> {
+        self.source.get(id.index()).map(|(_, kind, _)| *kind)
+    }
+
+    /// Returns the corresponding typed record in the paired list, if extracted.
+    pub fn lowered_form(&self, id: FormId<ast::Form>) -> Option<FormIdx> {
+        self.source.get(id.index()).and_then(|(_, _, idx)| *idx)
+    }
+
+    /// Finds a physical ordinal by its current source pointer.
+    pub fn find_form<N: AstNode>(&self, node: &N) -> Option<FormId<N>> {
+        self.arena
+            .get(&SyntaxNodePtr::new(node.syntax()))
+            .map(|raw| FormId {
+                raw: *raw,
+                _ty: PhantomData,
+            })
+    }
+
+    pub(super) fn set_lowered(&mut self, form: &ast::Form, idx: FormIdx) {
+        let id = self.get_id(form);
+        self.source[id.index()].2 = Some(idx);
     }
 
     pub fn get_id<N: AstNode>(&self, node: &N) -> FormId<N> {

@@ -618,6 +618,8 @@ name = "elp_hir_expanded"
 version = "1.1.0"
 dependencies = [
  "elp_base_db",
+ "elp_syntax",
+ "hir",
  "salsa",
 ]
 

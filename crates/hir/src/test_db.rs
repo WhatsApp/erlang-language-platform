@@ -40,6 +40,17 @@ pub(crate) struct TestDB {
     files: Arc<Files>,
 }
 
+impl TestDB {
+    pub(crate) fn with_event_callback(
+        callback: impl Fn(salsa::Event) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            storage: salsa::Storage::new(Some(Box::new(callback))),
+            files: Arc::default(),
+        }
+    }
+}
+
 impl Upcast<dyn RootQueryDb> for TestDB {
     fn upcast(&self) -> &(dyn RootQueryDb + 'static) {
         self

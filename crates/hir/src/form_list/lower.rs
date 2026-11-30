@@ -10,8 +10,8 @@
 
 use std::collections::BTreeSet;
 
-use elp_base_db::FileId;
 use elp_base_db::IncludeCtx;
+use elp_base_db::RootQueryDb;
 use elp_syntax::AstNode;
 use elp_syntax::AstPtr;
 use elp_syntax::SmolStr;
@@ -70,7 +70,6 @@ use crate::RecordFieldId;
 use crate::Spec;
 use crate::TypeAlias;
 use crate::TypeExport;
-use crate::db::DefDatabase;
 use crate::form_list::DeprecatedAttribute;
 use crate::form_list::DeprecatedDesc;
 use crate::form_list::DeprecatedFa;
@@ -79,8 +78,6 @@ use crate::macro_exp::MacroExpCtx;
 use crate::name::AsName;
 
 pub struct Ctx<'a> {
-    db: &'a dyn DefDatabase,
-    file_id: FileId,
     source_file: &'a ast::SourceFile,
     id_map: FormIdMap,
     map_back: FxHashMap<AstPtr<ast::Form>, FormIdx>,
@@ -93,21 +90,16 @@ pub struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    pub fn new(db: &'a dyn DefDatabase, file_id: FileId, source_file: &'a ast::SourceFile) -> Self {
+    pub fn new(source_file: &'a ast::SourceFile, external_defines: Vec<Name>) -> Self {
         let mut data = Box::<FormListData>::default();
-
-        // Get external defines from the application configuration
-        let external_defines = db.file_external_defines(file_id);
 
         // Create root environment with external defines
         let root_env = data.condition_envs.alloc(ConditionEnv {
-            defines_delta: (*external_defines).clone(),
+            defines_delta: external_defines,
             ..ConditionEnv::default()
         });
 
         Self {
-            db,
-            file_id,
             source_file,
             id_map: FormIdMap::from_source_file(source_file),
             map_back: FxHashMap::default(),
@@ -120,11 +112,11 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    pub fn lower_forms(mut self) -> FormList {
-        let forms = self
-            .source_file
+    pub fn lower_forms(&mut self, db: &dyn RootQueryDb) -> Vec<FormIdx> {
+        self.source_file
             .forms()
             .flat_map(|form| {
+                db.unwind_if_revision_cancelled();
                 let idx = match &form {
                     ast::Form::ModuleAttribute(module_attr) => self.lower_module_attr(module_attr),
                     ast::Form::FunDecl(function) => self.lower_function_clause(function),
@@ -161,16 +153,14 @@ impl<'a> Ctx<'a> {
                     ast::Form::Shebang(shebang) => self.lower_shebang(shebang),
                 }?;
                 self.map_back.insert(AstPtr::new(&form), idx);
+                self.id_map.set_lowered(&form, idx);
                 Some(idx)
             })
-            .collect();
+            .collect()
+    }
 
+    pub fn resolve_includes(&mut self, include_ctx: IncludeCtx<'_>) {
         // Post-processing: resolve includes in condition_envs
-        let include_ctx = IncludeCtx::new(
-            self.db.upcast(),
-            self.db.file_app(self.file_id),
-            self.file_id,
-        );
         let env_ids: Vec<_> = self.data.condition_envs.iter().map(|(id, _)| id).collect();
         for env_id in env_ids {
             let directive = self.data.condition_envs[env_id].directive;
@@ -188,7 +178,9 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
+    }
 
+    pub fn finish(mut self, forms: Vec<FormIdx>) -> (FormList, FormIdMap) {
         self.data.shrink_to_fit();
 
         // Collect macro usages from the syntax tree — both `?MACRO`
@@ -207,14 +199,17 @@ impl<'a> Ctx<'a> {
             .map(|name| name.as_name())
             .collect();
 
-        FormList {
-            data: self.data,
-            forms,
-            diagnostics: self.diagnostics,
-            map_back: self.map_back,
-            define_id_map: self.define_id_map,
-            macro_usages,
-        }
+        (
+            FormList {
+                data: self.data,
+                forms,
+                diagnostics: self.diagnostics,
+                map_back: self.map_back,
+                define_id_map: self.define_id_map,
+                macro_usages,
+            },
+            self.id_map,
+        )
     }
 
     fn lower_ssr_definition(&mut self, ssr_definition: &ast::SsrDefinition) -> Option<FormIdx> {
@@ -930,7 +925,7 @@ impl<'a> Ctx<'a> {
                 *crate::MISSING
             }
             ast::Name::MacroCallExpr(macro_call) => {
-                let exp_ctx = MacroExpCtx::new(&self.data, self.db);
+                let exp_ctx = MacroExpCtx::new(&self.data);
                 exp_ctx
                     .expand_atom(macro_call, self.source_file)
                     .unwrap_or_else(|| *crate::MISSING)

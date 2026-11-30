@@ -84,7 +84,7 @@ impl Name {
     /// Resolve a name from the text of token.
     ///
     /// This replicates the atom normalisation done in the Erlang parser
-    fn resolve(raw_text: &str) -> Name {
+    pub fn resolve(raw_text: &str) -> Name {
         let escaped = unescape::unescape_string(raw_text).unwrap_or(Cow::Borrowed(raw_text));
         Name::new(&escaped)
     }
