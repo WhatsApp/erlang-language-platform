@@ -15,6 +15,7 @@
 
 use elp_ide_assists::Assist;
 use elp_ide_assists::helpers::add_parens_edit;
+use elp_ide_db::elp_base_db::FileId;
 use elp_ide_db::source_change::SourceChange;
 use elp_ide_db::text_edit::TextEdit;
 use elp_ide_db::text_edit::TextRange;
@@ -45,9 +46,9 @@ pub(crate) enum MacroPrecedenceContext {
     },
 }
 
-pub(crate) struct MacroPrecedenceSupriseLinter;
+pub(super) struct MacroPrecedenceSurpriseLinter;
 
-impl Linter for MacroPrecedenceSupriseLinter {
+impl Linter for MacroPrecedenceSurpriseLinter {
     fn id(&self) -> DiagnosticCode {
         DiagnosticCode::MacroPrecedenceEscape
     }
@@ -61,7 +62,7 @@ impl Linter for MacroPrecedenceSupriseLinter {
     }
 }
 
-impl GenericLinter for MacroPrecedenceSupriseLinter {
+impl GenericLinter for MacroPrecedenceSurpriseLinter {
     type Context = MacroPrecedenceContext;
 
     fn matches(
@@ -152,37 +153,51 @@ impl GenericLinter for MacroPrecedenceSupriseLinter {
         range: TextRange,
         ctx: &LinterContext,
     ) -> Option<Vec<Assist>> {
-        let file_id = ctx.file_id;
         match context {
             MacroPrecedenceContext::MacroCallSite => {
-                let edit = add_parens_edit(&range);
-                let fix = fix(
-                    "macro_precedence_add_parens",
-                    "Add parens to macro call",
-                    SourceChange::from_text_edit(file_id, edit),
-                    range,
-                );
-                Some(vec![fix])
+                Some(vec![macro_call_fix(ctx.file_id, range, range)])
             }
             MacroPrecedenceContext::MacroArg { arg_ranges } => {
-                let mut builder = TextEdit::builder();
-                for arg_range in arg_ranges {
-                    builder.insert(arg_range.start(), "(".to_string());
-                    builder.insert(arg_range.end(), ")".to_string());
-                }
-                let fix = fix(
-                    "macro_precedence_add_parens",
-                    "Add parens to macro argument",
-                    SourceChange::from_text_edit(file_id, builder.finish()),
-                    range,
-                );
-                Some(vec![fix])
+                Some(vec![macro_argument_fix(ctx.file_id, range, arg_ranges)])
             }
         }
     }
 }
 
-pub static LINTER: MacroPrecedenceSupriseLinter = MacroPrecedenceSupriseLinter;
+pub(super) static LINTER: MacroPrecedenceSurpriseLinter = MacroPrecedenceSurpriseLinter;
+
+pub(super) fn macro_call_fix(file_id: FileId, range: TextRange, call_range: TextRange) -> Assist {
+    let edit = add_parens_edit(&call_range);
+    fix(
+        "macro_precedence_add_parens",
+        "Add parens to macro call",
+        SourceChange::from_text_edit(file_id, edit),
+        range,
+    )
+}
+
+pub(super) fn macro_argument_fix(
+    file_id: FileId,
+    range: TextRange,
+    arg_ranges: &[TextRange],
+) -> Assist {
+    let mut builder = TextEdit::builder();
+    for arg_range in arg_ranges {
+        builder.insert(arg_range.start(), "(".to_string());
+        builder.insert(arg_range.end(), ")".to_string());
+    }
+    let label = if arg_ranges.len() > 1 {
+        "Add parens to macro arguments"
+    } else {
+        "Add parens to macro argument"
+    };
+    fix(
+        "macro_precedence_add_parens",
+        label,
+        SourceChange::from_text_edit(file_id, builder.finish()),
+        range,
+    )
+}
 
 /// Check if an expression is a bare `Match` (not wrapped in parens),
 /// which can only appear as a BinaryOp operand through macro argument

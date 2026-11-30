@@ -15,23 +15,41 @@ use super::*;
 
 struct FixedProducer;
 
-impl ExpandedLinter for FixedProducer {
-    fn linter(&self) -> &'static dyn Linter {
-        &macro_precedence_surprise::LINTER
+impl Linter for FixedProducer {
+    fn id(&self) -> DiagnosticCode {
+        DiagnosticCode::MacroPrecedenceEscape
     }
 
+    fn description(&self) -> &'static str {
+        "fixed finding"
+    }
+
+    fn severity(&self, _sema: &Semantic, _file_id: FileId) -> Severity {
+        Severity::WeakWarning
+    }
+
+    fn cli_severity(&self, _sema: &Semantic, _file_id: FileId) -> Severity {
+        Severity::Error
+    }
+}
+
+impl ExpandedLinter for FixedProducer {
     fn diagnostics(
         &self,
         db: &ExpandedDatabase,
         file_id: FileId,
+        severity: LintSeverity,
     ) -> Result<Vec<Diagnostic>, ExpandedLintError> {
         let text = db.file(file_id).text(db);
         let offset = text.find("produce").expect("fixture marks the finding");
-        Ok(vec![Diagnostic::new(
-            DiagnosticCode::MacroPrecedenceEscape,
-            "fixed finding",
-            TextRange::at(TextSize::from(offset as u32), TextSize::of("produce")),
-        )])
+        Ok(vec![
+            Diagnostic::new(
+                self.id(),
+                self.description(),
+                TextRange::at(TextSize::from(offset as u32), TextSize::of("produce")),
+            )
+            .with_lint_severity(severity),
+        ])
     }
 }
 
@@ -146,6 +164,30 @@ f() -> produce.
             .iter()
             .map(|diagnostic| diagnostic.code.clone())
             .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn expanded_lint_uses_the_regular_and_cli_severity_hooks() {
+    let (db, file) = fixture(
+        r#"-module(main).
+f() -> produce.
+"#,
+    );
+    let result = native_diagnostics_with(
+        &db,
+        &config(&["W0039"]),
+        &DiagnosticsTrigger::Cli,
+        file,
+        FIXED,
+    )
+    .unwrap();
+    let [diagnostic] = result.normal.as_slice() else {
+        panic!("expected the fixed diagnostic");
+    };
+    assert_eq_expected!(
+        (Severity::WeakWarning, Some(Severity::Error)),
+        (diagnostic.severity, diagnostic.cli_severity)
     );
 }
 

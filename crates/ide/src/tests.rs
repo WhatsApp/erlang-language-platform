@@ -212,7 +212,7 @@ pub(crate) fn check_specific_fix_with_config_and_adhoc(
 
     let actual = convert_diagnostics_to_annotations(diagnostics.clone());
     assert_fixture_annotations(
-        &analysis,
+        &analysis.db,
         fixture_before,
         fixture.files.len(),
         &[FileAnnotations::new(&fixture, file_id, actual)],
@@ -387,7 +387,11 @@ pub(crate) struct FileAnnotations {
 }
 
 impl FileAnnotations {
-    fn new(fixture: &Fixture, file_id: FileId, actual: Vec<(TextRange, String)>) -> Self {
+    pub(crate) fn new(
+        fixture: &Fixture,
+        file_id: FileId,
+        actual: Vec<(TextRange, String)>,
+    ) -> Self {
         let cursor = fixture
             .file_position
             .and_then(|(cursor_file, pos)| (cursor_file == file_id).then_some(pos));
@@ -408,12 +412,8 @@ impl FileAnnotations {
     /// The file as the fixture spells it: database text with the cursor marker
     /// put back. `None` when the marker cannot be reinstated, which stops the
     /// fixture being rewritten at all.
-    fn fixture_text(&self, analysis: &Analysis) -> Option<String> {
-        let mut text = analysis
-            .db
-            .file(self.file_id)
-            .text(&analysis.db)
-            .to_string();
+    fn fixture_text(&self, db: &dyn SourceDatabase) -> Option<String> {
+        let mut text = db.file(self.file_id).text(db).to_string();
         match self.cursor {
             None => Some(text),
             Some(RangeOrOffset::Offset(offset)) => {
@@ -435,8 +435,8 @@ impl FileAnnotations {
 /// and confirmed to yield exactly the annotations the diagnostics produced, so
 /// a fixture is never left saying something the harness cannot reproduce.
 #[track_caller]
-fn assert_fixture_annotations(
-    analysis: &Analysis,
+pub(crate) fn assert_fixture_annotations(
+    db: &dyn SourceDatabase,
     elp_fixture: &str,
     sections: usize,
     files: &[FileAnnotations],
@@ -454,7 +454,7 @@ fn assert_fixture_annotations(
     let mut renderable = true;
     for file in files {
         match file
-            .fixture_text(analysis)
+            .fixture_text(db)
             .and_then(|text| render_annotations(&text, &file.actual))
         {
             Some(text) if file.index < sections => rendered[file.index] = Some(text),
@@ -467,7 +467,7 @@ fn assert_fixture_annotations(
         true => match splice_fixture_files(elp_fixture, &rendered) {
             None => Err("the fixture's file sections could not be reassembled"),
             Some(updated) => {
-                if fixture_yields(&updated, analysis, files) {
+                if fixture_yields(&updated, db, files) {
                     Ok(updated)
                 } else {
                     Err("re-parsing the rewritten fixture did not reproduce it exactly")
@@ -553,7 +553,7 @@ fn splice_fixture_files(elp_fixture: &str, rendered: &[Option<String>]) -> Optio
 /// The annotations are the point of the exercise, but checking the text and
 /// cursor too is what makes the rewrite safe: it catches a render that lost the
 /// cursor marker, or a splice that put a section back in the wrong place.
-fn fixture_yields(fixture: &str, analysis: &Analysis, files: &[FileAnnotations]) -> bool {
+fn fixture_yields(fixture: &str, db: &dyn SourceDatabase, files: &[FileAnnotations]) -> bool {
     // `parse` panics rather than erroring on a fixture it cannot make sense of,
     // and a rendered fixture is exactly the sort of thing that might not parse.
     // Treat that as "do not rewrite", not as a test failure.
@@ -566,12 +566,10 @@ fn fixture_yields(fixture: &str, analysis: &Analysis, files: &[FileAnnotations])
         };
         let mut annotations = parsed.annotations.clone();
         annotations.sort_by_key(|(range, _)| range.start());
-        let db_text = analysis
-            .db
-            .file(file.file_id)
-            .text(&analysis.db)
-            .to_string();
-        annotations == file.actual && parsed.marker_pos == file.cursor && parsed.text == db_text
+        let db_text = db.file(file.file_id).text(db);
+        annotations == file.actual
+            && parsed.marker_pos == file.cursor
+            && parsed.text == db_text.as_ref()
     })
 }
 
@@ -628,7 +626,7 @@ pub(crate) fn check_diagnostics_with_config_and_ad_hoc(
             )
         })
         .collect_vec();
-    assert_fixture_annotations(&analysis, elp_fixture, fixture.files.len(), &files);
+    assert_fixture_annotations(&analysis.db, elp_fixture, fixture.files.len(), &files);
 }
 
 #[track_caller]
@@ -671,7 +669,7 @@ pub(crate) fn check_filtered_diagnostics_with_config(
             )
         })
         .collect_vec();
-    assert_fixture_annotations(&analysis, elp_fixture, fixture.files.len(), &files);
+    assert_fixture_annotations(&analysis.db, elp_fixture, fixture.files.len(), &files);
 }
 
 #[track_caller]
@@ -704,7 +702,7 @@ pub(crate) fn check_diagnostics_with_config_and_extra(
             )
         })
         .collect_vec();
-    assert_fixture_annotations(&analysis, elp_fixture, fixture.files.len(), &files);
+    assert_fixture_annotations(&analysis.db, elp_fixture, fixture.files.len(), &files);
 }
 
 #[track_caller]

@@ -41,30 +41,76 @@ pub enum ExpandedLintError {
 
 /// One diagnostic implemented on Expanded semantics, sharing its Legacy
 /// identity and eligibility metadata.
-pub(crate) trait ExpandedLinter: Sync {
-    fn linter(&self) -> &'static dyn Linter;
-
-    fn should_process_file_id(&self, _db: &ExpandedDatabase, _file_id: FileId) -> bool {
-        true
-    }
-
+pub(crate) trait ExpandedLinter: Linter {
     fn diagnostics(
         &self,
         db: &ExpandedDatabase,
         file_id: FileId,
+        severity: LintSeverity,
     ) -> Result<Vec<Diagnostic>, ExpandedLintError>;
 }
 
-const EXPANDED_LINTERS: &[&dyn ExpandedLinter] = &[];
+struct ExpandedLinterContext<'a> {
+    db: &'a ExpandedDatabase,
+    file_id: FileId,
+}
+
+trait ExpandedGenericLinter: Linter {
+    type Context;
+
+    fn matches(
+        &self,
+        ctx: &ExpandedLinterContext<'_>,
+    ) -> Result<Vec<GenericLinterMatchContext<Self::Context>>, ExpansionError>;
+
+    fn fixes(
+        &self,
+        _context: &Self::Context,
+        _range: TextRange,
+        _ctx: &ExpandedLinterContext<'_>,
+    ) -> Option<Vec<Assist>> {
+        None
+    }
+}
+
+impl<T: ExpandedGenericLinter> ExpandedLinter for T {
+    fn diagnostics(
+        &self,
+        db: &ExpandedDatabase,
+        file_id: FileId,
+        severity: LintSeverity,
+    ) -> Result<Vec<Diagnostic>, ExpandedLintError> {
+        let ctx = ExpandedLinterContext { db, file_id };
+        let code = self.id();
+        let matches =
+            self.matches(&ctx)
+                .map_err(|error| ExpandedLintError::UnavailableDiagnostic {
+                    code: code.clone(),
+                    file_id,
+                    error,
+                })?;
+        Ok(matches
+            .into_iter()
+            .filter(|matched| matched.range.file_id == file_id)
+            .map(|matched| {
+                let range = matched.range.range;
+                Diagnostic::new(code.clone(), self.description(), range)
+                    .with_fixes(self.fixes(&matched.context, range, &ctx))
+                    .with_lint_severity(severity)
+            })
+            .collect())
+    }
+}
+
+mod macro_precedence_surprise;
+
+const EXPANDED_LINTERS: &[&dyn ExpandedLinter] = &[&super::macro_precedence_surprise::LINTER];
 
 fn expanded_linter(
     linters: &[&'static dyn ExpandedLinter],
     code: &DiagnosticCode,
 ) -> Option<&'static dyn ExpandedLinter> {
-    linters
-        .iter()
-        .copied()
-        .find(|linter| linter.linter().id() == *code)
+    linters.iter().copied().find(|linter| linter.id() == *code)
 }
 
 pub(crate) fn native_diagnostics(
@@ -91,6 +137,7 @@ fn native_diagnostics_with(
     }
     let source = NativeDiagnosticSource::new(db, file_id);
     let manual_ranges = source.manual_ranges(db, file_id);
+    let sema = Semantic { db };
     let eligible = |linter: &dyn Linter| {
         !config.disabled.contains(&linter.id()) && source.should_run(linter, config, trigger)
     };
@@ -110,7 +157,7 @@ fn native_diagnostics_with(
                 unsupported.push(code);
                 continue;
             };
-            if producer.should_process_file_id(db, file_id) {
+            if producer.should_process_file_id(&sema, file_id) {
                 selected_producers.push(producer);
             }
         }
@@ -124,19 +171,21 @@ fn native_diagnostics_with(
     if source.reports_diagnostics() {
         let _guard = in_flight::begin("native:linters");
         for producer in selected_producers {
-            res.extend(producer.diagnostics(db, file_id)?);
+            let severity = LintSeverity::resolve(
+                configured_severity_override(config, &producer.id()),
+                producer,
+                &sema,
+                file_id,
+            );
+            res.extend(producer.diagnostics(db, file_id, severity)?);
         }
     }
     let labeled_syntax_errors = source.syntax_diagnostics();
     for diagnostic in &mut res {
-        if let Some(severity) = configured_severity_override(config, &diagnostic.code) {
-            diagnostic.severity = severity;
-            diagnostic.cli_severity = Some(severity);
-        }
         if !config.include_fixes {
             diagnostic.fixes = None;
         } else if expanded_linter(producers, &diagnostic.code)
-            .is_some_and(|producer| producer.linter().can_be_suppressed())
+            .is_some_and(Linter::can_be_suppressed)
         {
             let location = SuppressionFixLocation::at_offset(
                 source.parse.tree().syntax(),
@@ -166,19 +215,26 @@ fn only_a_registered_producer_can_skip_a_file() {
 
     struct SkipsFile;
 
-    impl ExpandedLinter for SkipsFile {
-        fn linter(&self) -> &'static dyn Linter {
-            &unused_macro::LINTER
+    impl Linter for SkipsFile {
+        fn id(&self) -> DiagnosticCode {
+            unused_macro::LINTER.id()
         }
 
-        fn should_process_file_id(&self, _db: &ExpandedDatabase, _file_id: FileId) -> bool {
+        fn description(&self) -> &'static str {
+            unused_macro::LINTER.description()
+        }
+
+        fn should_process_file_id(&self, _sema: &Semantic, _file_id: FileId) -> bool {
             false
         }
+    }
 
+    impl ExpandedLinter for SkipsFile {
         fn diagnostics(
             &self,
             _db: &ExpandedDatabase,
             _file_id: FileId,
+            _severity: LintSeverity,
         ) -> Result<Vec<Diagnostic>, ExpandedLintError> {
             panic!("a producer must not run on a file it skips");
         }
@@ -186,7 +242,7 @@ fn only_a_registered_producer_can_skip_a_file() {
 
     let (db, fixture) = ExpandedDatabase::with_fixture("//- /app/src/main.erl\n-module(main).\n");
     let file = fixture.files[0];
-    let code = SkipsFile.linter().id();
+    let code = SkipsFile.id();
     let config = DiagnosticsConfig::default()
         .configure_diagnostics(&LintConfig::default(), &[code.as_code()], &[])
         .unwrap();
