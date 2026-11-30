@@ -303,11 +303,18 @@ fn boundary_escapes(
             | SyntaxKind::TRY_EXPR
             | SyntaxKind::TRY_AFTER
             | SyntaxKind::MAYBE_EXPR => Some(SyntaxKind::ANON_COMMA),
+            SyntaxKind::EXPR_ARGS
+                if node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == SyntaxKind::CALL) =>
+            {
+                Some(SyntaxKind::ANON_COMMA)
+            }
             _ => None,
         };
         if let Some(separator) = separator {
-            // Parentheses cannot wrap a list of guards or body expressions.
-            // Keep this finding ahead of any operator finding at the same call.
+            // A separator splice cannot be parenthesized. Keep this finding
+            // ahead of any operator finding at the same call.
             matches.extend(
                 separator_escapes(parsed, &projection, &node, separator)?
                     .into_iter()
@@ -846,6 +853,23 @@ mod tests {
             whole_after_expressions(X) -> try ok after ?VALUE(X) end.
             whole_maybe_expressions(X) -> maybe ?VALUE(X) end.
             grouped_value(X) -> Result = ?BLOCK_VALUE(X), Result.
+            "#,
+        );
+    }
+
+    #[test]
+    fn argument_macro_can_split_a_call_argument() {
+        check_diagnostics(
+            r#"
+            -module(main).
+            -define(PAIR, 1, 2).
+            suffix() -> local(?PAIR + 3).
+            %%                ^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                     | 💡 <suppression>
+            prefix() -> remote:call(10 + ?PAIR).
+            %%                           ^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                                | 💡 <suppression>
+            whole_arguments() -> local(0, ?PAIR, 3).
             "#,
         );
     }
