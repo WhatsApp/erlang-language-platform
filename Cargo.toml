@@ -8,6 +8,7 @@ members = [
   "crates/eqwalizer",
   "crates/erlang_service",
   "crates/hir",
+  "crates/hir_expanded",
   "crates/ide",
   "crates/ide_assists",
   "crates/ide_completion",

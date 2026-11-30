@@ -614,6 +614,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "elp_hir_expanded"
+version = "1.1.0"
+dependencies = [
+ "elp_base_db",
+ "salsa",
+]
+
+[[package]]
 name = "elp_ide"
 version = "1.1.0"
 dependencies = [
