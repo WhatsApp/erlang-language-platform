@@ -25,6 +25,7 @@ use std::io::BufReader;
 use std::io::BufWriter;
 use std::io::Read;
 use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -51,7 +52,7 @@ use std::time::SystemTime;
 /// This function performs the classic Unix double-fork to detach the process
 /// from the parent process tree, allowing it to persist even if the parent exits.
 #[cfg(unix)]
-fn daemonize() -> Result<()> {
+fn daemonize(log: fs::File) -> Result<()> {
     use daemonize::Daemonize;
 
     let daemonize = Daemonize::new()
@@ -59,18 +60,16 @@ fn daemonize() -> Result<()> {
         // Keep the current working directory since the daemon needs access to project files
         // Traditional daemons chdir to "/", but we need to access the project
         .working_directory(std::env::current_dir()?)
-        // Preserve the stdout/stderr FDs the parent wired up (start_daemon
-        // attaches stderr to daemon.log). Without this, daemonize replaces
-        // both with /dev/null, silently dropping every post-startup eprintln.
+        // Without this, daemonize replaces stdout with /dev/null.
         .stdout(daemonize::Stdio::keep())
-        .stderr(daemonize::Stdio::keep());
+        .stderr(log);
 
     daemonize.start().context("Failed to daemonize process")?;
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn daemonize() -> Result<()> {
+fn daemonize(_log: fs::File) -> Result<()> {
     // No-op on non-Unix platforms
     Ok(())
 }
@@ -279,6 +278,29 @@ fn daemon_id(canonical_root: &Path, profile: &str) -> String {
 fn daemon_dir(canonical_root: &Path, profile: &str) -> PathBuf {
     let id = daemon_id(canonical_root, profile);
     env::temp_dir().join(format!("{DAEMON_DIR_PREFIX}{id}"))
+}
+
+/// Exit status of a daemon that finds another daemon serving its project
+/// (`EX_TEMPFAIL`). The client that spawned it then waits for the other one.
+const DAEMON_ALREADY_RUNNING_EXIT_CODE: i32 = 75;
+
+/// Take the lock a daemon holds for its whole life (see [`DaemonGuard`]), if no
+/// daemon holds it. The lock file sits next to the daemon directory rather
+/// than inside it: the owner removes the directory, and the lock file must
+/// outlive it so that every daemon locks the same inode.
+fn try_lock_daemon(dir: &Path) -> Result<Option<fs::File>> {
+    let mut path = dir.as_os_str().to_owned();
+    path.push(".lock");
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 /// Format a duration as a short human-readable string for user-facing status
@@ -738,10 +760,30 @@ impl TermLike for LogProgress {
 // Daemon server
 // ---------------------------------------------------------------------------
 
-/// RAII guard that removes the daemon directory (and all files within) on drop.
-/// Ensures cleanup on both normal exit and panic unwinding.
+/// A daemon's exclusive claim on its directory, held for the daemon's whole
+/// life: of several daemons started for one project, only the holder touches
+/// the directory. The claim is an `flock`, which `daemonize`'s forks hand
+/// down to the daemon. On drop, removes the directory (and all files within),
+/// on both normal exit and panic unwinding, then releases the lock.
 struct DaemonGuard {
     dir: PathBuf,
+    _lock: fs::File,
+}
+
+impl DaemonGuard {
+    /// Claim `dir`, replacing whatever a daemon that did not exit cleanly left
+    /// there, or return `None` if another daemon holds it.
+    fn try_claim(dir: &Path) -> Result<Option<Self>> {
+        let Some(lock) = try_lock_daemon(dir)? else {
+            return Ok(None);
+        };
+        let _ = fs::remove_dir_all(dir);
+        fs::create_dir_all(dir)?;
+        Ok(Some(Self {
+            dir: dir.to_path_buf(),
+            _lock: lock,
+        }))
+    }
 }
 
 impl Drop for DaemonGuard {
@@ -788,6 +830,10 @@ fn run_daemon_server(args: &DaemonRun, query_config: &BuckQueryConfig) -> Result
     let (elp_config, manifest) = load::discover_manifest(&args.project, &config)?;
     let root = load::project_root_dir(&manifest);
     let dir = daemon_dir(&root, &args.profile);
+    let Some(_guard) = DaemonGuard::try_claim(&dir)? else {
+        eprintln!("Daemon already running for this project");
+        process::exit(DAEMON_ALREADY_RUNNING_EXIT_CODE);
+    };
 
     // Before daemonizing, a failure exits the process the client spawned, so
     // the client notices at once instead of waiting out the startup timeout.
@@ -795,25 +841,12 @@ fn run_daemon_server(args: &DaemonRun, query_config: &BuckQueryConfig) -> Result
 
     // Daemonize if requested (must happen before creating socket/pid files)
     if args.daemonize {
-        fs::create_dir_all(&dir)?;
-        daemonize()?;
+        daemonize(fs::File::create(dir.join("daemon.log"))?)?;
     }
 
-    // Create daemon directory and derive paths from it
-    fs::create_dir_all(&dir)?;
-    let _guard = DaemonGuard { dir: dir.clone() };
     let sock = dir.join("daemon.sock");
     let pid_file = dir.join("daemon.pid");
     let version_file = dir.join("daemon.version");
-
-    // Check for existing daemon
-    if sock.exists() {
-        if UnixStream::connect(&sock).is_ok() {
-            bail!("Daemon already running for this project");
-        }
-        // Stale socket, clean up
-        let _ = fs::remove_file(&sock);
-    }
 
     // Write PID and version files AFTER daemonization so PID is correct
     fs::write(&pid_file, process::id().to_string())?;
@@ -957,7 +990,8 @@ fn handle_connection(
 
     // Handle stop command
     if line == "__stop__" {
-        cli.send(&DaemonResponse::<()>::success(None))?;
+        // Stop even if the client hung up before the reply.
+        let _ = cli.send(&DaemonResponse::<()>::success(None));
         request_telemetry.complete("success");
         return Ok(true);
     }
@@ -1342,21 +1376,55 @@ impl Drop for DaemonProgress {
     }
 }
 
+fn file_id(metadata: &fs::Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}
+
 #[derive(Default)]
 struct StartupProgress {
+    // Keep the old inode alive so it cannot be reused by the replacement.
+    before_spawn: Option<fs::File>,
     reader: Option<fs::File>,
     pending: Vec<u8>,
     progress: DaemonProgress,
 }
 
 impl StartupProgress {
+    fn before_spawn(dir: &Path) -> Result<Self> {
+        let before_spawn = match fs::File::open(dir.join(STARTUP_PROGRESS_FILE)) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self {
+            before_spawn,
+            ..Self::default()
+        })
+    }
+
     fn read(&mut self, dir: &Path, report: &Report<'_>) -> Result<()> {
+        let path = dir.join(STARTUP_PROGRESS_FILE);
+        // A replacement daemon may publish a new progress file while we wait.
+        if let Some(reader) = &self.reader
+            && Some(file_id(&reader.metadata()?)) != fs::metadata(&path).ok().as_ref().map(file_id)
+        {
+            self.reader = None;
+            self.pending.clear();
+            self.progress = DaemonProgress::default();
+        }
         if self.reader.is_none() {
-            self.reader = match fs::File::open(dir.join(STARTUP_PROGRESS_FILE)) {
-                Ok(file) => Some(file),
+            let reader = match fs::File::open(&path) {
+                Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(error) => return Err(error.into()),
             };
+            // Before the winner cleans up, this could still be a dead daemon's file.
+            if let Some(before_spawn) = &self.before_spawn
+                && file_id(&reader.metadata()?) == file_id(&before_spawn.metadata()?)
+            {
+                return Ok(());
+            }
+            self.reader = Some(reader);
         }
         self.reader
             .as_mut()
@@ -1403,42 +1471,50 @@ where
         startup_timeout: effective_startup_timeout(elp_config.daemon.startup_timeout_secs),
     };
 
-    // Try to connect, auto-start if needed
-    let (mut stream, mut execution_mode) = match UnixStream::connect(&endpoint.sock) {
-        Ok(stream) => (stream, DaemonExecutionMode::Warm),
-        Err(_) => (
-            start_daemon(&endpoint, connection, cli).map_err(DaemonUnavailable::new)?,
-            DaemonExecutionMode::Cold,
-        ),
-    };
-
+    // Connect, auto-starting the daemon if needed, and restart a daemon of
+    // another version. A busy daemon that was asked to stop still accepts
+    // connections, so the version is checked again after every restart.
     let version_file = endpoint.dir.join("daemon.version");
     let expected_version = elp::version();
-    let running_version = fs::read_to_string(&version_file).ok();
-    if running_version.as_deref().map(str::trim) != Some(expected_version.as_str()) {
+    let restart_start = Instant::now();
+    let mut execution_mode = DaemonExecutionMode::Warm;
+    let stream = loop {
+        let stream = match UnixStream::connect(&endpoint.sock) {
+            Ok(stream) => stream,
+            Err(_) => {
+                execution_mode = DaemonExecutionMode::Cold;
+                start_daemon(&endpoint, connection, cli).map_err(DaemonUnavailable::new)?
+            }
+        };
+        let running_version = fs::read_to_string(&version_file).ok();
+        let running_version = running_version.as_deref().map(str::trim);
+        if running_version == Some(expected_version.as_str()) {
+            break stream;
+        }
+        if let Some(timeout) = endpoint.startup_timeout
+            && restart_start.elapsed() > timeout
+        {
+            return Err(DaemonUnavailable::new(anyhow!(
+                "Daemon of another version did not stop within {}s",
+                timeout.as_secs()
+            ))
+            .into());
+        }
         cli.info(&format!(
             "Daemon version mismatch (daemon: {}, client: {}), restarting...",
-            running_version
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("unknown"),
+            running_version.unwrap_or("unknown"),
             expected_version
         ))?;
-        let mut writer = BufWriter::new(&stream);
-        let _ = writeln!(writer, "__stop__");
-        let _ = writer.flush();
-        drop(writer);
+        let _ = stream.set_read_timeout(endpoint.startup_timeout);
+        request_stop(&stream);
         drop(stream);
 
         let start = Instant::now();
         while endpoint.sock.exists() && start.elapsed() < Duration::from_secs(10) {
             thread::sleep(Duration::from_millis(100));
         }
-        cleanup_stale_in_dir(&endpoint.dir);
-
-        stream = start_daemon(&endpoint, connection, cli).map_err(DaemonUnavailable::new)?;
         execution_mode = DaemonExecutionMode::Cold;
-    }
+    };
 
     // Send command
     let mut writer = BufWriter::new(&stream);
@@ -1511,7 +1587,6 @@ where
                     while endpoint.sock.exists() && start.elapsed() < Duration::from_secs(10) {
                         thread::sleep(Duration::from_millis(100));
                     }
-                    cleanup_stale_in_dir(&endpoint.dir);
                     restart_requested = true;
                     break;
                 }
@@ -1562,24 +1637,24 @@ where
     })
 }
 
-/// Spawn a new daemon process and wait for it to become ready.
+/// Spawn a daemon and wait for the project's daemon to accept connections.
+///
+/// Clients that start at the same time each spawn a daemon. The one that
+/// claims the daemon directory serves; the others exit with
+/// [`DAEMON_ALREADY_RUNNING_EXIT_CODE`] and their clients wait for it. See
+/// `docs/DAEMON.md`.
 fn start_daemon(
     endpoint: &DaemonEndpoint,
     connection: &DaemonConnection<'_>,
     cli: &mut dyn Cli,
 ) -> Result<UnixStream> {
-    cleanup_stale_in_dir(&endpoint.dir);
-
     cli.info("Starting elp daemon...")?;
-    let exe = env::current_exe()?;
-    let log = endpoint.dir.join("daemon.log");
-    fs::create_dir_all(&endpoint.dir)?;
-    let log_file = fs::File::create(&log)?;
     // Surface the log path up front so the user can tail it during a long first
     // load (project loading can take many seconds).
+    let log = endpoint.dir.join("daemon.log");
     cli.info(&format!("elp daemon log: {}", log.display()))?;
 
-    let mut cmd = process::Command::new(exe);
+    let mut cmd = process::Command::new(env::current_exe()?);
     cmd.arg("daemon")
         .arg("--project")
         .arg(connection.project)
@@ -1595,27 +1670,40 @@ fn start_daemon(
     if let Some(escript) = &connection.startup_options.escript {
         cmd.arg("--escript").arg(escript);
     }
+    // Until it daemonizes, the daemon reports errors on stderr; then it
+    // switches to its log.
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(log_file);
+        .stderr(Stdio::piped());
 
-    let child = cmd.spawn()?;
-    wait_for_daemon(endpoint, child, &log, cli)
+    wait_for_daemon(endpoint, || cmd.spawn(), cli)
 }
 
-/// Wait for a spawned daemon to accept connections, failing as soon as it
-/// exits instead of waiting out the startup timeout.
+/// The daemon process a client spawned.
+enum Contender {
+    /// Not yet daemonized, nor found another daemon.
+    Starting(Child),
+    /// Claimed the daemon directory and daemonized.
+    Daemonized,
+    /// Found another daemon serving the project and exited.
+    Lost,
+}
+
+/// Wait for the project's daemon to accept connections, failing as soon as the
+/// daemon this client spawned exits instead of waiting out the startup
+/// timeout. If that daemon lost to another one, wait for the other one, and
+/// spawn again if it exits too (it was shutting down).
 fn wait_for_daemon(
     endpoint: &DaemonEndpoint,
-    mut child: Child,
-    log: &Path,
+    mut spawn: impl FnMut() -> io::Result<Child>,
     cli: &mut dyn Cli,
 ) -> Result<UnixStream> {
     // Poll at 100ms so the reported startup time is accurate (a coarser
     // interval would round fast starts up to a full tick).
-    let start = Instant::now();
+    let mut start = Instant::now();
     let mut report = Report::for_command(cli, Format::Human);
-    let mut progress = StartupProgress::default();
+    let mut progress = StartupProgress::before_spawn(&endpoint.dir)?;
+    let mut contender = Contender::Starting(spawn()?);
     loop {
         progress.read(&endpoint.dir, &report)?;
         if let Ok(s) = UnixStream::connect(&endpoint.sock) {
@@ -1626,17 +1714,32 @@ fn wait_for_daemon(
             ))?;
             return Ok(s);
         }
-        // Until `--daemonize` forks, `child` is the daemon itself, so a
-        // startup error shows up as its failing exit status. After the fork
-        // `child` exits successfully, and a daemon that then fails removes
-        // its directory on the way out (`DaemonGuard`).
-        if let Some(status) = child.try_wait()?
-            && !status.success()
+        if let Contender::Starting(child) = &mut contender
+            && let Some(status) = child.try_wait()?
         {
-            bail!("{}", startup_failure(log, status));
+            contender = match status.code() {
+                Some(0) => Contender::Daemonized,
+                Some(DAEMON_ALREADY_RUNNING_EXIT_CODE) => {
+                    report.info("Waiting for the elp daemon started by another client...")?;
+                    Contender::Lost
+                }
+                _ => bail!("{}", startup_failure(child, status)),
+            };
         }
-        if !endpoint.dir.exists() {
-            bail!("Daemon exited during startup");
+        // The daemon lock is free once its holder exits, however it exits.
+        // Probing takes the lock for an instant: a daemon starting at that
+        // moment loses, and its client spawns again.
+        match contender {
+            Contender::Starting(_) => {}
+            Contender::Daemonized if try_lock_daemon(&endpoint.dir)?.is_some() => {
+                bail!("Daemon exited during startup")
+            }
+            Contender::Lost if try_lock_daemon(&endpoint.dir)?.is_some() => {
+                start = Instant::now();
+                progress = StartupProgress::before_spawn(&endpoint.dir)?;
+                contender = Contender::Starting(spawn()?);
+            }
+            Contender::Daemonized | Contender::Lost => {}
         }
         if let Some(timeout) = endpoint.startup_timeout
             && start.elapsed() > timeout
@@ -1645,28 +1748,23 @@ fn wait_for_daemon(
                 "Daemon failed to start within {}s. Raise `[daemon].startup_timeout_secs` \
                  in .elp.toml if the project needs longer, and check {}",
                 timeout.as_secs(),
-                log.display()
+                endpoint.dir.join("daemon.log").display()
             );
         }
         thread::sleep(Duration::from_millis(100));
     }
 }
 
-/// Describe a daemon that exited before accepting connections, using the
-/// error it wrote last to its log.
-fn startup_failure(log: &Path, status: ExitStatus) -> String {
-    let last_line = fs::read_to_string(log).ok().and_then(|text| {
-        text.lines()
-            .map(str::trim)
-            .rfind(|line| !line.is_empty())
-            .map(str::to_owned)
-    });
-    match last_line {
+/// Describe a daemon that exited before daemonizing, using the error it wrote
+/// last to stderr.
+fn startup_failure(child: &mut Child, status: ExitStatus) -> String {
+    let mut stderr = String::new();
+    if let Some(pipe) = child.stderr.as_mut() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    match stderr.lines().map(str::trim).rfind(|line| !line.is_empty()) {
         Some(line) => format!("Daemon exited during startup: {line}"),
-        None => format!(
-            "Daemon exited during startup ({status}); check {}",
-            log.display()
-        ),
+        None => format!("Daemon exited during startup ({status})"),
     }
 }
 
@@ -1935,19 +2033,28 @@ fn stop_all_daemons(cli: &mut dyn Cli) -> Result<()> {
     Ok(())
 }
 
+/// Ask a daemon to stop and wait for its reply. Hanging up before the reply
+/// fails the daemon's write, and a daemon that cannot reply keeps running.
+fn request_stop(stream: &UnixStream) -> bool {
+    let mut writer = BufWriter::new(stream);
+    if writeln!(writer, "__stop__").is_err() || writer.flush().is_err() {
+        return false;
+    }
+    drop(writer);
+    let mut buf = [0u8; 256];
+    let _ = io::Read::read(&mut &*stream, &mut buf);
+    true
+}
+
 fn stop_daemon_in_dir(dir: &Path) -> bool {
     let sock_file = dir.join("daemon.sock");
     let pid_file = dir.join("daemon.pid");
 
     // Try graceful stop via socket
-    if let Ok(stream) = UnixStream::connect(&sock_file) {
-        let mut writer = BufWriter::new(&stream);
-        if writeln!(writer, "__stop__").is_ok() && writer.flush().is_ok() {
-            // Read response
-            let mut buf = [0u8; 256];
-            let _ = io::Read::read(&mut &stream, &mut buf);
-            return true;
-        }
+    if let Ok(stream) = UnixStream::connect(&sock_file)
+        && request_stop(&stream)
+    {
+        return true;
     }
 
     // Fallback: kill via PID file
@@ -1987,31 +2094,6 @@ fn show_status(project: &Path, profile: &str, rebar: bool, cli: &mut dyn Cli) ->
         }
     }
     Ok(())
-}
-
-fn cleanup_stale_in_dir(dir: &Path) {
-    let sock = dir.join("daemon.sock");
-    let pid_file = dir.join("daemon.pid");
-    let _ = fs::remove_file(dir.join(STARTUP_PROGRESS_FILE));
-
-    if sock.exists() {
-        let _ = fs::remove_file(&sock);
-    }
-    if pid_file.exists() {
-        // Check if process is actually dead
-        if let Ok(pid_str) = fs::read_to_string(&pid_file) {
-            let pid = pid_str.trim();
-            // kill -0 checks if process exists without sending a signal
-            let alive = process::Command::new("kill")
-                .args(["-0", pid])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if !alive {
-                let _ = fs::remove_file(&pid_file);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2295,6 +2377,66 @@ mod tests {
         assert!(startup.progress.0.is_empty());
         startup.read(dir.path(), &report).unwrap();
         assert!(startup.progress.0.is_empty());
+    }
+
+    #[test]
+    fn startup_progress_follows_a_recreated_daemon_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon_dir = dir.path().join("daemon");
+        let write_progress = |prefix: &str| {
+            fs::create_dir_all(&daemon_dir).unwrap();
+            let response = DaemonResponse::<()>::Progress {
+                progress: progress_message(1, ProgressKind::Spinner, prefix),
+            };
+            fs::write(
+                daemon_dir.join(STARTUP_PROGRESS_FILE),
+                format!("{}\n", serde_json::to_string(&response).unwrap()),
+            )
+            .unwrap();
+        };
+        write_progress("Stale daemon");
+        let mut cli = elp::cli::Fake::default();
+        let report = Report::for_command(&mut cli, Format::Json);
+        let mut startup = StartupProgress::default();
+        startup.read(&daemon_dir, &report).unwrap();
+        assert_eq_expected!("Stale daemon", startup.progress.0[&1].prefix());
+
+        fs::remove_dir_all(&daemon_dir).unwrap();
+        write_progress("New daemon");
+        startup.read(&daemon_dir, &report).unwrap();
+        assert_eq_expected!(
+            "New daemon",
+            startup.progress.0[&1].prefix(),
+            "the reader should reopen the file the new daemon created"
+        );
+    }
+
+    #[test]
+    fn startup_progress_ignores_file_left_before_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STARTUP_PROGRESS_FILE);
+        let write_progress = |prefix| {
+            let response = DaemonResponse::<()>::Progress {
+                progress: progress_message(1, ProgressKind::Spinner, prefix),
+            };
+            fs::write(
+                &path,
+                format!("{}\n", serde_json::to_string(&response).unwrap()),
+            )
+            .unwrap();
+        };
+        write_progress("Dead daemon");
+        let mut cli = elp::cli::Fake::default();
+        let report = Report::for_command(&mut cli, Format::Json);
+        let mut startup = StartupProgress::before_spawn(dir.path()).unwrap();
+
+        startup.read(dir.path(), &report).unwrap();
+        assert!(startup.progress.0.is_empty());
+
+        fs::remove_file(&path).unwrap();
+        write_progress("Replacement daemon");
+        startup.read(dir.path(), &report).unwrap();
+        assert_eq_expected!("Replacement daemon", startup.progress.0[&1].prefix());
     }
 
     #[test]
@@ -3327,25 +3469,37 @@ mod tests {
 
     // -- wait_for_daemon --
 
-    fn spawn_logging_to(script: &str, log: &Path) -> Child {
-        process::Command::new("sh")
-            .args(["-c", script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(fs::File::create(log).expect("log file should be creatable"))
-            .spawn()
-            .expect("sh should spawn")
-    }
-
-    fn wait_for_test_daemon(dir: &Path, child: Child, log: &Path) -> anyhow::Error {
-        let endpoint = DaemonEndpoint {
+    fn test_endpoint(dir: &Path) -> DaemonEndpoint {
+        DaemonEndpoint {
             dir: dir.to_path_buf(),
             sock: dir.join("daemon.sock"),
             startup_timeout: Some(Duration::from_secs(60)),
-        };
+        }
+    }
+
+    /// Spawn `sh -c <script>` like `start_daemon` spawns a daemon, one script
+    /// per spawn.
+    fn spawn_scripts<'a>(scripts: &'a [&str]) -> impl FnMut() -> io::Result<Child> + 'a {
+        let mut scripts = scripts.iter();
+        move || {
+            let script = scripts.next().expect("no more daemons should be spawned");
+            process::Command::new("sh")
+                .args(["-c", script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+        }
+    }
+
+    fn wait_for_test_daemon(dir: &Path, scripts: &[&str]) -> anyhow::Error {
         let start = Instant::now();
-        let error = wait_for_daemon(&endpoint, child, log, &mut elp::cli::Fake::default())
-            .expect_err("no daemon ever listens on the socket");
+        let error = wait_for_daemon(
+            &test_endpoint(dir),
+            spawn_scripts(scripts),
+            &mut elp::cli::Fake::default(),
+        )
+        .expect_err("no daemon ever listens on the socket");
         assert!(
             start.elapsed() < Duration::from_secs(30),
             "the exit should be noticed long before the 60s startup timeout"
@@ -3356,10 +3510,8 @@ mod tests {
     #[test]
     fn wait_for_daemon_reports_exit_before_daemonizing() {
         let dir = tempfile::tempdir().expect("tempdir should be creatable");
-        let log = dir.path().join("daemon.log");
-        let child = spawn_logging_to("echo 'watchman not found' >&2; exit 101", &log);
 
-        let error = wait_for_test_daemon(dir.path(), child, &log);
+        let error = wait_for_test_daemon(dir.path(), &["echo 'watchman not found' >&2; exit 101"]);
         assert_eq_expected!(
             "Daemon exited during startup: watchman not found",
             error.to_string()
@@ -3369,15 +3521,106 @@ mod tests {
     #[test]
     fn wait_for_daemon_reports_exit_after_daemonizing() {
         let dir = tempfile::tempdir().expect("tempdir should be creatable");
-        let daemon_dir = dir.path().join("daemon");
-        fs::create_dir(&daemon_dir).expect("daemon dir should be creatable");
-        let log = dir.path().join("daemon.log");
         // Like `--daemonize`, the spawned process succeeds; the "daemon" then
-        // fails and its `DaemonGuard` removes the directory.
-        let child = spawn_logging_to(&format!("rm -r '{}'", daemon_dir.display()), &log);
-
-        let error = wait_for_test_daemon(&daemon_dir, child, &log);
+        // fails, releasing the daemon lock.
+        let error = wait_for_test_daemon(dir.path(), &["exit 0"]);
         assert_eq_expected!("Daemon exited during startup", error.to_string());
+    }
+
+    #[test]
+    fn wait_for_daemon_connects_to_the_daemon_that_won() {
+        let dir = tempfile::tempdir().expect("tempdir should be creatable");
+        let endpoint = test_endpoint(dir.path());
+        let _winner_lock = try_lock_daemon(&endpoint.dir)
+            .expect("lock should be openable")
+            .expect("lock should be free");
+        let sock = endpoint.sock.clone();
+        // The other daemon only listens after this client's daemon lost.
+        let winner = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            UnixListener::bind(sock).expect("socket should be bindable")
+        });
+
+        let lost = format!("exit {DAEMON_ALREADY_RUNNING_EXIT_CODE}");
+        wait_for_daemon(
+            &endpoint,
+            spawn_scripts(&[&lost]),
+            &mut elp::cli::Fake::default(),
+        )
+        .expect("the client should connect to the daemon that won");
+        drop(winner.join().expect("winner thread should not panic"));
+    }
+
+    #[test]
+    fn wait_for_daemon_spawns_again_when_the_daemon_that_won_exits() {
+        let dir = tempfile::tempdir().expect("tempdir should be creatable");
+        let daemon_dir = dir.path().join("daemon");
+        // The daemon that won was shutting down: nobody holds the lock.
+        let lost = format!("exit {DAEMON_ALREADY_RUNNING_EXIT_CODE}");
+
+        let error = wait_for_test_daemon(
+            &daemon_dir,
+            &[&lost, "echo 'watchman not found' >&2; exit 101"],
+        );
+        assert_eq_expected!(
+            "Daemon exited during startup: watchman not found",
+            error.to_string()
+        );
+    }
+
+    #[test]
+    fn losing_daemon_leaves_the_owners_directory_alone() {
+        let tmp = tempfile::tempdir().expect("tempdir should be creatable");
+        let dir = tmp.path().join("daemon");
+        let owner = DaemonGuard::try_claim(&dir)
+            .expect("claim should succeed")
+            .expect("the first claim should win");
+        let sock = dir.join("daemon.sock");
+        fs::write(&sock, "").expect("socket placeholder should be writable");
+
+        assert!(
+            DaemonGuard::try_claim(&dir)
+                .expect("claim should succeed")
+                .is_none(),
+            "a second claim should lose while the first is held"
+        );
+        assert!(
+            sock.exists(),
+            "the losing claim must not touch the owner's files"
+        );
+
+        drop(owner);
+        assert!(!dir.exists(), "the owner removes its directory on exit");
+        assert!(
+            DaemonGuard::try_claim(&dir)
+                .expect("claim should succeed")
+                .is_some(),
+            "a claim should win once the owner is gone"
+        );
+    }
+
+    #[test]
+    fn request_stop_waits_for_the_daemons_reply() {
+        let (client, daemon) = UnixStream::pair().expect("socket pair should open");
+        let daemon = thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(&daemon)
+                .read_line(&mut line)
+                .expect("stop request should arrive");
+            // Reply only after a client that does not wait would have hung up.
+            thread::sleep(Duration::from_millis(100));
+            let reply = DaemonCli::client(daemon).send(&DaemonResponse::<()>::success(None));
+            (line, reply)
+        });
+
+        assert!(request_stop(&client), "the stop request should be sent");
+        drop(client);
+        let (line, reply) = daemon.join().expect("daemon thread should not panic");
+        assert_eq_expected!("__stop__\n", line);
+        assert!(
+            reply.is_ok(),
+            "the reply should reach the client: {reply:?}"
+        );
     }
 
     // -- Daemon lifecycle integration tests --
