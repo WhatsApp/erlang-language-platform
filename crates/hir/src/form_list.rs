@@ -134,6 +134,11 @@ impl FormList {
         &self.data
     }
 
+    /// Existing written-environment transitions in their allocation order.
+    pub fn condition_envs(&self) -> impl Iterator<Item = (ConditionEnvId, &ConditionEnv)> {
+        self.data.condition_envs.iter()
+    }
+
     pub fn includes(&self) -> impl Iterator<Item = (IncludeAttributeId, &IncludeAttribute)> {
         self.data.includes.iter()
     }

@@ -33,6 +33,7 @@ use crate::condition_expr::ConditionLowerResult;
 use crate::condition_expr::lower_condition_expr;
 use crate::db::DefDatabase;
 use crate::form_list::ConditionEnvId;
+use crate::form_list::PPCondition;
 use crate::form_list::PPConditionResult;
 #[cfg(test)]
 use crate::known;
@@ -55,12 +56,19 @@ pub struct MacroEnvironment {
     /// Used to resolve cross-app `include_lib` directives using the
     /// originating app's dependency graph instead of the current file's.
     pub orig_app: Option<App>,
+    expanded_forms: bool,
 }
 
 impl MacroEnvironment {
     /// Create a new empty macro environment.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Report incomplete preprocessing contexts for Expanded forms.
+    pub fn for_expanded_forms(mut self) -> Self {
+        self.expanded_forms = true;
+        self
     }
 
     /// Define a macro in this environment.
@@ -134,6 +142,13 @@ pub struct PreprocessorAnalysis {
     /// sequential processing. Allows callers to determine the exact
     /// macro state at each include point.
     include_envs: FxHashMap<IncludeAttributeId, Arc<MacroEnvironment>>,
+    first_failure: Option<(usize, PreprocessorFailure)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreprocessorFailure {
+    Include,
+    Conditional,
 }
 
 /// Point-in-time macro definition snapshots for a file.
@@ -154,9 +169,17 @@ pub struct PreprocessorMacroDefs {
     /// point-in-time state instead of falling back to `db.resolve_macro()`.
     pub(crate) condition_macro_defs:
         FxHashMap<PPConditionId, Arc<FxHashMap<MacroName, InFile<DefineId>>>>,
+    external_bindings: FxHashMap<ConditionEnvId, BTreeSet<MacroName>>,
 }
 
 impl PreprocessorMacroDefs {
+    pub fn external_bindings_for_env(
+        &self,
+        env_id: ConditionEnvId,
+    ) -> Option<&BTreeSet<MacroName>> {
+        self.external_bindings.get(&env_id)
+    }
+
     /// Returns true if both env and condition macro def maps are empty.
     pub fn is_empty(&self) -> bool {
         self.env_macro_defs.is_empty() && self.condition_macro_defs.is_empty()
@@ -170,6 +193,18 @@ impl PreprocessorMacroDefs {
         env_id: ConditionEnvId,
     ) -> Option<&Arc<FxHashMap<MacroName, InFile<DefineId>>>> {
         self.env_macro_defs.get(&env_id)
+    }
+
+    /// Record the written bindings before an environment's first form or effect.
+    /// Repeated physical forms in the same environment share this snapshot.
+    fn record_before_env(
+        &mut self,
+        env_id: ConditionEnvId,
+        state: &PreprocessorState,
+    ) -> &Arc<FxHashMap<MacroName, InFile<DefineId>>> {
+        self.env_macro_defs
+            .entry(env_id)
+            .or_insert_with(|| Arc::new(state.define_attr_macros().clone()))
     }
 
     /// Get the macro definitions snapshot for a specific `-if`/`-elif` condition.
@@ -208,6 +243,13 @@ impl PreprocessorState {
 
     pub fn define_attr_macros(&self) -> &FxHashMap<MacroName, InFile<DefineId>> {
         &self.define_attr_macros
+    }
+
+    /// Whether an `-elif` expression must be evaluated for the current chain.
+    fn should_evaluate_elif(&self) -> bool {
+        self.condition_stack.last().is_some_and(|frame| {
+            frame.parent_active && !frame.has_taken_branch && !frame.is_unknown
+        })
     }
 
     pub fn enter_ifdef(&mut self, name: &MacroName) {
@@ -369,6 +411,12 @@ impl PreprocessorState {
 }
 
 impl PreprocessorAnalysis {
+    pub fn failure_before(&self, form_index: usize) -> Option<PreprocessorFailure> {
+        self.first_failure
+            .filter(|(index, _)| *index < form_index)
+            .map(|(_, failure)| failure)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -503,6 +551,9 @@ fn file_preprocessor_analysis_impl(
 
     // Process each form in order, updating preprocessor state
     for &form_idx in form_list.forms() {
+        if env.expanded_forms {
+            db.unwind_if_revision_cancelled();
+        }
         // Snapshot macro state for each unique ConditionEnvId.
         // This must happen BEFORE processing the form, so directive forms
         // get the state from before their own effect.
@@ -515,15 +566,34 @@ fn file_preprocessor_analysis_impl(
             // just those directly called in this file. Trimming here would
             // cause resolve_macro_name to miss macros that are only used
             // inside other macro bodies.
-            macro_defs
-                .env_macro_defs
-                .insert(pp_ctx.env, Arc::new(state.define_attr_macros.clone()));
+            macro_defs.record_before_env(pp_ctx.env, &state);
+            if env.expanded_forms {
+                macro_defs.external_bindings.insert(
+                    pp_ctx.env,
+                    env.externally_defined
+                        .intersection(state.defined_macros())
+                        .copied()
+                        .collect(),
+                );
+            }
         }
 
         // Process the form based on its type
-        match form_idx {
+        let failure = match form_idx {
             FormIdx::PPCondition(cond_id) => {
-                let processed = process_pp_condition(db, file_id, &form_list, cond_id, &mut state);
+                let processed = match &form_list[cond_id] {
+                    PPCondition::If { .. } if env.expanded_forms && !state.is_active() => {
+                        state.enter_if(&ConditionExpr::LiteralBool(false));
+                        ProcessedCondition::default()
+                    }
+                    PPCondition::Elif { .. }
+                        if env.expanded_forms && !state.should_evaluate_elif() =>
+                    {
+                        state.enter_elif(&ConditionExpr::LiteralBool(false));
+                        ProcessedCondition::default()
+                    }
+                    _ => process_pp_condition(db, file_id, &form_list, cond_id, &mut state),
+                };
 
                 // Snapshot macro defs for -if/-elif conditions so that
                 // downstream Salsa queries can resolve user macros with
@@ -566,21 +636,24 @@ fn file_preprocessor_analysis_impl(
                     PPConditionResult::Inactive
                 };
                 analysis.condition_results.insert(cond_id, result);
+                (result == PPConditionResult::Unknown).then_some(PreprocessorFailure::Conditional)
             }
-            FormIdx::PPDirective(directive_id) => {
-                process_pp_directive(
-                    db,
-                    file_id,
-                    &form_list,
-                    directive_id,
-                    &mut state,
-                    env,
-                    &mut analysis.include_envs,
-                );
-            }
-            _ => {
-                // Other forms don't affect preprocessor state
-            }
+            FormIdx::PPDirective(directive_id) => process_pp_directive(
+                db,
+                file_id,
+                &form_list,
+                directive_id,
+                &mut state,
+                env,
+                &mut analysis.include_envs,
+            ),
+            _ => None,
+        };
+        if env.expanded_forms
+            && let Some(failure) = failure
+        {
+            let index = form_list.get(form_idx).form_id(&form_list).index();
+            analysis.first_failure.get_or_insert((index, failure));
         }
     }
 
@@ -745,12 +818,12 @@ fn process_pp_directive(
     state: &mut PreprocessorState,
     env: &MacroEnvironment,
     include_envs: &mut FxHashMap<IncludeAttributeId, Arc<MacroEnvironment>>,
-) {
+) -> Option<PreprocessorFailure> {
     use crate::form_list::PPDirective;
 
     // Only process directives when in active code
     if !state.is_active() {
-        return;
+        return None;
     }
 
     match &form_list[directive_id] {
@@ -764,6 +837,9 @@ fn process_pp_directive(
             state.undefine_macro(&macro_name);
         }
         PPDirective::Include(include_id) => {
+            if env.expanded_forms {
+                return Some(PreprocessorFailure::Include);
+            }
             // Resolve the include and process it recursively
             if let Some(included_file_id) =
                 db.resolve_include(env.orig_app, InFile::new(file_id, *include_id))
@@ -796,10 +872,13 @@ fn process_pp_directive(
                             &final_state.define_attr_macros,
                         );
                     }
+                    return None;
                 }
             }
+            return Some(PreprocessorFailure::Include);
         }
     }
+    None
 }
 
 pub(crate) fn recover_cycle_with_diagnostics(

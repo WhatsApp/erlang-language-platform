@@ -15,7 +15,6 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-#[cfg(test)]
 use elp_base_db::FileId;
 use elp_base_db::InternedFileId;
 use elp_base_db::RootQueryDb;
@@ -334,6 +333,9 @@ fn fun_opens_block(tokens: &[MacroToken], index: usize) -> bool {
         _ => false,
     }
 }
+
+mod context;
+pub use context::MacroContextError;
 
 #[cfg(test)]
 mod tests;

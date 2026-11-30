@@ -1,0 +1,193 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+use std::sync::Mutex;
+
+use elp_base_db::LineEndings;
+use elp_base_db::SourceDatabase;
+use elp_base_db::fixture::Fixture;
+
+use super::*;
+use crate::Database;
+
+pub(super) fn observed_fixture(text: &str) -> (Database, FileId, Arc<Mutex<Vec<String>>>) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let collected = events.clone();
+    let mut db = Database::with_event_callback(move |event| {
+        if let salsa::EventKind::WillExecute { database_key } = event.kind {
+            collected.lock().unwrap().push(format!("{database_key:?}"));
+        }
+    });
+    let (fixture, _, _) = Fixture::load(
+        &mut db,
+        &format!(
+            r#"//- /app/src/main.erl
+{text}"#
+        ),
+    );
+    (db, fixture.files[0], events)
+}
+
+#[test]
+fn context_does_not_request_lossless_definition_inputs() {
+    let source = r#"-module(main).
+-define(UNUSED, aa).
+f() -> ok."#;
+    let (mut db, file, events) = observed_fixture(source);
+    let first = file_macro_contexts(&db, file).unwrap();
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|key| key.contains("file_macro_contexts_interned"))
+    );
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|key| key.contains("form_macro_input_interned"))
+    );
+    events.lock().unwrap().clear();
+    let repeated = file_macro_contexts(&db, file).unwrap();
+    assert!(Arc::ptr_eq(&first, &repeated));
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "the repeated context uses its memo"
+    );
+
+    for text in [
+        r#"-module(main).
+-define(UNUSED, aa).
+f() -> no."#,
+        r#"-module(main).
+-define(UNUSED, bb).
+f() -> no."#,
+        r#"-module(main).
+-define(UNUSED, {much, longer, unused}).
+f() -> no."#,
+        r#"-module(main).
+-define(NEW, 0).
+-define(UNUSED, bb).
+f() -> no."#,
+    ] {
+        events.lock().unwrap().clear();
+        db.file(file)
+            .set_contents(&mut db, Some((Arc::from(text), LineEndings::Unix)));
+        let current = file_macro_contexts(&db, file).unwrap();
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|key| key.contains("form_macro_input_interned")),
+            "unused replacement/body changes do not request definition input"
+        );
+        assert!(
+            current
+                .form_id_map
+                .forms()
+                .all(|form| current.before_form(form).is_some()),
+            "physical enumeration stays paired after edits"
+        );
+    }
+    let (list, map) = db.file_form_list_with_source(file);
+    let (id, definition) = list
+        .define_attributes()
+        .find(|(_, definition)| definition.name.name().as_str() == "UNUSED")
+        .unwrap();
+    let form = definition.form_id.upcast();
+    assert_eq!(
+        list.find_define_form(&id),
+        map.lowered_form(form),
+        "definition identity comes from the owning pair"
+    );
+    events.lock().unwrap().clear();
+    let selected = form_macro_input(&db, file, form).unwrap();
+    assert_eq!(
+        Some(id),
+        selected
+            .definition
+            .as_ref()
+            .map(|definition| definition.define),
+        "only the selected owning definition is captured"
+    );
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|key| key.contains("form_macro_input_interned"))
+    );
+    events.lock().unwrap().clear();
+    let repeated = form_macro_input(&db, file, form).unwrap();
+    assert!(Arc::ptr_eq(&selected, &repeated));
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn preprocessor_failures_keep_before_effect_ordering() {
+    for (directive, expected) in [
+        (
+            r#"-include("x.hrl")."#,
+            MacroContextError::IncludeResolution,
+        ),
+        (
+            r#"-if(unknown()).
+-endif."#,
+            MacroContextError::ConditionalSelection,
+        ),
+    ] {
+        let (db, file, events) = observed_fixture(&format!(
+            r#"-module(main).
+before() -> ok.
+{directive}
+afterwards() -> ok."#
+        ));
+        let context = file_macro_contexts(&db, file).unwrap();
+        let before = context.form_id_map.forms().nth(1).unwrap();
+        let after = context.form_id_map.forms().last().unwrap();
+        assert!(context.before_form(before).unwrap().is_ok());
+        assert!(matches!(context.before_form(after), Some(Err(error)) if error == expected));
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|key| key.contains("form_macro_input_interned"))
+        );
+    }
+
+    for directive in [
+        "-define(M).",
+        "-define(, value).",
+        "-define(123, value).",
+        "-define(M(X + Y), value).",
+        "-define(BROKEN, {foo).",
+        "-undef().",
+    ] {
+        let (db, file, events) = observed_fixture(&format!(
+            r#"-module(main).
+{directive}
+f() -> ok."#
+        ));
+        let context = file_macro_contexts(&db, file).unwrap();
+        assert!(context.form_id_map.forms().next().is_some());
+        assert!(
+            !events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|key| key.contains("form_macro_input_interned")),
+            "preprocessor recovery should not request replacement tokens"
+        );
+    }
+}

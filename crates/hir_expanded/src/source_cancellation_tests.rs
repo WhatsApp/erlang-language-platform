@@ -45,7 +45,9 @@ fn cancellation_during_source_construction_publishes_no_partial_pair() {
                 observed.store(usize::MAX, Ordering::Release);
             }
         }
-        salsa::EventKind::DidSetCancellationFlag => {
+        salsa::EventKind::DidSetCancellationFlag
+            if observed.load(Ordering::Acquire) != usize::MAX =>
+        {
             let _ = resume_tx.send(());
         }
         _ => {}

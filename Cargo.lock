@@ -619,8 +619,11 @@ version = "1.1.0"
 dependencies = [
  "elp_base_db",
  "elp_syntax",
+ "elp_types_db",
+ "fxhash",
  "hir",
  "salsa",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

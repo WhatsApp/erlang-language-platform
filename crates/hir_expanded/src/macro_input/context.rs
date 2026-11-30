@@ -1,0 +1,218 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+//! Source-ordered written bindings and a separate configured-value overlay.
+//! Lossless definition inputs are requested only when a binding is selected.
+
+use elp_base_db::App;
+use elp_base_db::Project;
+use elp_base_db::eetf::Term;
+use fxhash::FxHashMap;
+use hir::FormList;
+#[cfg(test)]
+use hir::InFile;
+use hir::MacroName;
+use hir::db::DefDatabase;
+use hir::form_list::FormIdMap;
+#[cfg(test)]
+use hir::form_list::PPConditionResult;
+use hir::preprocessor::PreprocessorAnalysis;
+#[cfg(test)]
+use hir::preprocessor::PreprocessorFailure;
+use hir::preprocessor::PreprocessorMacroDefs;
+use thiserror::Error;
+
+use super::*;
+
+#[derive(Clone, Debug, PartialEq)]
+enum DefinitionValue {
+    #[cfg(test)]
+    Written(InFile<DefineId>),
+    Flag,
+    Configured(Term),
+}
+
+#[derive(Debug, PartialEq)]
+#[cfg(test)]
+struct Definitions {
+    written: Arc<FxHashMap<MacroName, InFile<DefineId>>>,
+    values: Arc<FxHashMap<MacroName, DefinitionValue>>,
+}
+
+#[derive(Debug, PartialEq)]
+struct ContextData {
+    app: App,
+    project: Project,
+    form_list: Arc<FormList>,
+    form_id_map: Arc<FormIdMap>,
+    analysis: Arc<PreprocessorAnalysis>,
+    macro_defs: Arc<PreprocessorMacroDefs>,
+    values: Arc<FxHashMap<MacroName, DefinitionValue>>,
+}
+
+#[cfg(test)]
+impl ContextData {
+    fn before_form(&self, id: FormId<ast::Form>) -> Option<Result<Definitions, MacroContextError>> {
+        self.form_id_map.range(id)?;
+        if let Some(failure) = self.analysis.failure_before(id.index()) {
+            return Some(Err(match failure {
+                PreprocessorFailure::Include => MacroContextError::IncludeResolution,
+                PreprocessorFailure::Conditional => MacroContextError::ConditionalSelection,
+            }));
+        }
+        let pp_ctx = self
+            .form_id_map
+            .lowered_form(id)
+            .and_then(|idx| self.form_list.get(idx).pp_ctx(&self.form_list));
+        if let Some(condition) = pp_ctx.and_then(|ctx| ctx.condition) {
+            match self.analysis.is_condition_active(condition) {
+                PPConditionResult::Active => {}
+                PPConditionResult::Inactive => return Some(Err(MacroContextError::InactiveForm)),
+                PPConditionResult::Unknown => {
+                    return Some(Err(MacroContextError::ConditionalSelection));
+                }
+            }
+        }
+        let written = pp_ctx
+            .and_then(|ctx| self.macro_defs.macro_defs_for_env(ctx.env))
+            .cloned()
+            .unwrap_or_default();
+        let external = pp_ctx.and_then(|ctx| self.macro_defs.external_bindings_for_env(ctx.env));
+        let values = match external {
+            Some(external) if !self.values.keys().all(|name| external.contains(name)) => Arc::new(
+                self.values
+                    .iter()
+                    .filter(|(name, _)| external.contains(name))
+                    .map(|(name, value)| (*name, value.clone()))
+                    .collect(),
+            ),
+            _ => self.values.clone(),
+        };
+        Some(Ok(Definitions { written, values }))
+    }
+}
+
+/// An unavailable context is not an empty successful definition environment.
+#[derive(Clone, Debug, PartialEq, Error)]
+pub enum MacroContextError {
+    #[error("malformed preprocessor directive")]
+    InvalidDirective,
+    #[error("project context for {0:?} is unavailable")]
+    MissingProjectContext(FileId),
+    #[error("include resolution is not available")]
+    IncludeResolution,
+    #[error("conditional selection is not available")]
+    ConditionalSelection,
+    #[error("the form is in an inactive preprocessor branch")]
+    InactiveForm,
+    #[error("parse transforms are not available")]
+    ParseTransform,
+    #[error("configured macro is not an atom or a name/value pair")]
+    InvalidConfiguration,
+    #[error("macro {name} is unavailable in this context")]
+    Unresolved { name: Name },
+    #[error("macro {name} has no matching function-like arity")]
+    WrongArity { name: Name },
+}
+
+#[cfg(test)]
+fn resolve_definition(
+    definitions: &Definitions,
+    name: MacroName,
+) -> Result<(DefinitionValue, bool), MacroContextError> {
+    let get = |key| {
+        definitions
+            .written
+            .get(&key)
+            .copied()
+            .map(DefinitionValue::Written)
+            .or_else(|| definitions.values.get(&key).cloned())
+    };
+    if let Some(value) = get(name) {
+        return Ok((value, name.arity().is_some()));
+    }
+    if name.arity().is_some()
+        && definitions
+            .written
+            .keys()
+            .any(|key| key.name() == name.name() && key.arity().is_some())
+    {
+        return Err(MacroContextError::WrongArity { name: *name.name() });
+    }
+    get(name.with_arity(None))
+        .map(|value| (value, false))
+        .ok_or(MacroContextError::Unresolved { name: *name.name() })
+}
+
+#[cfg(test)]
+fn file_macro_contexts(
+    db: &dyn DefDatabase,
+    file_id: FileId,
+) -> Result<Arc<ContextData>, MacroContextError> {
+    file_macro_contexts_interned(db, InternedFileId::new(db, file_id))
+}
+
+#[salsa::tracked(returns(clone))]
+fn file_macro_contexts_interned(
+    db: &dyn DefDatabase,
+    fid: InternedFileId,
+) -> Result<Arc<ContextData>, MacroContextError> {
+    let file_id = fid.file_id(db);
+    let app = db
+        .file_app(file_id)
+        .ok_or(MacroContextError::MissingProjectContext(file_id))?;
+    if !app.parse_transforms(db).is_empty() {
+        return Err(MacroContextError::ParseTransform);
+    }
+    let mut values = Arc::new(FxHashMap::default());
+    Arc::make_mut(&mut values).insert(
+        MacroName::new(Name::from_erlang_service("ELP_ERLANG_SERVICE"), None),
+        DefinitionValue::Flag,
+    );
+    for term in app.macros(db).iter() {
+        let (name, value) = match term {
+            Term::Atom(atom) => (&atom.name, DefinitionValue::Flag),
+            Term::Tuple(tuple) if tuple.elements.len() == 2 => {
+                let Term::Atom(name) = &tuple.elements[0] else {
+                    return Err(MacroContextError::InvalidConfiguration);
+                };
+                (
+                    &name.name,
+                    DefinitionValue::Configured(tuple.elements[1].clone()),
+                )
+            }
+            _ => return Err(MacroContextError::InvalidConfiguration),
+        };
+        Arc::make_mut(&mut values)
+            .insert(MacroName::new(Name::from_erlang_service(name), None), value);
+    }
+    let (form_list, form_id_map) = crate::file_form_list_with_source(db, file_id);
+    let environment = Arc::new(
+        (*db.project_macro_environment(file_id))
+            .clone()
+            .for_expanded_forms(),
+    );
+    let analysis = db.file_preprocessor_analysis(file_id, environment.clone());
+    let macro_defs = db.file_macro_defs(file_id, environment);
+    Ok(Arc::new(ContextData {
+        app,
+        project: app.project(db),
+        form_list,
+        form_id_map,
+        analysis,
+        macro_defs,
+        values,
+    }))
+}
+
+#[cfg(test)]
+mod demand_tests;
+#[cfg(test)]
+mod tests;
