@@ -142,7 +142,7 @@ mod invalid_pp_condition;
 mod issue_in_included_file;
 mod lists_map_to_comprehension;
 mod lists_reverse_append;
-mod macro_precedence_suprise;
+mod macro_precedence_surprise;
 mod manual_integer_range_check;
 mod map_comprehension_to_from_keys;
 mod map_find_to_syntax;
@@ -2440,7 +2440,7 @@ const GENERIC_LINTERS: &[&dyn GenericDiagnostics] = &[
     &duplicate_include::LINTER,
     &duplicate_module::LINTER,
     &no_nowarn_suppressions::LINTER,
-    &macro_precedence_suprise::LINTER,
+    &macro_precedence_surprise::LINTER,
     &old_edoc_syntax::LINTER,
     &missing_module::LINTER,
     &unused_include::LINTER,

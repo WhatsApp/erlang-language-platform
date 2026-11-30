@@ -17,7 +17,7 @@ struct FixedProducer;
 
 impl ExpandedLinter for FixedProducer {
     fn linter(&self) -> &'static dyn Linter {
-        &macro_precedence_suprise::LINTER
+        &macro_precedence_surprise::LINTER
     }
 
     fn diagnostics(
