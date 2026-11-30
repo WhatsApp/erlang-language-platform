@@ -297,12 +297,17 @@ fn boundary_escapes(
         }
         let separator = match node.kind() {
             SyntaxKind::GUARD => Some(SyntaxKind::ANON_SEMI),
-            SyntaxKind::GUARD_CLAUSE => Some(SyntaxKind::ANON_COMMA),
+            SyntaxKind::GUARD_CLAUSE
+            | SyntaxKind::CLAUSE_BODY
+            | SyntaxKind::BLOCK_EXPR
+            | SyntaxKind::TRY_EXPR
+            | SyntaxKind::TRY_AFTER
+            | SyntaxKind::MAYBE_EXPR => Some(SyntaxKind::ANON_COMMA),
             _ => None,
         };
         if let Some(separator) = separator {
-            // A guard list cannot be parenthesized. Keep this finding ahead
-            // of any operator finding at the same macro call.
+            // Parentheses cannot wrap a list of guards or body expressions.
+            // Keep this finding ahead of any operator finding at the same call.
             matches.extend(
                 separator_escapes(parsed, &projection, &node, separator)?
                     .into_iter()
@@ -810,6 +815,37 @@ mod tests {
             -define(PROTECTED(X), (catch X)).
             complete() -> ?RECOVER(maybe_fail()).
             protected() -> ?PROTECTED(maybe_fail()) + 1.
+            "#,
+        );
+    }
+
+    #[test]
+    fn body_macro_can_split_the_right_hand_side_of_an_assignment() {
+        check_diagnostics(
+            r#"
+            -module(main).
+            -define(VALUE(X), check(X), value(X)).
+            -define(BLOCK_VALUE(X), begin check(X), value(X) end).
+            in_clause(X) -> Result = ?VALUE(X), Result.
+            %%                       ^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                                | 💡 <suppression>
+            in_block(X) -> begin Result = ?VALUE(X), Result end.
+            %%                            ^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                                     | 💡 <suppression>
+            in_try(X) -> try Result = ?VALUE(X), Result catch _:_ -> error end.
+            %%                        ^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                                 | 💡 <suppression>
+            in_after(X) -> try ok after Result = ?VALUE(X), cleanup(Result) end.
+            %%                                   ^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                                            | 💡 <suppression>
+            in_maybe(X) -> maybe Result = ?VALUE(X), Result end.
+            %%                            ^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                                     | 💡 <suppression>
+            whole_expressions(X) -> setup(), ?VALUE(X).
+            whole_try_expressions(X) -> try ?VALUE(X) catch _:_ -> error end.
+            whole_after_expressions(X) -> try ok after ?VALUE(X) end.
+            whole_maybe_expressions(X) -> maybe ?VALUE(X) end.
+            grouped_value(X) -> Result = ?BLOCK_VALUE(X), Result.
             "#,
         );
     }
