@@ -20,6 +20,18 @@ use fxhash::FxHashSet;
 
 use crate::DiagnosticCode;
 use crate::LineIndex;
+use crate::LineIndexDatabase;
+use crate::elp_base_db::File;
+use crate::elp_base_db::FileId;
+
+/// Retained comment metadata for either source database.
+#[salsa::tracked(returns(clone))]
+pub fn elp_metadata(db: &dyn LineIndexDatabase, file: File, file_id: FileId) -> Metadata {
+    let line_index = db.file_line_index(file_id);
+    let file_text = file.text(db);
+    let source = db.parse(file_id);
+    collect_metadata(&line_index, file_text, &source)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Metadata {

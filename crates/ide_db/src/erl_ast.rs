@@ -132,7 +132,8 @@ where
     }
 
     fn elp_metadata_interned(&self, fid: InternedFileId) -> Metadata {
-        elp_metadata_inner(self, fid)
+        let file_id = fid.file_id(self);
+        metadata::elp_metadata(self, self.file(file_id), file_id)
     }
 }
 
@@ -172,13 +173,4 @@ fn module_ast_inner(db: &dyn ErlAstDatabase, fid: InternedFileId) -> Arc<ParseRe
 
 fn elp_metadata_dispatch(db: &dyn ErlAstDatabase, file_id: FileId) -> Metadata {
     db.elp_metadata_interned(InternedFileId::new(db, file_id))
-}
-
-#[salsa::tracked(returns(clone))]
-fn elp_metadata_inner(db: &dyn ErlAstDatabase, fid: InternedFileId) -> Metadata {
-    let file_id = fid.file_id(db);
-    let line_index = db.file_line_index(file_id);
-    let file_text = db.file(file_id).text(db);
-    let source = db.parse(file_id);
-    metadata::collect_metadata(&line_index, file_text, &source)
 }

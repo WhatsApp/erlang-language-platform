@@ -40,6 +40,7 @@ use elp_ide_db::common_test::CommonTestInfo;
 use elp_ide_db::elp_base_db::FileId;
 use elp_ide_db::elp_base_db::FileKind;
 use elp_ide_db::elp_base_db::FileRange;
+use elp_ide_db::elp_base_db::GeneratedStatus;
 use elp_ide_db::elp_base_db::ModuleName;
 use elp_ide_db::elp_base_db::Project;
 use elp_ide_db::elp_base_db::RootQueryDb;
@@ -57,6 +58,7 @@ use elp_ide_ssr::Match;
 use elp_ide_ssr::SsrSearchScope;
 use elp_ide_ssr::match_pattern;
 use elp_project_model::AppName;
+use elp_syntax::Parse;
 use elp_syntax::SourceFile;
 use elp_syntax::SyntaxKind;
 use elp_syntax::TextRange;
@@ -2073,17 +2075,7 @@ pub fn native_diagnostics(
     adhoc_semantic_diagnostics: &Vec<&dyn AdhocSemanticDiagnostics>,
     file_id: FileId,
 ) -> LabeledDiagnostics {
-    static EXTENSIONS: std::sync::LazyLock<FxHashSet<FileKind>> = std::sync::LazyLock::new(|| {
-        FxHashSet::from_iter(vec![
-            FileKind::SrcModule,
-            FileKind::TestModule,
-            FileKind::Header,
-        ])
-    });
-    let parse = db.parse(file_id);
-
-    let file_kind = db.file_kind(file_id);
-    let report_diagnostics = EXTENSIONS.contains(&file_kind);
+    let source = NativeDiagnosticSource::new(db, file_id);
 
     let mut res = Vec::new();
 
@@ -2091,12 +2083,12 @@ pub fn native_diagnostics(
     // not only the ones we report diagnostics for.
     let sema = Semantic::new(db);
 
-    let labeled_syntax_errors = if report_diagnostics {
+    if source.reports_diagnostics() {
         {
             let _guard = in_flight::begin("native:adhoc_semantic");
             adhoc_semantic_diagnostics
                 .iter()
-                .for_each(|f| f(&mut res, &sema, file_id, file_kind));
+                .for_each(|f| f(&mut res, &sema, file_id, source.kind));
         }
         {
             let _guard = in_flight::begin("native:ad_hoc_lints");
@@ -2107,37 +2099,16 @@ pub fn native_diagnostics(
         {
             let _guard = in_flight::begin("native:linters");
             let linter_ctx = LinterContext::new(&sema, file_id, db, config.lint_config.as_ref());
-            diagnostics_from_linters(&mut res, &linter_ctx, config, trigger, linters());
+            diagnostics_from_linters(&mut res, &linter_ctx, config, trigger, &source, linters());
         }
-
-        let _guard = in_flight::begin("native:syntax_errors");
-        let parse_diagnostics = parse.errors().iter().take(128).map(|err| {
-            let (code, message) = match err {
-                elp_syntax::SyntaxError::Error(_) => {
-                    (DiagnosticCode::SyntaxError, "Syntax Error".to_string())
-                }
-                elp_syntax::SyntaxError::Missing(m, _) => {
-                    (DiagnosticCode::MissingSeparator, format!("Missing '{m}'"))
-                }
-            };
-            Diagnostic::error(code, widen_range(err.range()), message)
-        });
-        let source_file = db.parse(file_id).tree();
-        label_syntax_errors(&source_file, parse_diagnostics)
-    } else {
-        FxHashMap::default()
-    };
-    let app_name = db.file_app_name(file_id);
-    let module_name = module_name(db, file_id);
+    }
+    let labeled_syntax_errors = source.syntax_diagnostics();
     let metadata = db.elp_metadata(file_id);
 
     // `code_reportable` mirrors the per-code conditions inside `should_run`
     // and the retain step so the redundant-suppression post-pass never
     // flags a code whose target diagnostic was never going to be reported
     // anyway.
-    let is_generated = db.generated_status(file_id).is_generated();
-    let is_test = db.is_test_suite_or_test_helper(file_id).unwrap_or(false);
-    let is_header = file_kind == FileKind::Header;
     let all_linters = linters();
     let linters_by_code: FxHashMap<DiagnosticCode, &dyn Linter> = all_linters
         .iter()
@@ -2160,7 +2131,7 @@ pub fn native_diagnostics(
         {
             return false;
         }
-        if !should_process_file(&app_name, &module_name, config, code) {
+        if !should_process_file(&source.app_name, &source.module_name, config, code) {
             return false;
         }
         // If a Linter is registered for this code, apply the same pair of
@@ -2175,16 +2146,7 @@ pub fn native_diagnostics(
         match linters_by_code.get(code) {
             Some(linter) => {
                 linter.should_process_file_id(&sema, file_id)
-                    && should_run(
-                        *linter,
-                        config,
-                        trigger,
-                        &app_name,
-                        &module_name,
-                        is_generated,
-                        is_test,
-                        is_header,
-                    )
+                    && source.should_run(*linter, config, trigger)
             }
             None => true,
         }
@@ -2200,16 +2162,7 @@ pub fn native_diagnostics(
     // Its output bypasses retain — W0081 handles its own internal
     // suppression. Enablement uses the same `should_run` gate as the
     // regular linter registries.
-    let post_pass_diags = if should_run(
-        &redundant_suppression::LINTER,
-        config,
-        trigger,
-        &app_name,
-        &module_name,
-        is_generated,
-        is_test,
-        is_header,
-    ) {
+    let post_pass_diags = if source.should_run(&redundant_suppression::LINTER, config, trigger) {
         let _guard = in_flight::begin("native:redundant_suppression");
         // Forms excluded by conditional compilation are not lowered, so a
         // suppression annotation inside such a leg can never be matched by a
@@ -2237,20 +2190,127 @@ pub fn native_diagnostics(
 
     // TODO: can we  ever disable DiagnosticCode::SyntaxError?
     //       In which case we must check labeled_syntax_errors
-    res.retain(|d| {
-        !config.disabled.contains(&d.code)
-            && (config.experimental && d.has_category(Category::Experimental)
-                || !d.has_category(Category::Experimental))
-            && !d.should_be_suppressed(&metadata, config)
-            && should_process_file(&app_name, &module_name, config, &d.code)
-    });
+    let mut diagnostics = source.finish_diagnostics(res, labeled_syntax_errors, config, &metadata);
+    diagnostics.normal.extend(post_pass_diags);
+    diagnostics
+}
 
-    res.extend(post_pass_diags);
+struct NativeDiagnosticSource {
+    parse: Parse<SourceFile>,
+    kind: FileKind,
+    app_name: Option<AppName>,
+    module_name: Option<ModuleName>,
+    generated_status: GeneratedStatus,
+    is_test: bool,
+}
 
-    LabeledDiagnostics {
-        normal: res,
-        labeled_syntax_errors,
-        labeled_undefined_errors: FxHashMap::default(),
+impl NativeDiagnosticSource {
+    fn new(db: &dyn RootQueryDb, file_id: FileId) -> Self {
+        Self {
+            parse: db.parse(file_id),
+            kind: db.file_kind(file_id),
+            app_name: db.file_app_name(file_id),
+            module_name: module_name(db, file_id),
+            generated_status: db.generated_status(file_id),
+            is_test: db.is_test_suite_or_test_helper(file_id).unwrap_or(false),
+        }
+    }
+
+    fn reports_diagnostics(&self) -> bool {
+        self.kind.is_module() || self.kind == FileKind::Header
+    }
+
+    fn should_run(
+        &self,
+        linter: &dyn Linter,
+        config: &DiagnosticsConfig,
+        trigger: &DiagnosticsTrigger,
+    ) -> bool {
+        should_run(
+            linter,
+            config,
+            trigger,
+            &self.app_name,
+            &self.module_name,
+            self.generated_status.is_generated(),
+            self.is_test,
+            self.kind == FileKind::Header,
+        )
+    }
+
+    fn manual_ranges(&self, db: &dyn RootQueryDb, file_id: FileId) -> Option<Arc<Vec<TextRange>>> {
+        self.generated_status
+            .is_partially_generated()
+            .then(|| db.manual_section_ranges(file_id))
+    }
+
+    fn syntax_diagnostics(&self) -> Labeled {
+        if !self.reports_diagnostics() {
+            return FxHashMap::default();
+        }
+        let _guard = in_flight::begin("native:syntax_errors");
+        let parse_diagnostics = self.parse.errors().iter().take(128).map(|err| {
+            let (code, message) = match err {
+                elp_syntax::SyntaxError::Error(_) => {
+                    (DiagnosticCode::SyntaxError, "Syntax Error".to_string())
+                }
+                elp_syntax::SyntaxError::Missing(m, _) => {
+                    (DiagnosticCode::MissingSeparator, format!("Missing '{m}'"))
+                }
+            };
+            Diagnostic::error(code, widen_range(err.range()), message)
+        });
+        label_syntax_errors(&self.parse.tree(), parse_diagnostics)
+    }
+
+    fn finish_diagnostics(
+        &self,
+        mut res: Vec<Diagnostic>,
+        labeled_syntax_errors: Labeled,
+        config: &DiagnosticsConfig,
+        metadata: &Metadata,
+    ) -> LabeledDiagnostics {
+        res.retain(|d| {
+            !config.disabled.contains(&d.code)
+                && (config.experimental && d.has_category(Category::Experimental)
+                    || !d.has_category(Category::Experimental))
+                && !d.should_be_suppressed(metadata, config)
+                && should_process_file(&self.app_name, &self.module_name, config, &d.code)
+        });
+        LabeledDiagnostics {
+            normal: res,
+            labeled_syntax_errors,
+            labeled_undefined_errors: FxHashMap::default(),
+        }
+    }
+}
+
+fn filter_generated_diagnostics(
+    diagnostics: Vec<Diagnostic>,
+    manual_ranges: Option<&[TextRange]>,
+    include_generated: bool,
+) -> Vec<Diagnostic> {
+    if let Some(ranges) = manual_ranges {
+        diagnostics
+            .into_iter()
+            .filter_map(|mut diag| {
+                let in_manual_section = ranges.iter().any(|r| r.contains_range(diag.range));
+                if in_manual_section {
+                    // Diagnostic is in manual section, keep as-is
+                    Some(diag)
+                } else if include_generated {
+                    // Diagnostic is in generated section but include_generated is true
+                    // Include it but strip fixes
+                    diag.fixes = None;
+                    Some(diag)
+                } else {
+                    // Diagnostic is in generated section, filter it out
+                    None
+                }
+            })
+            .collect()
+    } else {
+        diagnostics
     }
 }
 
@@ -2418,26 +2478,15 @@ fn diagnostics_from_linters(
     ctx: &LinterContext,
     config: &DiagnosticsConfig,
     trigger: &DiagnosticsTrigger,
+    source: &NativeDiagnosticSource,
     linters: &[DiagnosticLinter],
 ) {
     let sema = ctx.sema;
     let file_id = ctx.file_id;
-    let generated_status = sema.db.generated_status(file_id);
-    let is_test = sema
-        .db
-        .is_test_suite_or_test_helper(file_id)
-        .unwrap_or(false);
-    let app_name = sema.db.file_app_name(file_id);
-    let module_name = sema.module_name(file_id);
-    let is_header = sema.db.file_kind(file_id) == FileKind::Header;
 
     // For partially-generated files, always get the manual section ranges
     // (we need them to strip fixes from generated sections even when include_generated is true)
-    let manual_ranges = if generated_status.is_partially_generated() {
-        Some(sema.db.manual_section_ranges(file_id))
-    } else {
-        None
-    };
+    let manual_ranges = source.manual_ranges(ctx.db, file_id);
 
     // Only needed by linters that opt out of test files, and only in modules
     // that are not already test files, so compute it on first use.
@@ -2446,24 +2495,8 @@ fn diagnostics_from_linters(
     for l in linters {
         let linter = l.as_linter();
 
-        // For partially-generated files, always run the linter (we'll filter results later)
-        let effective_is_generated = if generated_status.is_partially_generated() {
-            false
-        } else {
-            generated_status.is_generated()
-        };
-
         if linter.should_process_file_id(sema, file_id)
-            && should_run(
-                linter,
-                config,
-                trigger,
-                &app_name,
-                &module_name,
-                effective_is_generated,
-                is_test,
-                is_header,
-            )
+            && source.should_run(linter, config, trigger)
         {
             let severity = if let Some(lint_config) = config.lint_config.as_ref() {
                 lint_config
@@ -2480,7 +2513,7 @@ fn diagnostics_from_linters(
                 linter.cli_severity(sema, file_id)
             };
 
-            let skip_test_sections = !is_test && !include_tests(linter, config);
+            let skip_test_sections = !source.is_test && !include_tests(linter, config);
 
             let filter_test_sections = |diagnostics: Vec<Diagnostic>| -> Vec<Diagnostic> {
                 if !skip_test_sections {
@@ -2498,29 +2531,11 @@ fn diagnostics_from_linters(
 
             let filter_linter_diagnostics = |diagnostics: Vec<Diagnostic>| -> Vec<Diagnostic> {
                 let diagnostics = filter_test_sections(diagnostics);
-                if let Some(ref ranges) = manual_ranges {
-                    diagnostics
-                        .into_iter()
-                        .filter_map(|mut diag| {
-                            let in_manual_section =
-                                ranges.iter().any(|r| r.contains_range(diag.range));
-                            if in_manual_section {
-                                // Diagnostic is in manual section, keep as-is
-                                Some(diag)
-                            } else if config.include_generated {
-                                // Diagnostic is in generated section but include_generated is true
-                                // Include it but strip fixes
-                                diag.fixes = None;
-                                Some(diag)
-                            } else {
-                                // Diagnostic is in generated section, filter it out
-                                None
-                            }
-                        })
-                        .collect()
-                } else {
-                    diagnostics
-                }
+                filter_generated_diagnostics(
+                    diagnostics,
+                    manual_ranges.as_deref().map(Vec::as_slice),
+                    config.include_generated,
+                )
             };
 
             match l {
