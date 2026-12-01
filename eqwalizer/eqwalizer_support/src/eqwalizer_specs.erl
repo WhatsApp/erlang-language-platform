@@ -151,6 +151,11 @@ better type-checking with eqWAlizer.
     {ok, [erl_syntax:syntaxTree()]} | {error, erl_scan:error_info()}.
 'epp_dodger:parse_file'(_) -> error(eqwalizer_specs).
 
+-spec 'epp_dodger:quick_parse'(
+    file:io_device(), erl_anno:location(), [atom() | {atom(), term()}]
+) -> {ok, [erl_syntax:syntaxTree()]}.
+'epp_dodger:quick_parse'(_, _, _) -> error(eqwalizer_specs).
+
 %% -------- erl_parse --------
 
 -spec 'erl_parse:map_anno'(fun((dynamic()) -> dynamic()), AST) -> AST.
