@@ -14,6 +14,8 @@ elp_syntax.workspace = true
 elp_types_db.workspace = true
 fxhash.workspace = true
 hir.workspace = true
+num-bigint.workspace = true
+ryu.workspace = true
 salsa.workspace = true
 thiserror.workspace = true
 

@@ -583,6 +583,35 @@ f() -> ?ID(1 ?PLUS 2)."#,
 }
 
 #[test]
+fn stringification_retains_every_enclosing_argument_without_edit_authority() {
+    let (db, _, form) = setup(
+        r#"-define(STR(X), ??X).
+-define(MID(Y), ?STR(Y)).
+-define(OUTER(Z), ?MID(Z)).
+f() -> ?OUTER(ok)."#,
+    );
+    let parsed = form.parsed_expanded_form(&db).unwrap();
+    let string = virtual_range(&parsed, r#""ok""#, 0);
+    let boundaries = parsed.boundaries();
+    for name in ["OUTER", "MID", "STR"] {
+        let argument = boundary(&boundaries, name, MacroBoundaryKind::Argument(0));
+        assert!(
+            argument
+                .virtual_ranges()
+                .iter()
+                .any(|range| range.contains_range(string))
+        );
+    }
+    assert_eq_expected!(
+        None,
+        parsed
+            .projection()
+            .range(string, SourceRangePurpose::Substitutable)
+            .unwrap()
+    );
+}
+
+#[test]
 fn mixed_and_partial_ranges_are_not_exact() {
     let (db, _, form) = setup(
         r#"-define(TWO, 2).

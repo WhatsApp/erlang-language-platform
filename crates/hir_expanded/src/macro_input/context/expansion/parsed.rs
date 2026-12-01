@@ -155,10 +155,12 @@ fn parse_expanded_form_interned(
     let mut offset = TextSize::from(0);
     for token in &expanded.tokens {
         let next_origin = u32::try_from(data.origins.len()).expect("origin indices fit in u32");
-        let origin = *origin_indices.entry(token.origin).or_insert_with(|| {
-            data.origins.push(token.origin);
-            next_origin
-        });
+        let origin = *origin_indices
+            .entry(token.origin.clone())
+            .or_insert_with(|| {
+                data.origins.push(token.origin.clone());
+                next_origin
+            });
         let source = token.source.map(|source| {
             let next = u32::try_from(data.sources.len()).expect("source indices fit in u32");
             let anchor = *source_indices.entry(source.form).or_insert_with(|| {
@@ -452,7 +454,9 @@ impl ParsedProjection<'_> {
             match token.origin {
                 Origin::Direct | Origin::Argument { .. } => {}
                 Origin::Definition(_) => use_site = false,
-                Origin::Flag(_) | Origin::Separator => verbatim = false,
+                Origin::Flag(_) | Origin::Stringified { .. } | Origin::Separator => {
+                    verbatim = false
+                }
             }
             let Some(source) = token.source else {
                 continue;

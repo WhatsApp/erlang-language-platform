@@ -58,21 +58,30 @@ struct PhysicalSource {
     range: TextRange,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Origin {
     Direct,
     Definition(usize),
-    Argument { expansion: usize, argument: usize },
+    Argument {
+        expansion: usize,
+        argument: usize,
+    },
+    Stringified {
+        expansion: usize,
+        argument: usize,
+        segments: Vec<PhysicalSource>,
+    },
     Flag(usize),
     Separator,
 }
 
 impl Origin {
-    fn expansion(self) -> Option<usize> {
+    fn expansion(&self) -> Option<usize> {
         match self {
             Self::Definition(expansion)
             | Self::Flag(expansion)
-            | Self::Argument { expansion, .. } => Some(expansion),
+            | Self::Stringified { expansion, .. }
+            | Self::Argument { expansion, .. } => Some(*expansion),
             Self::Direct | Self::Separator => None,
         }
     }
@@ -89,6 +98,15 @@ struct TokenData {
     origin: Origin,
     recursion_parent: Option<usize>,
     membership: MembershipId,
+}
+
+impl TokenData {
+    fn sources(&self) -> &[PhysicalSource] {
+        match &self.origin {
+            Origin::Stringified { segments, .. } => segments,
+            _ => self.source.as_slice(),
+        }
+    }
 }
 
 impl MacroTokenLike for TokenData {
@@ -163,6 +181,10 @@ pub enum ExpandedTokenOrigin<'form> {
         expansion: ExpansionId<'form>,
         argument: usize,
     },
+    Stringified {
+        expansion: ExpansionId<'form>,
+        argument: usize,
+    },
     ConfiguredFlag {
         expansion: ExpansionId<'form>,
     },
@@ -205,6 +227,14 @@ impl<'form> ExpandedTokenId<'form> {
                 expansion: index,
                 argument,
             } => ExpandedTokenOrigin::Argument {
+                expansion: expansion(index),
+                argument,
+            },
+            Origin::Stringified {
+                expansion: index,
+                argument,
+                ..
+            } => ExpandedTokenOrigin::Stringified {
                 expansion: expansion(index),
                 argument,
             },
@@ -308,6 +338,22 @@ impl ExpandedProjection<'_> {
             .source
             .map(|source| self.physical(source))
             .transpose()
+    }
+
+    /// Inspect all contributing physical segments, including generated strings.
+    /// These observations do not imply exact or substitutable output text.
+    pub fn physical_token_sources(
+        &self,
+        id: ExpandedTokenId<'_>,
+    ) -> Result<Vec<FileRange>, ExpansionError> {
+        if !std::ptr::eq(self.form.data, id.owner) {
+            return Err(ExpansionError::ForeignExpansion);
+        }
+        id.token
+            .sources()
+            .iter()
+            .map(|source| self.physical(*source))
+            .collect()
     }
 
     pub fn token_range(
@@ -772,12 +818,69 @@ impl<'input> Engine<'input> {
     ) -> Result<Vec<TokenData>, ExpansionError> {
         let replacement = &input.tokens[definition.replacement.tokens.clone()];
         let mut emitted = Vec::new();
-        for (index, token) in replacement.iter().enumerate() {
+        let mut index = 0;
+        while index < replacement.len() {
+            let token = &replacement[index];
             if token.kind == SyntaxKind::ANON_QMARK
-                && next_non_trivia_index(replacement, index)
-                    .is_some_and(|i| replacement[i].kind == SyntaxKind::ANON_QMARK)
+                && let Some(second) = next_non_trivia_index(replacement, index)
+                && replacement[second].kind == SyntaxKind::ANON_QMARK
             {
-                return Err(ExpansionError::UnsupportedStringification);
+                let operand = next_non_trivia_index(replacement, second)
+                    .ok_or(ExpansionError::MalformedCall)?;
+                if replacement[operand].kind != SyntaxKind::VAR {
+                    return Err(ExpansionError::MalformedCall);
+                }
+                let parameter = definition.parameters.as_ref().and_then(|parameters| {
+                    parameters
+                        .iter()
+                        .position(|parameter| parameter == replacement[operand].text())
+                });
+                if let Some(argument) = parameter {
+                    let tokens = arguments
+                        .get(argument)
+                        .ok_or(ExpansionError::MalformedCall)?;
+                    let bindings: Vec<_> = tokens
+                        .iter()
+                        .flat_map(|token| {
+                            self.memberships[token.membership.0 as usize]
+                                .iter()
+                                .copied()
+                        })
+                        .chain(std::iter::once((expansion, argument)))
+                        .collect();
+                    let membership = self.extend_membership(MembershipId::default(), bindings);
+                    emitted.push(TokenData {
+                        kind: SyntaxKind::STRING,
+                        text: SmolStr::new(stringification::stringify(tokens)),
+                        source: None,
+                        origin: Origin::Stringified {
+                            expansion,
+                            argument,
+                            segments: tokens
+                                .iter()
+                                .filter(|token| !token.kind.is_trivia())
+                                .flat_map(|token| token.sources().iter().copied())
+                                .collect(),
+                        },
+                        recursion_parent: Some(expansion),
+                        membership,
+                    });
+                } else {
+                    let token = &replacement[operand];
+                    emitted.push(TokenData {
+                        kind: token.kind,
+                        text: token.text.clone(),
+                        source: Some(PhysicalSource {
+                            form,
+                            range: token.range,
+                        }),
+                        origin: Origin::Definition(expansion),
+                        recursion_parent: Some(expansion),
+                        membership: MembershipId::default(),
+                    });
+                }
+                index = operand + 1;
+                continue;
             }
             let parameter = (token.kind == SyntaxKind::VAR)
                 .then(|| {
@@ -817,6 +920,7 @@ impl<'input> Engine<'input> {
                     membership: MembershipId::default(),
                 });
             }
+            index += 1;
         }
         Ok(emitted)
     }
@@ -905,6 +1009,8 @@ fn separate_tokens(tokens: Vec<TokenData>) -> Vec<TokenData> {
 
 #[cfg(test)]
 mod demand_tests;
+mod stringification;
+
 mod parsed;
 pub use parsed::MacroBoundary;
 pub use parsed::MacroBoundaryKind;

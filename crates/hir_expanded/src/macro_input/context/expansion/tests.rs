@@ -585,6 +585,193 @@ fn direct_stream_preserves_trivia_after_its_final_dot() {
 }
 
 #[test]
+fn stringification_matches_reference_token_spellings() {
+    for (argument, expected) in [
+        (r#""""#, r#""\"\"""#),
+        ("  foo  (  1 , 2  )  ", r#""foo ( 1 , 2 )""#),
+        ("'undefined'", r#""undefined""#),
+        ("'and'", r#""'and'""#),
+        (r#""line\n\"\\tail""#, r#""\"line\\n\\\"\\\\tail\"""#),
+        ("{alpha,[beta,gamma]}", r#""{ alpha , [ beta , gamma ] }""#),
+        ("16#ff + 1_000 + 1.20", r#""255 + 1000 + 1.2""#),
+        (r"$\n", r#""$\\n""#),
+        (
+            r#"{'東京',"東京"}"#,
+            r#""{ '\\x{6771}\\x{4EAC}' , \"東京\" }""#,
+        ),
+    ] {
+        let (db, _, form) = setup(&format!(
+            r#"-define(S(X), ??X).
+f() -> ?S({argument})."#
+        ));
+        let expanded = form
+            .expanded_form(&db)
+            .expect("valid stringification should expand");
+        let string = expanded
+            .tokens()
+            .find(|token| token.kind() == SyntaxKind::STRING)
+            .unwrap();
+        assert_eq_expected!(expected, string.text());
+        assert!(
+            expanded.parse().is_ok(),
+            "stringification must produce valid Erlang syntax"
+        );
+    }
+}
+
+#[test]
+fn stringification_matches_otp29_epp_literals() {
+    let (db, _, form) = setup(
+        r#"-define(S(X), ??X).
+f() -> {
+    ?S({'maybe','else',maybe true else _ -> false end}),
+    ?S({"\f\017", '\f\017', $\f, $\017, $\s, $東}),
+    ?S(16#100000000000000000000000000000000),
+    ?S({16#f.8#e1, 10#1.23#e1, 3#1.1, 2#0.0001#e-2}),
+    ?S({1.0e3, 1.23e3, 1.234e-4, 1.0e-4, 9_007_199_254_740_992.0, 1_000_000_000_000_000.25}),
+    ?S({\~s/foo/, \~S/foo/, \~b"hi", \~"hi"}),
+    ?S("""
+        a \n
+        """)
+}."#,
+    );
+    let expanded = form.expanded_form(&db).unwrap();
+    let strings: Vec<_> = expanded
+        .tokens()
+        .filter(|token| token.kind() == SyntaxKind::STRING)
+        .map(ExpandedTokenId::text)
+        .collect();
+    // Captured from the service's `elp_epp:scan_file/4` on OTP 29.
+    assert_eq_expected!(
+        vec![
+            r#""{ 'maybe' , 'else' , maybe true else _ -> false end }""#,
+            r#""{ \"\\f\\017\" , '\\f\\017' , $\\f , $\\017 , $\\s , $東 }""#,
+            r#""340282366920938463463374607431768211456""#,
+            r#""{ 248.0 , 12.3 , 1.3333333333333333 , 0.015625 }""#,
+            r#""{ 1.0e3 , 1230.0 , 1.234e-4 , 0.0001 , 9.007199254740992e15 , 1000000000000000.2 }""#,
+            r#""{ s \"foo\" [] , 'S' \"foo\" [] , b \"hi\" [] , '' \"hi\" [] }""#,
+            r#""\"a \\\\n\"""#,
+        ],
+        strings
+    );
+    assert!(expanded.parse().is_ok());
+}
+
+#[test]
+fn stringification_preserves_raw_and_forwarded_arguments() {
+    for (definitions, call, expected) in [
+        ("-define(S(X), ??X).", "?S(?MISSING)", r#""? MISSING""#),
+        (
+            r#"-define(S(X), ??X).
+-define(F(X), ?S(X))."#,
+            "?F(SimpleVar)",
+            r#""SimpleVar""#,
+        ),
+    ] {
+        let (db, _, form) = setup(&format!(
+            r#"{definitions}
+f(SimpleVar) -> {call}."#
+        ));
+        let expanded = form
+            .expanded_form(&db)
+            .expect("raw arguments should stringify before expansion");
+        let string = expanded
+            .tokens()
+            .find(|token| token.kind() == SyntaxKind::STRING)
+            .unwrap();
+        assert_eq_expected!(expected, string.text());
+    }
+    let (db, _, form) = setup(
+        r#"-define(S(X), ??Y).
+f() -> ?S(ok)."#,
+    );
+    let expanded = form.expanded_form(&db).unwrap();
+    assert_eq_expected!(vec!["f", "(", ")", "->", "Y", "."], significant(&expanded));
+}
+
+#[test]
+fn stringified_segments_are_generated_and_bound_to_current_source() {
+    let source = r#"-define(S(X), ??X).
+f() -> ?S({alpha,[beta,gamma]})."#;
+    let (mut db, file, form) = setup(source);
+    let expanded = form.expanded_form(&db).unwrap();
+    let string = expanded
+        .tokens()
+        .find(|token| token.kind() == SyntaxKind::STRING)
+        .unwrap();
+    let projection = expanded.projection();
+    let segments = projection.physical_token_sources(string).unwrap();
+    let spellings: Vec<_> = segments
+        .iter()
+        .map(|segment| &source[segment.range])
+        .collect();
+    assert_eq_expected!(
+        vec!["{", "alpha", ",", "[", "beta", ",", "gamma", "]", "}"],
+        spellings
+    );
+    assert!(projection.physical_token_source(string).unwrap().is_none());
+    assert!(
+        projection
+            .token_range(string, SourceRangePurpose::Exact)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        projection
+            .token_range(string, SourceRangePurpose::Substitutable)
+            .unwrap()
+            .is_none()
+    );
+    let display = projection
+        .token_range(string, SourceRangePurpose::Display)
+        .unwrap()
+        .unwrap();
+    assert_eq_expected!("?S({alpha,[beta,gamma]})", &source[display.range]);
+    let parsed = expanded.parse().unwrap();
+    let virtual_string = parsed
+        .syntax()
+        .descendants_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| token.kind() == SyntaxKind::STRING)
+        .unwrap()
+        .text_range();
+    let parsed_projection = parsed.projection();
+    assert!(
+        parsed_projection
+            .range(virtual_string, SourceRangePurpose::Exact)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        parsed_projection
+            .range(virtual_string, SourceRangePurpose::Substitutable)
+            .unwrap()
+            .is_none()
+    );
+    let (other_db, _, other_form) = setup(source);
+    let other = other_form.expanded_form(&other_db).unwrap();
+    assert!(matches!(
+        projection.physical_token_sources(other.tokens().next().unwrap()),
+        Err(ExpansionError::ForeignExpansion)
+    ));
+    db.file(file).set_text(&mut db).to(Arc::from(
+        r#"-define(S(X), ??X).
+f() -> ?S(changed)."#,
+    ));
+    let expanded = form.expanded_form(&db).unwrap();
+    let string = expanded
+        .tokens()
+        .find(|token| token.kind() == SyntaxKind::STRING)
+        .unwrap();
+    let origin = expanded
+        .projection()
+        .physical_token_sources(string)
+        .unwrap();
+    assert_eq_expected!(1, origin.len());
+    assert_eq_expected!("changed", &db.file(file).text(&db)[origin[0].range]);
+}
+
+#[test]
 fn unimplemented_contextual_capabilities_remain_explicit() {
     let (db, _, form) = setup("f() -> ?LINE.");
     assert!(matches!(
@@ -595,10 +782,30 @@ fn unimplemented_contextual_capabilities_remain_explicit() {
         r#"-define(S(X), ??X).
 f() -> ?S(ok)."#,
     );
+    let expanded = form.expanded_form(&db).unwrap();
+    let string = expanded
+        .tokens()
+        .find(|token| token.kind() == SyntaxKind::STRING)
+        .unwrap();
+    assert_eq_expected!(r#""ok""#, string.text());
     assert!(matches!(
-        form.expanded_form(&db),
-        Err(ExpansionError::UnsupportedStringification)
+        string.origin(),
+        ExpandedTokenOrigin::Stringified { argument: 0, .. }
     ));
+    let projection = expanded.projection();
+    assert_eq_expected!(1, projection.physical_token_sources(string).unwrap().len());
+    assert!(
+        projection
+            .token_range(string, SourceRangePurpose::Exact)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        projection
+            .token_range(string, SourceRangePurpose::Substitutable)
+            .unwrap()
+            .is_none()
+    );
     let (db, _, form) = setup(
         r#"-if(unknown()).
 f() -> ok.

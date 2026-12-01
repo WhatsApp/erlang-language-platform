@@ -1327,6 +1327,39 @@ f() -> ?MISSING.
     }
 
     #[test]
+    fn expanded_w0039_stringification_keeps_raw_arguments_out_of_precedence_analysis() {
+        let source = r#"-module(main).
+-define(S(X), ??X).
+-define(M, 1 + 2).
+f() -> {?S(?MISSING), 3 * ?M}.
+"#;
+        assert_eq_expected!(vec!["?M".to_owned()], slices(source));
+        let result = diagnostics(source);
+        let mut edited = source.to_owned();
+        result[0].fixes.as_ref().unwrap()[0]
+            .source_change
+            .as_ref()
+            .unwrap()
+            .source_file_edits
+            .values()
+            .next()
+            .unwrap()
+            .apply(&mut edited);
+        let expected = source.replace("3 * ?M", "3 * (?M)");
+        assert_eq_expected!(expected, edited);
+        assert!(diagnostics(&edited).is_empty());
+        assert!(
+            diagnostics(
+                r#"-module(main).
+-define(S(X), ??X).
+f(A,B) -> ?S(A + B).
+"#
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
     fn expanded_w0039_configuration_suppression_and_fix_opt_out() {
         let source = r#"-module(main).
 -define(M, 1 + 2).
