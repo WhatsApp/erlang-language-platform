@@ -1542,19 +1542,17 @@ mod tests {
         let content = fs::read_to_string(tmp_file).unwrap();
         let mut buck_config = BuckConfig::default();
         buck_config.buck_root = Some(AbsPathBuf::assert_utf8(
-            current_dir().unwrap().join(path_str.clone()),
+            current_dir().unwrap().join(&path_str),
         ));
         let prelude_cell = get_prelude_cell(&buck_config).expect("could not get prelude");
-        let prelude_cell = prelude_cell.strip_prefix("/").unwrap();
-        let content = content.replace(prelude_cell, "/[prelude]/");
 
-        let mut buck_config = BuckConfig::default();
-
-        let abs = dunce::canonicalize(path_str).unwrap();
-        buck_config.buck_root = Some(AbsPathBuf::assert(Utf8PathBuf::from_path_buf(abs).unwrap()));
-        let content = normalise_prelude_path(content, buck_config);
-
-        let content = strip_prelude_app_layout(&sort_json(&content));
+        let project_root = load::canonicalize_project_root(&path_str).unwrap();
+        buck_config.buck_root = Some(project_root.clone());
+        let canonical_prelude_cell =
+            get_prelude_cell(&buck_config).expect("could not get canonical prelude");
+        let prelude_cells = [prelude_cell, canonical_prelude_cell]
+            .map(|path| AbsPathBuf::assert(Utf8PathBuf::from(path)));
+        let content = normalise_prelude_apps(&content, &project_root, &prelude_cells);
 
         expect![[r#"
             {
@@ -1617,34 +1615,29 @@ mod tests {
         .assert_eq(content.as_str());
     }
 
-    fn normalise_prelude_path(content: String, buck_config: BuckConfig) -> String {
-        let prelude_cell = get_prelude_cell(&buck_config).expect("could not get prelude");
-        let prelude_cell = prelude_cell.strip_prefix("/").unwrap();
-        content.replace(prelude_cell, "/[prelude]/")
-    }
-
-    fn sort_json(content: &str) -> String {
+    /// Keep only the path and name of each prelude app: its source layout
+    /// depends on the Buck2 release, not ELP.
+    fn normalise_prelude_apps(
+        content: &str,
+        project_root: &AbsPathBuf,
+        prelude_cells: &[AbsPathBuf],
+    ) -> String {
         let mut json: serde_json::Value = serde_json::from_str(content).unwrap();
-        json.sort_all_objects();
-        serde_json::to_string_pretty(&json).unwrap()
-    }
-
-    /// Keep only the `dir` and `name` of the prelude's applications: their
-    /// source layout belongs to the buck2 release running the test, not to ELP.
-    fn strip_prelude_app_layout(content: &str) -> String {
-        let mut json: serde_json::Value = serde_json::from_str(content).unwrap();
-        json["apps"]
+        for app in json["apps"]
             .as_array_mut()
             .expect("build info should have an `apps` array")
-            .iter_mut()
-            .filter(|app| {
-                app["dir"]
-                    .as_str()
-                    .is_some_and(|dir| dir.starts_with("/[prelude]/"))
-            })
-            .for_each(|app| {
-                *app = serde_json::json!({"dir": app["dir"], "name": app["name"]});
-            });
+        {
+            let dir = app["dir"].as_str().expect("app should have a directory");
+            let dir = project_root.absolutize(dir);
+            if let Some(relative) = prelude_cells.iter().find_map(|root| dir.strip_prefix(root)) {
+                let relative = relative.as_str().replace(std::path::MAIN_SEPARATOR, "/");
+                *app = serde_json::json!({
+                    "dir": format!("/[prelude]//{relative}"),
+                    "name": app["name"],
+                });
+            }
+        }
+        json.sort_all_objects();
         serde_json::to_string_pretty(&json).unwrap()
     }
 

@@ -110,6 +110,10 @@ impl ProjectFolders {
                         .collect();
                     let dir = VfsPath::from(app.dir.clone());
                     file_sets.insert(dir);
+                    // FileSetConfig keeps the first set for a shared root.
+                    for inc in &app.include_dirs {
+                        file_sets.insert(VfsPath::from(inc.clone()));
+                    }
                     builder.add_file_set(file_sets.into_iter().collect());
                     builder
                 },
@@ -567,6 +571,43 @@ mod tests {
         assert_eq_expected!(
             vec!["/otp1/eqwalizer_support/src", "/otp2/eqwalizer_support/src"],
             dirs
+        );
+    }
+
+    #[test]
+    fn include_dirs_become_part_of_the_app_file_set() {
+        let app = ProjectAppData::fixture_app_data(
+            AppName("appA".to_string()),
+            AbsPathBuf::assert("/project/apps/appA".into()),
+            vec![AbsPathBuf::assert("/project/inc".into())],
+            vec![AbsPathBuf::assert("/project/apps/appA/src".into())],
+            vec![],
+        );
+        let mut project = Project::empty(Otp {
+            lib_dir: AbsPathBuf::assert("/otp/lib".into()),
+        });
+        project.add_apps(vec![app]);
+        let projects = [project];
+        let project_apps = ProjectApps::new(&projects, IncludeOtp::No);
+        let folders = super::ProjectFolders::new(&project_apps);
+
+        let app_file = "/project/apps/appA/src/demo.erl";
+        let include_file = "/project/inc/shared.hrl";
+        let mut files = Files::default();
+        files.apply(&[(app_file, Some("")), (include_file, Some(""))]);
+
+        let file_sets = folders
+            .file_set_config
+            .partition(&files.file_map, &files.db);
+        // One set per app, plus a catch-all set for files outside every app.
+        assert_eq_expected!(2, file_sets.len());
+        assert!(
+            file_sets[0].file_for_path(&path_of(app_file)).is_some(),
+            "file under the app src dir should be in the app's file set"
+        );
+        assert!(
+            file_sets[0].file_for_path(&path_of(include_file)).is_some(),
+            "file under an external include dir should be in the app's file set"
         );
     }
 }
