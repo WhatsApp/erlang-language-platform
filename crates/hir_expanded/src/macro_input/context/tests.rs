@@ -121,27 +121,12 @@ f() -> ?M(argument)."#,
 
 #[test]
 fn retains_configured_values_without_guessing_their_rendering() {
-    let (mut db, file) = fixture(
-        r#"-module(main).
+    let (mut db, file) = Database::with_single_file(
+        r#"//- /app/src/main.erl macros:[FLAG,{CONFIG,actual_value}]
+-module(main).
 f() -> {?FLAG, ?CONFIG}."#,
     );
     let app = db.file_app(file).unwrap();
-    let term = Term::Tuple(eetf::Tuple {
-        elements: vec![
-            Term::Atom(eetf::Atom {
-                name: "CONFIG".to_owned(),
-            }),
-            Term::Atom(eetf::Atom {
-                name: "actual_value".to_owned(),
-            }),
-        ],
-    });
-    app.set_macros(&mut db).to(Arc::from([
-        Term::Atom(eetf::Atom {
-            name: "FLAG".to_owned(),
-        }),
-        term.clone(),
-    ]));
     let before = context(&db, file);
     let definitions = &bindings(&before, 1);
     assert!(matches!(
@@ -155,13 +140,7 @@ f() -> {?FLAG, ?CONFIG}."#,
     else {
         panic!("configured term is retained")
     };
-    let Term::Tuple(tuple) = term else {
-        unreachable!()
-    };
-    assert_eq!(
-        &tuple.elements[1], &value,
-        "resolved value is the actual configured Erlang term"
-    );
+    assert_eq_expected!(Term::from(eetf::Atom::from("actual_value")), value);
     app.set_macros(&mut db).to(Arc::from([]));
     let current = context(&db, file);
     assert!(!Arc::ptr_eq(&before, &current));

@@ -18,6 +18,12 @@ use super::*;
 use crate::Database;
 
 pub(super) fn observed_fixture(text: &str) -> (Database, FileId, Arc<Mutex<Vec<String>>>) {
+    observed_fixture_with_metadata(&format!("//- /app/src/main.erl\n{text}"))
+}
+
+pub(super) fn observed_fixture_with_metadata(
+    fixture: &str,
+) -> (Database, FileId, Arc<Mutex<Vec<String>>>) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let collected = events.clone();
     let mut db = Database::with_event_callback(move |event| {
@@ -25,13 +31,7 @@ pub(super) fn observed_fixture(text: &str) -> (Database, FileId, Arc<Mutex<Vec<S
             collected.lock().unwrap().push(format!("{database_key:?}"));
         }
     });
-    let (fixture, _, _) = Fixture::load(
-        &mut db,
-        &format!(
-            r#"//- /app/src/main.erl
-{text}"#
-        ),
-    );
+    let (fixture, _, _) = Fixture::load(&mut db, fixture);
     (db, fixture.files[0], events)
 }
 

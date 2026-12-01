@@ -16,7 +16,6 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::Arc as StdArc;
 
-use eetf;
 use elp_project_model::AppName;
 use elp_project_model::AppType;
 use elp_project_model::Project;
@@ -189,7 +188,7 @@ impl Fixture {
         let mut app_file_paths: FxHashMap<AppName, Vec<AbsPathBuf>> = FxHashMap::default();
         let mut has_buck_metadata = false;
 
-        for mut entry in fixture.clone() {
+        for entry in fixture.clone() {
             assert!(entry.path.starts_with(&source_root_prefix));
 
             let app_name = entry.app_data.name.clone();
@@ -198,15 +197,6 @@ impl Fixture {
                 && otp.is_none()
             {
                 otp = Some(otp_extra);
-            }
-
-            // Convert macro names from fixture to eetf::Term atoms for app_data.macros
-            // These will be picked up by file_external_defines_query
-            for macro_name in &entry.macros {
-                entry
-                    .app_data
-                    .macros
-                    .push(eetf::Atom::from(macro_name.as_str()).into());
             }
 
             // Track buck metadata

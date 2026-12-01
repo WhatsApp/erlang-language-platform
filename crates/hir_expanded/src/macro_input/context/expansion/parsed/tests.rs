@@ -10,28 +10,11 @@
 
 use elp_base_db::SourceDatabase;
 use elp_base_db::assert_eq_expected;
-use elp_base_db::fixture::WithFixture;
 use salsa::Setter;
 
 use super::super::super::demand_tests::observed_fixture;
+use super::super::tests::setup;
 use super::*;
-
-fn setup(source: &str) -> (Database, FileId, InFile<FormId<ast::Form>>) {
-    let (db, fixture) = Database::with_fixture(&format!(
-        r#"//- /app/src/main.erl
-{source}"#
-    ));
-    let file = fixture.files[0];
-    let form = InFile::new(
-        file,
-        db.file_form_list_with_source(file)
-            .1
-            .forms()
-            .last()
-            .unwrap(),
-    );
-    (db, file, form)
-}
 
 fn parsed<'db>(db: &'db Database, form: &InFile<FormId<ast::Form>>) -> ParsedExpandedForm<'db> {
     form.parsed_expanded_form(db).unwrap()

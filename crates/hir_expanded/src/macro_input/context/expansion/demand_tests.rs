@@ -10,11 +10,10 @@
 
 use elp_base_db::LineEndings;
 use elp_base_db::assert_eq_expected;
-use elp_base_db::eetf::Atom;
-use elp_base_db::eetf::Term;
 use salsa::Setter;
 
 use super::super::demand_tests::observed_fixture;
+use super::super::demand_tests::observed_fixture_with_metadata;
 use super::*;
 
 #[test]
@@ -139,15 +138,12 @@ f() -> ok."#
 
 #[test]
 fn equivalent_configuration_reexecution_preserves_projection() {
-    let (mut db, file, events) = observed_fixture(
-        r#"-module(main).
+    let (mut db, file, events) = observed_fixture_with_metadata(
+        r#"//- /app/src/main.erl macros:[X,Y]
+-module(main).
 f() -> ok."#,
     );
     let app = db.file_app(file).unwrap();
-    let x = Term::Atom(Atom::from("X"));
-    let y = Term::Atom(Atom::from("Y"));
-    app.set_macros(&mut db)
-        .to(Arc::from([x.clone(), y.clone()]));
     let form = InFile::new(
         file,
         db.file_form_list_with_source(file)
@@ -159,7 +155,9 @@ f() -> ok."#,
     let before = file_macro_availability_interned(&db, InternedFileId::new(&db, file)).unwrap();
     let before_text = form.expanded_form(&db).unwrap().text();
     events.lock().unwrap().clear();
-    app.set_macros(&mut db).to(Arc::from([y, x]));
+    let mut reordered = app.macros(&db).to_vec();
+    reordered.reverse();
+    app.set_macros(&mut db).to(reordered.into());
     let after = form.expanded_form(&db).unwrap();
     let current = file_macro_availability_interned(&db, InternedFileId::new(&db, file)).unwrap();
     assert_eq!(

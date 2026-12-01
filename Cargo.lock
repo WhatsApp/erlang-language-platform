@@ -776,6 +776,7 @@ dependencies = [
  "indexmap 2.14.2",
  "itertools 0.15.0",
  "log",
+ "num-traits",
  "parking_lot 0.13.0",
  "paths",
  "regex",

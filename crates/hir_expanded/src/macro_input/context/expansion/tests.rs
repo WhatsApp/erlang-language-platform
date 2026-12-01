@@ -15,21 +15,21 @@ use salsa::Setter;
 
 use super::*;
 
-fn setup(source: &str) -> (Database, FileId, InFile<FormId<ast::Form>>) {
-    let (db, files) = Database::with_fixture(&format!(
-        r#"//- /app/src/main.erl
-{source}"#
-    ));
-    let file = files.files[0];
-    let form = InFile::new(
+pub(super) fn setup(source: &str) -> (Database, FileId, InFile<FormId<ast::Form>>) {
+    let (db, file) = Database::with_single_file(&format!("//- /app/src/main.erl\n{source}"));
+    let form = last_form(&db, file);
+    (db, file, form)
+}
+
+pub(super) fn last_form(db: &Database, file: FileId) -> InFile<FormId<ast::Form>> {
+    InFile::new(
         file,
         db.file_form_list_with_source(file)
             .1
             .forms()
             .last()
             .unwrap(),
-    );
-    (db, file, form)
+    )
 }
 
 fn significant<'form>(form: &'form ExpandedForm<'_>) -> Vec<&'form str> {
@@ -377,12 +377,12 @@ f() -> ?A."#,
 
 #[test]
 fn configured_flags_expand_and_follow_context_changes() {
-    let (mut db, file, form) = setup("f() -> ?FLAG.");
+    let (mut db, file) = Database::with_single_file(
+        r#"//- /app/src/main.erl macros:[FLAG]
+f() -> ?FLAG."#,
+    );
+    let form = last_form(&db, file);
     let app = db.file_app(file).unwrap();
-    app.set_macros(&mut db)
-        .to(Arc::from([Term::Atom(elp_base_db::eetf::Atom {
-            name: "FLAG".to_owned(),
-        })]));
     let expanded = form.expanded_form(&db).unwrap();
     assert_eq_expected!(
         vec!["f", "(", ")", "->", "true", "."],

@@ -20,6 +20,7 @@ glob.workspace = true
 indexmap.workspace = true
 itertools.workspace = true
 log.workspace = true
+num-traits.workspace = true
 parking_lot.workspace = true
 paths.workspace = true
 regex.workspace = true

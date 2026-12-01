@@ -43,6 +43,10 @@
 //! "
 //! ```
 //!
+//! Use `macros:[TEST,{VALUE,"A + B"}]` on a file's metadata line to set
+//! external macros for its app. Bare names are flags, and `{Name, Value}`
+//! pairs provide literal Erlang values.
+//!
 //! Certain diagnostics (e.g. Common Test) need to operate on the filesystem directly.
 //! The default behaviour (`scratch_buffer:false`) uses the in-memory representation of the file system.
 //! To dump a fixture to the filesystem, you can use the `scratch_buffer:true` option.
@@ -88,6 +92,15 @@ use std::io::Write;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
+use eetf::Term;
+use elp_syntax::AstNode;
+use elp_syntax::SourceFile;
+use elp_syntax::SyntaxKind;
+use elp_syntax::ast::Expr;
+use elp_syntax::ast::ExprMax;
+use elp_syntax::ast::MapOp;
+use elp_syntax::ast::UnaryOp;
+use elp_syntax::unescape::unescape_string;
 use paths::AbsPath;
 use paths::AbsPathBuf;
 use paths::Utf8Path;
@@ -114,9 +127,6 @@ pub struct Fixture {
     pub tags: Vec<(TextRange, Option<String>)>,
     pub annotations: Vec<(TextRange, String)>,
     pub marker_pos: Option<RangeOrOffset>,
-    /// Macro names defined for this file (e.g., from `macros:[A,B,C]` metadata).
-    /// These are passed to the preprocessor as external defines.
-    pub macros: Vec<String>,
     /// App names that this file's app depends on (for buck-style dependency checking).
     pub deps: Vec<String>,
     /// App names that this file's app declares as `distributed_dependencies`.
@@ -337,9 +347,8 @@ impl FixtureWithProjectMeta {
     fn parse_meta_line(meta: &str) -> Fixture {
         assert!(meta.starts_with("//-"));
         let meta = meta["//-".len()..].trim();
-        let components = meta.split_ascii_whitespace().collect::<Vec<_>>();
-
-        let path = components[0].to_string();
+        let (path, mut remaining) = split_meta_word(meta);
+        let path = path.to_string();
         assert!(
             path.starts_with('/'),
             "fixture path does not start with `/`: {path:?}"
@@ -359,7 +368,16 @@ impl FixtureWithProjectMeta {
         let mut app_type = None;
         let mut docs_url = None;
 
-        for component in components[1..].iter() {
+        while !remaining.is_empty() {
+            if let Some(value) = remaining.strip_prefix("macros:") {
+                let (terms, rest) = parse_macro_metadata(value.trim_ascii_start())
+                    .unwrap_or_else(|| panic!("invalid macros in fixture metadata: {meta}"));
+                macros.extend(terms);
+                remaining = rest;
+                continue;
+            }
+            let (component, rest) = split_meta_word(remaining);
+            remaining = rest;
             let (key, value) = component
                 .split_once(':')
                 .unwrap_or_else(|| panic!("invalid meta line: {meta:?}"));
@@ -384,12 +402,6 @@ impl FixtureWithProjectMeta {
                 }
                 "tag" => {
                     tag = Some(value.to_string());
-                }
-                "macros" => {
-                    // Parse format like "[A,B,C]" or "[]"
-                    macros.extend(parse_comma_list(
-                        value.trim_start_matches('[').trim_end_matches(']'),
-                    ));
                 }
                 "buck_target" => {
                     buck_target = Some(value.to_string());
@@ -451,6 +463,7 @@ impl FixtureWithProjectMeta {
         if docs_url.is_some() {
             app_data.docs_url = docs_url;
         }
+        app_data.macros.extend(macros);
 
         Fixture {
             path,
@@ -461,12 +474,200 @@ impl FixtureWithProjectMeta {
             tags: Vec::new(),
             annotations: Vec::new(),
             marker_pos: None,
-            macros,
             deps,
             distributed_deps,
             src_app,
             also_apps,
         }
+    }
+}
+
+fn split_meta_word(input: &str) -> (&str, &str) {
+    let (word, rest) = input
+        .split_once(|c: char| c.is_ascii_whitespace())
+        .unwrap_or((input, ""));
+    (word, rest.trim_ascii_start())
+}
+
+fn parse_macro_metadata(input: &str) -> Option<(Vec<Term>, &str)> {
+    let parse = SourceFile::parse_text(input);
+    let Expr::ExprMax(ExprMax::List(list)) = parse.tree().exprs().next()? else {
+        return None;
+    };
+    let range = list.syntax().text_range();
+    if range.start() != TextSize::from(0)
+        || list.syntax().children_with_tokens().last()?.kind() != SyntaxKind::ANON_RBRACK
+        || parse
+            .errors()
+            .iter()
+            .any(|error| error.range().start() < range.end())
+    {
+        return None;
+    }
+    let rest = &input[usize::from(range.end())..];
+    if !rest.is_empty() && !rest.as_bytes()[0].is_ascii_whitespace() {
+        return None;
+    }
+    let terms = list.exprs().map(fixture_macro).collect::<Option<_>>()?;
+    Some((terms, rest.trim_ascii_start()))
+}
+
+fn fixture_macro(expr: Expr) -> Option<Term> {
+    match expr {
+        Expr::ExprMax(ExprMax::Tuple(tuple)) => {
+            let mut items = tuple.expr();
+            let name = fixture_macro_name(items.next()?)?;
+            let value = fixture_macro_value(items.next()?)?;
+            if items.next().is_some() {
+                return None;
+            }
+            Some(eetf::Tuple::from(vec![name, value]).into())
+        }
+        expr => fixture_macro_name(expr),
+    }
+}
+
+fn fixture_macro_name(expr: Expr) -> Option<Term> {
+    let Expr::ExprMax(expr) = expr else {
+        return None;
+    };
+    Some(eetf::Atom::from(expr.name()?.as_str()).into())
+}
+
+// A binary supplied through the Erlang service's `macros` option reaches
+// `elp_parse:tokens/2` as a `{bin, ...}` AST and raises `function_clause`.
+// On OTP upgrades, check whether `elp_epp:parse_file/5` can expand `?X`
+// with options `[{macros, [{'X', <<"abc">>}]}]` before adding fixture support.
+// Valid triple-quoted strings span multiple lines. Use an ordinary quoted
+// string to supply the same character list in a single-line fixture header.
+fn fixture_macro_value(expr: Expr) -> Option<Term> {
+    match expr {
+        Expr::ExprMax(ExprMax::Atom(atom)) => Some(eetf::Atom::from(atom.text()?).into()),
+        Expr::ExprMax(ExprMax::Char(ch)) => {
+            let text = ch.text();
+            let ch = unescape_string(&text)?.chars().next()?;
+            Some(eetf::FixInteger::from(ch as i32).into())
+        }
+        Expr::ExprMax(ExprMax::String(string)) => {
+            let raw = string.text();
+            if !raw.starts_with('"') {
+                return None;
+            }
+            let text = unescape_string(&raw)?;
+            let elements = text
+                .chars()
+                .map(|ch| eetf::FixInteger::from(ch as i32).into())
+                .collect();
+            Some(fixture_proper_list(elements))
+        }
+        Expr::ExprMax(ExprMax::ParenExpr(paren)) => fixture_macro_value(paren.expr()?),
+        Expr::ExprMax(ExprMax::Tuple(tuple)) => {
+            let elements = tuple
+                .expr()
+                .map(fixture_macro_value)
+                .collect::<Option<Vec<_>>>()?;
+            Some(eetf::Tuple::from(elements).into())
+        }
+        Expr::ExprMax(ExprMax::List(list)) => fixture_list_value(list),
+        Expr::MapExpr(map) => {
+            let fields = map
+                .fields()
+                .map(|field| {
+                    if field.op()?.0 != MapOp::Assoc {
+                        return None;
+                    }
+                    Some((
+                        fixture_macro_value(field.key()?)?,
+                        fixture_macro_value(field.value()?)?,
+                    ))
+                })
+                .collect::<Option<_>>()?;
+            Some(eetf::Map { map: fields }.into())
+        }
+        Expr::UnaryOpExpr(unary) => match unary.op()?.0 {
+            UnaryOp::Plus => fixture_number(unary.operand()?, false),
+            UnaryOp::Minus => fixture_number(unary.operand()?, true),
+            _ => None,
+        },
+        expr => fixture_number(expr, false),
+    }
+}
+
+fn fixture_list_value(list: elp_syntax::ast::List) -> Option<Term> {
+    let mut elements = Vec::new();
+    let mut exprs = list.exprs();
+    while let Some(expr) = exprs.next() {
+        if let Expr::Pipe(pipe) = expr {
+            if exprs.next().is_some() {
+                return None;
+            }
+            elements.push(fixture_macro_value(pipe.lhs()?)?);
+            match fixture_macro_value(pipe.rhs()?)? {
+                Term::List(tail) => elements.extend(tail.elements),
+                Term::ByteList(tail) => elements.extend(
+                    tail.bytes
+                        .into_iter()
+                        .map(|byte| eetf::FixInteger::from(byte).into()),
+                ),
+                Term::ImproperList(tail) => {
+                    elements.extend(tail.elements);
+                    return Some(eetf::ImproperList::from((elements, *tail.last)).into());
+                }
+                tail => return Some(eetf::ImproperList::from((elements, tail)).into()),
+            }
+            break;
+        }
+        elements.push(fixture_macro_value(expr)?);
+    }
+    Some(fixture_proper_list(elements))
+}
+
+fn fixture_proper_list(elements: Vec<Term>) -> Term {
+    // ETF's STRING_EXT uses a 16-bit length and empty lists use NIL_EXT.
+    if (1..=usize::from(u16::MAX)).contains(&elements.len()) {
+        let bytes: Option<Vec<u8>> = elements
+            .iter()
+            .map(|element| match element {
+                Term::FixInteger(integer) => u8::try_from(integer.value).ok(),
+                _ => None,
+            })
+            .collect();
+        if let Some(bytes) = bytes {
+            return eetf::ByteList::from(bytes).into();
+        }
+    }
+    eetf::List::from(elements).into()
+}
+
+fn fixture_number(expr: Expr, negative: bool) -> Option<Term> {
+    match expr {
+        Expr::ExprMax(ExprMax::Integer(integer)) => {
+            let text = integer.text().replace('_', "");
+            let (base, digits) = match text.split_once('#') {
+                Some((base, digits)) => (base.parse().ok()?, digits),
+                None => (10, text.as_str()),
+            };
+            if !(2..=36).contains(&base) {
+                return None;
+            }
+            let eetf::BigInteger { value } = eetf::BigInteger {
+                value: num_traits::Num::from_str_radix(digits, base).ok()?,
+            };
+            let value = if negative { -value } else { value };
+            Some(match i32::try_from(&value) {
+                Ok(small) => eetf::FixInteger::from(small).into(),
+                Err(_) => eetf::BigInteger { value }.into(),
+            })
+        }
+        Expr::ExprMax(ExprMax::Float(float)) => {
+            let value: f64 = float.text().replace('_', "").parse().ok()?;
+            Some(
+                eetf::Float::try_from(if negative { -value } else { value })
+                    .ok()?
+                    .into(),
+            )
+        }
+        _ => None,
     }
 }
 
@@ -1255,11 +1456,14 @@ pub fn get_text_and_pos(entry_text: &str) -> (String, Option<RangeOrOffset>) {
 #[cfg(test)]
 mod tests {
 
+    use eetf::Term;
+    use elp_base_db::assert_eq_expected;
     use expect_test::expect;
     use paths::AbsPath;
     use paths::Utf8PathBuf;
 
     use super::FixtureWithProjectMeta;
+    use crate::AppName;
     use crate::AppType;
     use crate::test_fixture::contains_annotation;
     use crate::test_fixture::extract_annotations;
@@ -1835,9 +2039,9 @@ foo() -> ok.
         assert_eq!(1, parsed.len());
 
         let meta0 = &parsed[0];
-        assert_eq!(
-            vec!["FOO".to_string(), "BAR".to_string(), "BAZ".to_string()],
-            meta0.macros
+        assert_eq_expected!(
+            ["FOO", "BAR", "BAZ"].map(|name| Term::from(eetf::Atom::from(name))),
+            meta0.app_data.macros.as_slice()
         );
     }
 
@@ -1854,7 +2058,88 @@ foo() -> ok.
         assert_eq!(1, parsed.len());
 
         let meta0 = &parsed[0];
-        assert!(meta0.macros.is_empty());
+        assert!(meta0.app_data.macros.is_empty());
+    }
+
+    #[test]
+    fn parse_fixture_macros_with_values_and_other_metadata() {
+        let fixture = FixtureWithProjectMeta::parse(
+            r#"
+//- /src/foo.erl macros:[DEBUG, {VALUE, {ok, "text ] with, spaces"}}] app:my_app
+-module(foo).
+"#,
+        );
+        let app = &fixture.fixture[0].app_data;
+        assert_eq_expected!(AppName("my_app".into()), app.name);
+        let value = eetf::Tuple::from(vec![
+            eetf::Atom::from("ok").into(),
+            eetf::ByteList::from("text ] with, spaces").into(),
+        ]);
+        let expected_macros = vec![
+            Term::from(eetf::Atom::from("DEBUG")),
+            eetf::Tuple::from(vec![eetf::Atom::from("VALUE").into(), value.into()]).into(),
+        ];
+        assert_eq_expected!(expected_macros, app.macros);
+    }
+
+    #[test]
+    fn parse_fixture_macros_canonicalizes_strings_and_proper_lists() {
+        let fixture = FixtureWithProjectMeta::parse(
+            r#"
+//- /src/foo.erl macros:[{S,""},{E,[]},{L,[97,98]},{T,"ab"},{P,[97|"b"]},{U,"λ"},{N,[955]}]
+-module(foo).
+"#,
+        );
+        let empty_list = Term::from(eetf::List::from(vec![]));
+        let byte_list = Term::from(eetf::ByteList::from("ab"));
+        let code_point_list =
+            Term::from(eetf::List::from(vec![eetf::FixInteger::from(955).into()]));
+        let expected_macros = [
+            ("S", &empty_list),
+            ("E", &empty_list),
+            ("L", &byte_list),
+            ("T", &byte_list),
+            ("P", &byte_list),
+            ("U", &code_point_list),
+            ("N", &code_point_list),
+        ]
+        .map(|(name, value)| {
+            Term::from(eetf::Tuple::from(vec![
+                eetf::Atom::from(name).into(),
+                value.clone(),
+            ]))
+        });
+        assert_eq_expected!(
+            expected_macros,
+            fixture.fixture[0].app_data.macros.as_slice()
+        );
+    }
+
+    #[test]
+    fn parse_fixture_macros_with_large_based_integers() {
+        let fixture = FixtureWithProjectMeta::parse(
+            r#"
+//- /src/foo.erl macros:[{POS,16#1_0000_0000_0000_0000_0000_0000_0000_0000},{NEG,-16#1_0000_0000_0000_0000_0000_0000_0000_0000}]
+-module(foo).
+"#,
+        );
+        let expected_macros = [
+            ("POS", "340282366920938463463374607431768211456"),
+            ("NEG", "-340282366920938463463374607431768211456"),
+        ]
+        .map(|(name, decimal)| {
+            Term::from(eetf::Tuple::from(vec![
+                eetf::Atom::from(name).into(),
+                eetf::BigInteger {
+                    value: decimal.parse().unwrap(),
+                }
+                .into(),
+            ]))
+        });
+        assert_eq_expected!(
+            expected_macros,
+            fixture.fixture[0].app_data.macros.as_slice()
+        );
     }
 
     #[test]
