@@ -34,7 +34,7 @@ use std::ops::IndexMut;
 use std::sync::Arc;
 
 use elp_syntax::ast::LogicOp;
-use fxhash::FxHashMap;
+use fxhash::{FxHashMap, FxHashSet};
 use la_arena::Arena;
 use la_arena::ArenaMap;
 use la_arena::Idx;
@@ -487,15 +487,12 @@ fn compute_expr_scopes(
                         }
                     }
                     // Only create an export scope if there are new bindings.
-                    // Unlike add_exported_scopes (used for case/if/receive),
-                    // we carry forward the parent scope's entries so that an
-                    // enclosing case clause doesn't lose earlier bindings.
+                    // add_exported_scopes now walks each clause's whole scope
+                    // chain, so the parent scope's entries are collected from
+                    // this scope's parent; carrying them forward here too would
+                    // map a name to the same pattern twice.
                     if !new_entries.is_empty() {
-                        let parent_entries = scopes[*scope].entries.data.clone();
                         *scope = scopes.new_scope(*scope);
-                        for (name, pats) in parent_entries {
-                            scopes[*scope].entries.insert(name, pats);
-                        }
                         for (name, pats) in new_entries {
                             scopes[*scope].entries.insert(name, pats);
                         }
@@ -925,7 +922,12 @@ fn add_exported_scopes(
     current_scope_id: &mut ScopeId,
     clause_scopes: &[(ScopeId, VarTable)],
 ) -> VarTable {
-    let outer_scope_id = *current_scope_id;
+    // The outer scope and all its ancestors. A clause chain can rejoin this
+    // ancestry at a sibling, not only at `*current_scope_id` itself (a `try`
+    // evaluates its `after` block on a sibling scope), so stop the walk at any
+    // scope already visible here rather than at one exact id.
+    let outer_chain: FxHashSet<ScopeId> =
+        scopes.scope_chain(Some(*current_scope_id)).collect();
     let mut scope_info: FxHashMap<Var, Vec<PatId>> = FxHashMap::default();
     let mut ret_vt = VarTable::default();
     for (clause_scope, vt) in clause_scopes {
@@ -935,7 +937,7 @@ fn add_exported_scopes(
         // one it started from -- not just the last one.
         let clause_chain: Vec<ScopeId> = scopes
             .scope_chain(Some(*clause_scope))
-            .take_while(|scope_id| *scope_id != outer_scope_id)
+            .take_while(|scope_id| !outer_chain.contains(scope_id))
             .collect();
         for scope_id in clause_chain {
             for (name, pats) in &scopes[scope_id].entries.data {
@@ -1272,6 +1274,50 @@ mod tests {
                 ~.
             ",
             &["Y", "Z"],
+        );
+    }
+
+    #[test]
+    fn test_export_pre_nested_binding_case() {
+        // A variable bound before a nested case, in every arm, stays visible
+        // after the outer case.
+        do_check(
+            r"
+            f() ->
+                case 1 of
+                    _ -> A = 1, case 2 of _ -> ok end
+                end,
+                ~.
+            ",
+            &["A"],
+        );
+    }
+
+    #[test]
+    fn test_export_pre_nested_binding_if() {
+        // Same for `if`: a binding before a nested if, in every arm, is
+        // exported from the outer if.
+        do_check(
+            r"
+            f() ->
+                if true -> B = 1, if true -> ok end end,
+                ~.
+            ",
+            &["B"],
+        );
+    }
+
+    #[test]
+    fn test_export_pre_nested_binding_receive() {
+        // Same for `receive`: a binding before a nested case, in every arm,
+        // is exported from the receive.
+        do_check(
+            r"
+            f() ->
+                receive _ -> C = 1, case 2 of _ -> ok end end,
+                ~.
+            ",
+            &["C"],
         );
     }
 

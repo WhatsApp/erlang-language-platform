@@ -1889,6 +1889,36 @@ mod tests {
         )
     }
 
+    #[test]
+    fn test_find_local_usages_fun_param_shadow_with_try_after_case() {
+        // A `try` evaluates its `after` block on a sibling scope, so a nested
+        // `case` there must not pull the export walk up past the fun clause.
+        // The shadowing `X` fun parameter must stay separate from `main`'s `X`.
+        check_local_usages(
+            r#"main(X) ->
+               F = fun(~X) ->
+                       try ok
+                       catch _:_ -> ok
+                       after case a of _ -> ok end
+                       end,
+                       X
+                   end,
+               {F, X}."#,
+            expect![[r#"
+                [
+                    (
+                        34..35,
+                        "X",
+                    ),
+                    (
+                        211..212,
+                        "X",
+                    ),
+                ]
+            "#]],
+        )
+    }
+
     #[track_caller]
     fn check_bound_var_in_pattern(fixture: &str) {
         let (db, fixture) = TestDB::with_fixture(fixture);
