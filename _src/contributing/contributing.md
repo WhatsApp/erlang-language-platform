@@ -48,7 +48,7 @@ npm install
 npm test
 ```
 
-`npm test` compiles the extension, downloads VS Code and runs the tests in three workspaces: `end_to_end` as a Buck2 project (`--label buck2`), `codegen_test` (`--label buck2-codegen`) and a copy of `end_to_end` as a rebar3 project (`--label rebar3`). To run only one of them, or only some tests:
+`npm test` compiles the extension, downloads VS Code and runs the tests in four workspaces: `end_to_end` as a Buck2 project (`--label buck2`), `codegen_test` (`--label buck2-codegen`), a copy of `end_to_end` as a rebar3 project (`--label rebar3`) and a copy of `end_to_end` configured with the `[build_info]` section of `.elp.toml` (`--label build-info`). To run only one of them, or only some tests:
 
 ```bash
 npx vscode-test --label buck2 --grep 'Run in REPL'
