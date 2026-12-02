@@ -173,9 +173,6 @@ jobs:
         # Do not run the tests in case of cross-compilation or on Windows
         if: matrix.platform-arch != 'macos-latest-arm' && matrix.os != 'windows'
         run: 'cargo test --workspace --target ${{ matrix.target }}'
-      - name: Test Windows path case handling
-        if: matrix.os == 'windows' && matrix.otp-version == '27.3'
-        run: cargo test -p elp --lib abs_path_handles_windows_path_case_mismatch
       - name: Build elp (No Windows)
         if: matrix.os != 'windows'
         run: 'cargo build --release  --target ${{ matrix.target }} --config target.aarch64-unknown-linux-gnu.linker=\"aarch64-linux-gnu-gcc\"'

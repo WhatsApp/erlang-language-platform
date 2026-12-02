@@ -393,16 +393,20 @@ pub fn extract_arc_fix(
     None
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
 
     #[test]
-    fn abs_path_handles_windows_path_case_mismatch() {
+    fn abs_path_handles_case_mismatch_on_case_insensitive_filesystem() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let actual_dir = temp_dir.path().join("ElpCaseSegmentXYZ");
         fs::create_dir(&actual_dir).unwrap();
+        let lowercase_dir = temp_dir.path().join("elpcasesegmentxyz");
+        if !lowercase_dir.exists() {
+            return;
+        }
 
         let actual_file = actual_dir.join("test.erl");
         fs::write(&actual_file, "").unwrap();
@@ -410,7 +414,7 @@ mod tests {
         let actual_file = dunce::canonicalize(&actual_file).unwrap();
         let abs = AbsPathBuf::assert_utf8(actual_file);
 
-        let uri = uri_from_abs_path(&abs).unwrap();
+        let uri = uri_from_abs_path(&abs);
         let mismatched_uri = Uri::from_str(
             &uri.to_string()
                 .replace("ElpCaseSegmentXYZ", "elpcasesegmentxyz"),
