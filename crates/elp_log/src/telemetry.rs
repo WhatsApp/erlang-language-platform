@@ -137,8 +137,6 @@ pub fn report_elapsed_time_with_dimensions(
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
-
     use expect_test::expect;
 
     #[test]
@@ -148,7 +146,8 @@ mod tests {
         super::send(typ, data);
 
         let mut msg = super::receiver().try_recv().unwrap();
-        msg.start_time = msg.start_time.map(|_st| SystemTime::UNIX_EPOCH);
+        assert!(msg.start_time.is_some(), "send should record a start time");
+        msg.start_time = None;
         msg.start_time_string = msg
             .start_time_string
             .map(|_| "2025-09-22T11:38:41.274Z".to_string());
@@ -159,12 +158,7 @@ mod tests {
             TelemetryMessage {
                 typ: "telemetry",
                 duration_ms: None,
-                start_time: Some(
-                    SystemTime {
-                        tv_sec: 0,
-                        tv_nsec: 0,
-                    },
-                ),
+                start_time: None,
                 start_time_string: Some(
                     "2025-09-22T11:38:41.274Z",
                 ),
