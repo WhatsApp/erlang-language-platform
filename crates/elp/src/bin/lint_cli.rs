@@ -3131,6 +3131,7 @@ f() -> ok.
             decoded.hir_expanded,
             "the selected backend should round-trip"
         );
+        #[cfg(unix)]
         assert!(
             crate::daemon::lint_daemon_incompatibility(&lint)
                 .expect("Expanded should run standalone")
