@@ -47,6 +47,12 @@ stdout |    │      ^ X.
 stdout | Expression has type:   'ok'
 stdout | Context expected type: {'ok'}
 stdout |
+stdout | error: clause_not_covered (See https://fb.me/eqwalizer_errors#clause_not_covered)
+stdout |     ┌─ check/src/opaque.erl:104:1
+stdout |     │
+stdout | 104 │ test13_neg(_) -> false.
+stdout |     │ ^^^^^^^^^^^^^^^^^^^^^^ Clause is not covered by spec
+stdout |
 stdout | error: incompatible_types (See https://fb.me/eqwalizer_errors#incompatible_types)
 stdout |     ┌─ check/src/opaque.erl:107:18
 stdout |     │
@@ -140,4 +146,4 @@ stdout |     │
 stdout | 290 │ -opaque o_trans_invalid() :: invalid().
 stdout |     │ ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ o_trans_invalid/0 (transitively) references type with invalid definition: invalid/0
 stdout |
-stdout | 15 ERRORS
+stdout | 16 ERRORS

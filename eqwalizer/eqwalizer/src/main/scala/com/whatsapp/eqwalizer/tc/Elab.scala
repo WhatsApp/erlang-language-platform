@@ -50,7 +50,7 @@ final class Elab(pipelineContext: PipelineContext) {
           Set.empty,
           resTy,
           checkCoverage = true,
-          fullCoverage = singleClause || (index != f.clauses.length),
+          fullCoverage = true,
         )
       )
   }
