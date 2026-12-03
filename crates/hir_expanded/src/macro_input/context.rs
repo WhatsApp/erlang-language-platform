@@ -13,9 +13,6 @@
 
 use elp_base_db::App;
 use elp_base_db::Project;
-use elp_base_db::eetf::Atom;
-use elp_base_db::eetf::BigInteger;
-use elp_base_db::eetf::FixInteger;
 use elp_base_db::eetf::Term;
 use fxhash::FxHashMap;
 use hir::BuiltInMacro;
@@ -40,7 +37,17 @@ enum DefinitionValue {
     Configured(Term),
     ConfiguredPredefined(Term),
     UndefinedPredefined,
-    Predefined { kind: BuiltInMacroKind, value: Term },
+    Predefined {
+        kind: BuiltInMacroKind,
+        value: BuiltInMacroValue,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum BuiltInMacroValue {
+    Atom(Name),
+    Integer(u32),
+    String(String),
 }
 
 impl DefinitionValue {
@@ -130,6 +137,8 @@ pub enum MacroContextError {
     ParseTransform,
     #[error("configured macro is not an atom or a name/value pair")]
     InvalidConfiguration,
+    #[error("the selected source has no file name")]
+    UnavailableSourceName,
     #[error("cannot redefine predefined macro {name} without undefining it")]
     RedefinedPredefined { name: Name },
     #[error("configured macro {name} is already defined")]
@@ -210,29 +219,41 @@ fn file_macro_contexts_impl(
         return Err(MacroContextError::ParseTransform);
     }
     let project = app.project(db);
+    let (stem, extension) = db
+        .file(file_id)
+        .path(db)
+        .name_and_extension()
+        .ok_or(MacroContextError::UnavailableSourceName)?;
+    let source_name = extension.map_or_else(
+        || stem.to_owned(),
+        |extension| format!("{stem}.{extension}"),
+    );
     let mut values = FxHashMap::default();
     for (name, kind, value) in [
         (
+            BuiltInMacro::FILE.name(),
+            BuiltInMacroKind::Fixed(BuiltInMacro::FILE),
+            BuiltInMacroValue::String(source_name),
+        ),
+        (
             BuiltInMacro::LINE.name(),
             BuiltInMacroKind::Fixed(BuiltInMacro::LINE),
-            Term::from(FixInteger::from(1)),
+            BuiltInMacroValue::Integer(1),
         ),
         (
             BuiltInMacro::MACHINE.name(),
             BuiltInMacroKind::Fixed(BuiltInMacro::MACHINE),
-            Term::from(Atom::from(hir::known::ELP.as_str())),
+            BuiltInMacroValue::Atom(*hir::known::ELP),
         ),
         (
             MacroName::new(*hir::known::BEAM, None),
             BuiltInMacroKind::MachineFlag,
-            Term::from(Atom::from("true")),
+            BuiltInMacroValue::Atom(*hir::known::true_name),
         ),
         (
             BuiltInMacro::OTP_RELEASE.name(),
             BuiltInMacroKind::Fixed(BuiltInMacro::OTP_RELEASE),
-            Term::from(BigInteger::from(u64::from(
-                BuiltInMacro::legacy_otp_release(),
-            ))),
+            BuiltInMacroValue::Integer(BuiltInMacro::legacy_otp_release()),
         ),
     ] {
         values.insert(name, DefinitionValue::Predefined { kind, value });

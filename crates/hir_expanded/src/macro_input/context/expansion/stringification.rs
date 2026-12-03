@@ -109,7 +109,7 @@ fn triple_quoted_contents(literal: &str) -> Option<String> {
     Some(content)
 }
 
-fn quote_string(raw: &str) -> String {
+pub(super) fn quote_string(raw: &str) -> String {
     let mut quoted = String::from("\"");
     for character in raw.chars() {
         match character {

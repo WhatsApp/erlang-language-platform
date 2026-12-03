@@ -1002,3 +1002,15 @@ fn unsupported_configured_values_stop_expansion() {
 mod configured_dictionary;
 mod function_context;
 mod predefinitions;
+
+#[test]
+fn file_macro_expands_to_the_physical_basename() {
+    let source = r#"-module(main).
+f() -> {?FILE, ?'FILE'}."#;
+    let (db, _, form) = setup(source);
+    let expanded = form.expanded_form(&db).unwrap();
+    assert_eq_expected!(
+        r#"f ( ) -> { "main.erl" , "main.erl" } ."#,
+        significant(&expanded).join(" ")
+    );
+}

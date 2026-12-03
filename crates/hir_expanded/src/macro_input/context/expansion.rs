@@ -710,13 +710,9 @@ impl<'input> Engine<'input> {
                 );
                 continue;
             }
-            if [
-                BuiltInMacro::MODULE,
-                BuiltInMacro::MODULE_STRING,
-                BuiltInMacro::FILE,
-            ]
-            .iter()
-            .any(|built_in| *built_in.name().name() == name)
+            if [BuiltInMacro::MODULE, BuiltInMacro::MODULE_STRING]
+                .iter()
+                .any(|built_in| *built_in.name().name() == name)
             {
                 return Err(ExpansionError::UnsupportedBuiltin { name });
             }
@@ -786,11 +782,26 @@ impl<'input> Engine<'input> {
                     unreachable!("undefined predefinitions do not resolve")
                 }
                 DefinitionValue::Predefined { kind, value } => {
-                    let mut tokens = configured::tokens(self.db, &value, expansion)?;
-                    for token in &mut tokens {
-                        token.origin = Origin::BuiltIn { expansion, kind };
-                    }
-                    tokens
+                    let (token_kind, text) = match value {
+                        BuiltInMacroValue::Atom(name) => (
+                            SyntaxKind::ATOM,
+                            stringification::atom_spelling(name.as_str()),
+                        ),
+                        BuiltInMacroValue::Integer(value) => {
+                            (SyntaxKind::INTEGER, value.to_string())
+                        }
+                        BuiltInMacroValue::String(value) => {
+                            (SyntaxKind::STRING, stringification::quote_string(&value))
+                        }
+                    };
+                    vec![TokenData {
+                        kind: token_kind,
+                        text: SmolStr::new(text),
+                        source: None,
+                        origin: Origin::BuiltIn { expansion, kind },
+                        recursion_parent: Some(expansion),
+                        membership: MembershipId::default(),
+                    }]
                 }
                 DefinitionValue::Written(written) => {
                     let (form, input) = definition_input(self.db, written)?;
