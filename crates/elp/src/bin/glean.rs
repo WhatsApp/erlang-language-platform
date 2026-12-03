@@ -37,6 +37,7 @@ use elp_ide::elp_ide_db::elp_base_db::RootQueryDb;
 use elp_ide::elp_ide_db::elp_base_db::SourceDatabase;
 use elp_ide::elp_ide_db::elp_base_db::SourceRootId;
 use elp_ide::elp_ide_db::elp_base_db::VfsPath;
+use elp_ide::elp_ide_db::elp_base_db::slash_separated_path;
 use elp_project_model::AppType;
 use elp_project_model::DiscoverConfig;
 use elp_project_model::buck::BuckQueryConfig;
@@ -716,7 +717,7 @@ impl GleanIndexer {
                 let rel_path = path.as_path()?.strip_prefix(root)?;
                 Some((
                     GleanFileId::from(inc_file_id),
-                    rel_path.as_str().to_string(),
+                    slash_separated_path(rel_path),
                 ))
             })
             .collect();
@@ -859,10 +860,10 @@ impl GleanIndexer {
     ) -> Option<(glean::FileFact, bool)> {
         let root = project.root_dir(db);
         let file_path = path.as_path()?;
-        let file_path = file_path.strip_prefix(root)?;
+        let file_path = slash_separated_path(file_path.strip_prefix(root)?);
         // Only treat buck-out files as generated; checked-in codegen keeps its real path.
         let (src_path, is_generated) = match generated_from {
-            Some(g) if file_path.as_str().starts_with("buck-out/") => (g.redirect_path(), true),
+            Some(g) if file_path.starts_with("buck-out/") => (g.redirect_path(), true),
             _ => (file_path.as_str(), false),
         };
         Some((
