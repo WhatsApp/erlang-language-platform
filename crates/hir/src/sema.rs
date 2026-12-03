@@ -972,7 +972,9 @@ impl Semantic<'_> {
     pub fn macro_define_index(&self, project: Project) -> Arc<MacroDefineIndex> {
         let mut defines: FxHashMap<String, Vec<InFile<DefineId>>> = FxHashMap::default();
         let include_file_index = self.db.include_file_index(project);
-        for file_id in include_file_index.path_to_file_id.values() {
+        let mut file_ids: Vec<&FileId> = include_file_index.path_to_file_id.values().collect();
+        file_ids.sort();
+        for file_id in file_ids {
             let form_list = self.form_list(*file_id);
             for (define_id, define) in form_list.define_attributes() {
                 let name_arity = define.name.extended_display_name();
@@ -995,7 +997,9 @@ impl Semantic<'_> {
     pub fn record_define_index(&self, project: Project) -> Arc<RecordDefineIndex> {
         let mut defines: FxHashMap<String, Vec<InFile<RecordId>>> = FxHashMap::default();
         let include_file_index = self.db.include_file_index(project);
-        for file_id in include_file_index.path_to_file_id.values() {
+        let mut file_ids: Vec<&FileId> = include_file_index.path_to_file_id.values().collect();
+        file_ids.sort();
+        for file_id in file_ids {
             let form_list = self.form_list(*file_id);
             for (record_id, record) in form_list.records() {
                 let name = record.name.to_string();
