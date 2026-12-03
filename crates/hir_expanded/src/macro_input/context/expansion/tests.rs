@@ -790,10 +790,12 @@ fn unimplemented_contextual_capabilities_remain_explicit() {
             ..
         }
     ));
-    let (db, _, form) = setup("f() -> ?MODULE.");
+    let source = "f() -> ?MODULE.";
+    let (db, file, form) = setup(source);
     assert!(matches!(
         form.expanded_form(&db),
-        Err(ExpansionError::UnsupportedBuiltin { .. })
+        Err(ExpansionError::UndefinedMacro { name, location })
+            if name == *known::MODULE && location.file_id == file && &source[location.range] == "?MODULE"
     ));
     let (db, _, form) = setup(
         r#"-define(S(X), ??X).
@@ -1277,4 +1279,5 @@ f() -> {?NAME,?FILE}."#,
 
 mod configured_dictionary;
 mod function_context;
+mod module_context;
 mod predefinitions;

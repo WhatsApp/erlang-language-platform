@@ -74,7 +74,7 @@ f() -> ok."#,
     events.lock().unwrap().clear();
     assert!(matches!(
         InFile::new(file, map.forms().nth(2).unwrap()).expanded_form(&db),
-        Err(ExpansionError::Context(
+        Err(ExpansionError::Directive(
             MacroContextError::FileDirectiveWithoutFile
         ))
     ));

@@ -28,6 +28,7 @@ use strum::IntoEnumIterator;
 pub const BASE_URL: &str = "https://whatsapp.github.io/erlang-language-platform/docs"; // @oss-only
 
 const CODE_PROP: &str = "code";
+const EXPANDED_CODE_PREFIX: &str = "expanded:";
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, EnumIter, EnumProperty, AsRefStr)]
 #[derive(Default)]
@@ -250,6 +251,8 @@ pub enum DiagnosticCode {
 
     // Wrapper for erlang service diagnostic codes
     ErlangService(String),
+    /// An Expanded HIR diagnostic labeled with its Erlang-service counterpart.
+    ExpandedErlangService(String),
     // Wrapper for EqWAlizer diagnostic codes
     Eqwalizer(String),
     // Used for ad-hoc diagnostics via lints/codemods
@@ -347,6 +350,7 @@ impl DiagnosticCode {
     pub fn as_code(&self) -> String {
         match self {
             DiagnosticCode::ErlangService(c) => c.to_string(),
+            DiagnosticCode::ExpandedErlangService(c) => format!("{EXPANDED_CODE_PREFIX}{c}"),
             DiagnosticCode::Eqwalizer(c) => format!("eqwalizer: {c}"),
             DiagnosticCode::AdHoc(c) => format!("ad-hoc:{c}"),
             // @fb-only: DiagnosticCode::MetaOnly(c) => c.as_code(),
@@ -359,7 +363,9 @@ impl DiagnosticCode {
 
     pub fn as_label(&self) -> String {
         match self {
-            DiagnosticCode::ErlangService(c) => c.to_string(),
+            DiagnosticCode::ErlangService(c) | DiagnosticCode::ExpandedErlangService(c) => {
+                c.to_string()
+            }
             DiagnosticCode::Eqwalizer(c) => c.to_string(),
             DiagnosticCode::AdHoc(c) => format!("ad-hoc:{c}"),
             // @fb-only: DiagnosticCode::MetaOnly(c) => c.as_label(),
@@ -381,6 +387,8 @@ impl DiagnosticCode {
                     Some(DiagnosticCode::AdHoc(code))
                 } else if let Some(code) = Self::is_eqwalizer(s) {
                     Some(DiagnosticCode::Eqwalizer(code))
+                } else if let Some(code) = s.strip_prefix(EXPANDED_CODE_PREFIX) {
+                    Self::is_erlang_service(code).map(DiagnosticCode::ExpandedErlangService)
                 } else {
                     Self::is_erlang_service(s).map(DiagnosticCode::ErlangService)
                 },
@@ -390,7 +398,7 @@ impl DiagnosticCode {
     pub fn as_namespace(&self) -> Option<Namespace> {
         match self {
             DiagnosticCode::DefaultCodeForEnumIter => None,
-            DiagnosticCode::AdHoc(_) => None,
+            DiagnosticCode::AdHoc(_) | DiagnosticCode::ExpandedErlangService(_) => None,
             // @fb-only: DiagnosticCode::MetaOnly(_) => Some(Namespace::MetaOnly),
             DiagnosticCode::ErlangService(code) => Namespace::from_str(code).ok(),
             _ => Namespace::from_str(&self.as_code()).ok(),
@@ -497,6 +505,7 @@ impl DiagnosticCode {
         DiagnosticCode::codes_iter().filter(|code| match code {
             DiagnosticCode::DefaultCodeForEnumIter
             | DiagnosticCode::ErlangService(_)
+            | DiagnosticCode::ExpandedErlangService(_)
             | DiagnosticCode::Eqwalizer(_)
             | DiagnosticCode::AdHoc(_) => false,
             _ => true,
@@ -507,6 +516,9 @@ impl DiagnosticCode {
 static DIAGNOSTIC_CODE_LOOKUPS: LazyLock<FxHashMap<String, DiagnosticCode>> = LazyLock::new(|| {
     let mut res = FxHashMap::default();
     for code in DiagnosticCode::iter() {
+        if matches!(code, DiagnosticCode::ExpandedErlangService(_)) {
+            continue;
+        }
         res.insert(code.as_code(), code.clone());
         res.insert(code.as_label(), code.clone());
     }
@@ -665,6 +677,25 @@ mod tests {
     }
 
     #[test]
+    fn expanded_service_code_keeps_the_service_label() {
+        let service = DiagnosticCode::from("L1202");
+        let expanded = DiagnosticCode::from("expanded:L1202");
+        assert_eq_expected!(DiagnosticCode::ErlangService("L1202".to_owned()), service);
+        assert_eq_expected!(
+            DiagnosticCode::ExpandedErlangService("L1202".to_owned()),
+            expanded
+        );
+        assert_eq_expected!(service.as_label(), expanded.as_label());
+        assert_eq_expected!("expanded:L1202 (L1202)", expanded.as_labeled_code());
+        assert_eq_expected!(None, DiagnosticCode::maybe_from_string("expanded:"));
+
+        let serialized = toml::to_string(&Config { enabled: expanded }).unwrap();
+        assert_eq_expected!("enabled = \"expanded:L1202\"\n", serialized);
+        let deserialized: Config = toml::from_str(&serialized).unwrap();
+        assert_eq_expected!(DiagnosticCode::from("expanded:L1202"), deserialized.enabled);
+    }
+
+    #[test]
     fn from_string_eqwalizer() {
         let strings = ["eqwalizer: unknown_id"];
         let codes = strings
@@ -724,6 +755,7 @@ mod tests {
         for variant in DiagnosticCode::iter() {
             match &variant {
                 DiagnosticCode::ErlangService(_)
+                | DiagnosticCode::ExpandedErlangService(_)
                 | DiagnosticCode::Eqwalizer(_)
                 | DiagnosticCode::AdHoc(_)
                 // @fb-only: | DiagnosticCode::MetaOnly(_)

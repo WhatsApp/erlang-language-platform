@@ -97,6 +97,7 @@ impl<'db> ExpandedLinterContext<'db> {
         match result {
             Ok(value) => Some(value),
             Err(ExpansionError::Context(MacroContextError::InactiveForm)) => None,
+            Err(ExpansionError::Directive(_)) => None,
             Err(ExpansionError::UndefinedMacro { name, location })
                 if location.file_id == self.file_id =>
             {
@@ -122,12 +123,26 @@ impl<'db> ExpandedLinterContext<'db> {
                         "E1501",
                         "cannot apply -file while macro FILE is undefined".to_owned(),
                     ),
+                    DirectiveError::MalformedModule => {
+                        ("P1798", "bad module declaration".to_owned())
+                    }
+                    DirectiveError::MissingModuleBinding(name) => (
+                        "P1798",
+                        format!("cannot apply -module while macro {name} has no binding"),
+                    ),
                     DirectiveError::RedefinedPredefined(name) => {
                         ("E1513", format!("redefining predefined macro '{name}'"))
                     }
+                    DirectiveError::DuplicateModule => {
+                        ("L1202", "duplicate module attribute".to_owned())
+                    }
+                    DirectiveError::NonLiteralModule => (
+                        "P1798",
+                        "Expanded HIR requires a literal module name".to_owned(),
+                    ),
                 };
                 Diagnostic::error(
-                    DiagnosticCode::ErlangService(code.to_owned()),
+                    DiagnosticCode::ExpandedErlangService(code.to_owned()),
                     range,
                     message,
                 )
@@ -137,7 +152,7 @@ impl<'db> ExpandedLinterContext<'db> {
         uses.sort_by_key(|(_, range)| range.start());
         diagnostics.extend(uses.into_iter().map(|(name, range)| {
             Diagnostic::error(
-                DiagnosticCode::ErlangService("E1507".to_owned()),
+                DiagnosticCode::ExpandedErlangService("E1507".to_owned()),
                 range,
                 format!("undefined macro '{name}'"),
             )

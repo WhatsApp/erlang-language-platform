@@ -18,6 +18,7 @@ use hir::BuiltInMacro;
 use hir::FormId;
 use hir::InFile;
 use hir::known;
+use hir::preprocessor::is_source_predefined;
 use salsa::Database as _;
 
 use super::*;
@@ -29,6 +30,8 @@ use crate::source::SourceRangePurpose;
 pub enum ExpansionError {
     #[error(transparent)]
     Context(#[from] MacroContextError),
+    #[error(transparent)]
+    Directive(MacroContextError),
     #[error("the physical form ordinal is unavailable")]
     InvalidForm,
     #[error("source file {0:?} is unavailable")]
@@ -512,6 +515,9 @@ fn expand_form(
     } else {
         file_macro_availability_interned(db, InternedFileId::new(db, file_id))?
     };
+    if let Some(error) = context.directive_error(form_id) {
+        return Err(ExpansionError::Directive((*error).into()));
+    }
     let definitions = context
         .before_form(form_id)
         .ok_or(ExpansionError::InvalidForm)??;
@@ -714,12 +720,6 @@ impl<'input> Engine<'input> {
                 );
                 continue;
             }
-            if [BuiltInMacro::MODULE, BuiltInMacro::MODULE_STRING]
-                .iter()
-                .any(|built_in| *built_in.name().name() == name)
-            {
-                return Err(ExpansionError::UnsupportedBuiltin { name });
-            }
             let arguments = next_non_trivia_index(&tokens, name_index)
                 .filter(|&i| tokens[i].kind == SyntaxKind::ANON_LPAREN)
                 .map(|opening| scan_macro_arguments(&tokens, opening, tokens.len()));
@@ -734,7 +734,7 @@ impl<'input> Engine<'input> {
                 .and_then(|args| args.argument_ranges.len().try_into().ok());
             let written = MacroName::new(name, arity);
             let (value, consumes) = match resolve_definition(self.definitions, written) {
-                Err(MacroContextError::Unresolved { .. }) if name == *known::FILE => {
+                Err(MacroContextError::Unresolved { .. }) if is_source_predefined(name) => {
                     let (mut source, _) = self.call_source(&tokens, question, None)?;
                     let mut parent = tokens[question].origin.expansion();
                     while source.form != self.root

@@ -26,8 +26,8 @@ use hir::form_list::PPConditionResult;
 #[cfg(test)]
 use hir::known;
 use hir::preprocessor::DirectiveError;
-use hir::preprocessor::FileMacroChange;
 use hir::preprocessor::MacroEnvironment;
+use hir::preprocessor::PredefinedOverrides;
 use hir::preprocessor::PreprocessorAnalysis;
 use hir::preprocessor::PreprocessorFailure;
 use hir::preprocessor::PreprocessorMacroDefs;
@@ -83,6 +83,14 @@ struct ContextData {
 }
 
 impl ContextData {
+    fn directive_error(&self, id: FormId<ast::Form>) -> Option<&DirectiveError> {
+        let errors = self.analysis.directive_errors();
+        let index = errors
+            .binary_search_by_key(&id.index(), |(form, _)| form.index())
+            .ok()?;
+        Some(&errors[index].1)
+    }
+
     fn before_form(&self, id: FormId<ast::Form>) -> Option<Result<Definitions, MacroContextError>> {
         self.form_id_map.range(id)?;
         if let Some(failure) = self.analysis.failure_before(id) {
@@ -94,9 +102,8 @@ impl ContextData {
                 }
             }));
         }
-        let errors = self.analysis.directive_errors();
-        if let Ok(index) = errors.binary_search_by_key(&id.index(), |(form, _)| form.index()) {
-            return Some(Err(errors[index].1.into()));
+        if let Some(error) = self.directive_error(id) {
+            return Some(Err((*error).into()));
         }
         let pp_ctx = self
             .form_id_map
@@ -116,32 +123,8 @@ impl ContextData {
             .cloned()
             .unwrap_or_default();
         let external = pp_ctx.and_then(|ctx| self.macro_defs.external_bindings_for_env(ctx.env));
-        let mut values = match external {
-            Some(external) if !self.values.keys().all(|name| external.contains(name)) => Arc::new(
-                self.values
-                    .iter()
-                    .filter(|(name, _)| external.contains(name))
-                    .map(|(name, value)| (*name, value.clone()))
-                    .collect(),
-            ),
-            _ => self.values.clone(),
-        };
-        let mut hidden_written = FxHashSet::default();
-        let changes = self.analysis.file_macro_changes();
-        let previous = changes.partition_point(|(form, _)| form.index() < id.index());
-        if let Some((_, FileMacroChange::Set(source_name))) = changes[..previous].last() {
-            let key = BuiltInMacro::FILE.name();
-            hidden_written.insert(*key.name());
-            Arc::make_mut(&mut values).insert(
-                key,
-                DefinitionValue::Predefined {
-                    kind: BuiltInMacroKind::Fixed(BuiltInMacro::FILE),
-                    value: BuiltInMacroValue::String(
-                        deterministic_source_name(source_name).to_owned(),
-                    ),
-                },
-            );
-        }
+        let (values, hidden_written) =
+            before_form_values(&self.values, external, self.analysis.predefined_before(id));
         Some(Ok(Definitions {
             written,
             values,
@@ -157,6 +140,14 @@ pub enum MacroContextError {
     InvalidDirective,
     #[error("cannot apply -file while macro FILE is undefined")]
     FileDirectiveWithoutFile,
+    #[error("cannot apply -module while macro {name} has no binding")]
+    ModuleDirectiveWithoutBinding { name: Name },
+    #[error("bad module declaration")]
+    InvalidModuleDeclaration,
+    #[error("Expanded HIR requires a literal module name")]
+    NonLiteralModule,
+    #[error("duplicate module attribute")]
+    DuplicateModule,
     #[error("project context for {0:?} is unavailable")]
     MissingProjectContext(FileId),
     #[error("include resolution is not available")]
@@ -187,8 +178,14 @@ impl From<DirectiveError> for MacroContextError {
     fn from(error: DirectiveError) -> Self {
         match error {
             DirectiveError::MalformedFile => Self::InvalidDirective,
+            DirectiveError::MalformedModule => Self::InvalidModuleDeclaration,
             DirectiveError::MissingFileBinding => Self::FileDirectiveWithoutFile,
+            DirectiveError::MissingModuleBinding(name) => {
+                Self::ModuleDirectiveWithoutBinding { name }
+            }
             DirectiveError::RedefinedPredefined(name) => Self::RedefinedPredefined { name },
+            DirectiveError::NonLiteralModule => Self::NonLiteralModule,
+            DirectiveError::DuplicateModule => Self::DuplicateModule,
         }
     }
 }
@@ -205,6 +202,57 @@ pub fn macro_directive_errors(
         .iter()
         .filter_map(|(form, error)| Some((context.form_id_map.range(*form)?, *error)))
         .collect())
+}
+
+fn before_form_values(
+    base: &Arc<FxHashMap<MacroName, DefinitionValue>>,
+    external: Option<&std::collections::BTreeSet<MacroName>>,
+    overrides: Option<&PredefinedOverrides>,
+) -> (Arc<FxHashMap<MacroName, DefinitionValue>>, FxHashSet<Name>) {
+    let mut values = match external {
+        Some(external) if !base.keys().all(|name| external.contains(name)) => Arc::new(
+            base.iter()
+                .filter(|(name, _)| external.contains(name))
+                .map(|(name, value)| (*name, value.clone()))
+                .collect(),
+        ),
+        _ => base.clone(),
+    };
+    let mut hidden_written = FxHashSet::default();
+    if let Some(overrides) = overrides {
+        let candidates = [
+            (
+                BuiltInMacro::FILE,
+                overrides.file.as_deref().map(|file| {
+                    BuiltInMacroValue::String(deterministic_source_name(file).to_owned())
+                }),
+            ),
+            (
+                BuiltInMacro::MODULE,
+                overrides.module.map(BuiltInMacroValue::Atom),
+            ),
+            (
+                BuiltInMacro::MODULE_STRING,
+                overrides
+                    .module_string
+                    .map(|name| BuiltInMacroValue::String(name.as_str().to_owned())),
+            ),
+        ];
+        for (builtin, value) in candidates {
+            if let Some(value) = value {
+                let key = builtin.name();
+                hidden_written.insert(*key.name());
+                Arc::make_mut(&mut values).insert(
+                    key,
+                    DefinitionValue::Predefined {
+                        kind: BuiltInMacroKind::Fixed(builtin),
+                        value,
+                    },
+                );
+            }
+        }
+    }
+    (values, hidden_written)
 }
 
 fn resolve_definition(
@@ -287,15 +335,42 @@ fn file_macro_contexts_impl(
         return Err(MacroContextError::ParseTransform);
     }
     let project = app.project(db);
+    let values = initial_macro_values(db, fid)?;
+    let (form_list, form_id_map) = crate::file_form_list_with_source(db, file_id);
+    let environment = expanded_environment(db, file_id, &values);
+    let analysis = db.file_preprocessor_analysis(file_id, environment.clone());
+    let macro_defs = if compute_macro_defs {
+        db.file_macro_defs(file_id, environment)
+    } else {
+        Arc::default()
+    };
+    Ok(Arc::new(ContextData {
+        app,
+        project,
+        form_list,
+        form_id_map,
+        analysis,
+        macro_defs,
+        values,
+    }))
+}
+
+type MacroValues = Arc<FxHashMap<MacroName, DefinitionValue>>;
+
+fn initial_macro_values(
+    db: &dyn DefDatabase,
+    fid: InternedFileId,
+) -> Result<MacroValues, MacroContextError> {
+    let file_id = fid.file_id(db);
+    let app = db
+        .file_app(file_id)
+        .ok_or(MacroContextError::MissingProjectContext(file_id))?;
     let (stem, extension) = db
         .file(file_id)
         .path(db)
         .name_and_extension()
         .ok_or(MacroContextError::UnavailableSourceName)?;
-    let source_name = extension.map_or_else(
-        || stem.to_owned(),
-        |extension| format!("{stem}.{extension}"),
-    );
+    let source_name = extension.map_or_else(|| stem.to_owned(), |ext| format!("{stem}.{ext}"));
     let mut values = FxHashMap::default();
     for (name, kind, value) in [
         (
@@ -326,7 +401,12 @@ fn file_macro_contexts_impl(
     ] {
         values.insert(name, DefinitionValue::Predefined { kind, value });
     }
-    for built_in in [BuiltInMacro::FUNCTION_NAME, BuiltInMacro::FUNCTION_ARITY] {
+    for built_in in [
+        BuiltInMacro::FUNCTION_NAME,
+        BuiltInMacro::FUNCTION_ARITY,
+        BuiltInMacro::MODULE,
+        BuiltInMacro::MODULE_STRING,
+    ] {
         values.insert(built_in.name(), DefinitionValue::UndefinedPredefined);
     }
     let mut values = Arc::new(values);
@@ -362,23 +442,7 @@ fn file_macro_contexts_impl(
         }
         Arc::make_mut(&mut values).insert(key, value);
     }
-    let (form_list, form_id_map) = crate::file_form_list_with_source(db, file_id);
-    let environment = expanded_environment(db, file_id, &values);
-    let analysis = db.file_preprocessor_analysis(file_id, environment.clone());
-    let macro_defs = if compute_macro_defs {
-        db.file_macro_defs(file_id, environment.clone())
-    } else {
-        Arc::default()
-    };
-    Ok(Arc::new(ContextData {
-        app,
-        project,
-        form_list,
-        form_id_map,
-        analysis,
-        macro_defs,
-        values,
-    }))
+    Ok(values)
 }
 
 fn expanded_environment(
@@ -386,14 +450,25 @@ fn expanded_environment(
     file_id: FileId,
     values: &FxHashMap<MacroName, DefinitionValue>,
 ) -> Arc<MacroEnvironment> {
+    let is_reserved_module = |name: MacroName, value: &DefinitionValue| {
+        matches!(value, DefinitionValue::UndefinedPredefined)
+            && [
+                BuiltInMacro::MODULE.name(),
+                BuiltInMacro::MODULE_STRING.name(),
+            ]
+            .contains(&name)
+    };
     Arc::new(
         (*db.project_macro_environment(file_id))
             .clone()
             .for_expanded_forms()
-            .with_predefined_macros(
+            .with_predefined_macros(values.iter().filter_map(|(name, value)| {
+                (value.is_predefined() && !is_reserved_module(*name, value)).then_some(*name)
+            }))
+            .with_undefined_predefined_macros(
                 values
                     .iter()
-                    .filter_map(|(name, value)| value.is_predefined().then_some(*name)),
+                    .filter_map(|(name, value)| is_reserved_module(*name, value).then_some(*name)),
             ),
     )
 }
@@ -401,6 +476,8 @@ fn expanded_environment(
 #[cfg(test)]
 mod demand_tests;
 mod expansion;
+#[cfg(test)]
+mod module_overlay_tests;
 pub use expansion::BuiltInMacroKind;
 pub use expansion::ExpandedForm;
 pub use expansion::ExpandedProjection;

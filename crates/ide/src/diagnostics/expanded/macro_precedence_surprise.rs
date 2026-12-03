@@ -477,7 +477,9 @@ second() -> {?FILE, 4 * ?M}.
         let mut errors: Vec<_> = diagnostics
             .normal
             .iter()
-            .filter(|diagnostic| matches!(diagnostic.code, DiagnosticCode::ErlangService(_)))
+            .filter(|diagnostic| {
+                matches!(diagnostic.code, DiagnosticCode::ExpandedErlangService(_))
+            })
             .map(|diagnostic| {
                 (
                     diagnostic.range.start(),
@@ -489,9 +491,9 @@ second() -> {?FILE, 4 * ?M}.
         errors.sort_by_key(|(offset, _, _)| *offset);
         assert_eq_expected!(
             vec![
-                ("E1501".to_owned(), r#"-file("skipped.erl",1)."#),
-                ("E1507".to_owned(), "?FILE"),
-                ("E1513".to_owned(), "-define(FILE(X,Y), X)."),
+                ("expanded:E1501".to_owned(), r#"-file("skipped.erl",1)."#),
+                ("expanded:E1507".to_owned(), "?FILE"),
+                ("expanded:E1513".to_owned(), "-define(FILE(X,Y), X)."),
             ],
             errors
                 .into_iter()
@@ -505,6 +507,51 @@ second() -> {?FILE, 4 * ?M}.
                 .iter()
                 .filter(|diagnostic| diagnostic.code == DiagnosticCode::MacroPrecedenceEscape)
                 .count()
+        );
+    }
+
+    #[test]
+    fn reports_module_macro_errors_and_lints_later_forms() {
+        let (db, fixture) = ExpandedDatabase::with_fixture(
+            r#"//- /app/src/main.erl
+-define(ADD, 1 + 2).
+early() -> ?MODULE.
+-define(MODULE_STRING, wrong).
+-module(?MISSING).
+-module(recovered).
+-module(duplicate).
+-define(MODULE(X), X).
+later() -> {?MODULE, ?MODULE_STRING, 3 * ?ADD}.
+"#,
+        );
+        let file_id = fixture.files[0];
+        let (diagnostics, unavailable) = native_diagnostics_with_unavailable(
+            &db,
+            &w0039_config(),
+            &DiagnosticsTrigger::Cli,
+            file_id,
+        )
+        .unwrap();
+        assert!(unavailable.is_none());
+        let text = db.file(file_id).text(&db);
+        let mut reports: Vec<_> = diagnostics.normal.iter().collect();
+        reports.sort_by_key(|diagnostic| diagnostic.range.start());
+        assert_eq_expected!(
+            vec![
+                ("expanded:E1507".to_owned(), "?MODULE"),
+                (
+                    "expanded:E1513".to_owned(),
+                    "-define(MODULE_STRING, wrong).",
+                ),
+                ("expanded:P1798".to_owned(), "-module(?MISSING)."),
+                ("expanded:L1202".to_owned(), "-module(duplicate)."),
+                ("expanded:E1513".to_owned(), "-define(MODULE(X), X)."),
+                ("W0039".to_owned(), "?ADD"),
+            ],
+            reports
+                .into_iter()
+                .map(|diagnostic| { (diagnostic.code.as_code(), &text[diagnostic.range]) })
+                .collect::<Vec<_>>()
         );
     }
 
@@ -1584,6 +1631,30 @@ f() -> {?'FUNCTION_NAME',?FUNCTION_NAME,3 * ?M}.
 -define(M, 1 + 2).
 -file("generated/header.hrl",17).
 f() -> {?NAME, 3 * ?M}.
+"#;
+        assert_eq_expected!(vec!["?M".to_owned()], slices(source));
+        let result = diagnostics(source);
+        let fix = &result[0].fixes.as_ref().unwrap()[0];
+        assert_eq_expected!("macro_precedence_add_parens", fix.id.0);
+        let mut edited = source.to_owned();
+        fix.source_change
+            .as_ref()
+            .unwrap()
+            .source_file_edits
+            .values()
+            .next()
+            .unwrap()
+            .apply(&mut edited);
+        assert_eq_expected!(source.replace("3 * ?M", "3 * (?M)"), edited);
+        assert!(diagnostics(&edited).is_empty());
+    }
+
+    #[test]
+    fn expanded_w0039_module_context_preserves_independent_physical_fixes() {
+        let source = r#"-module(chosen).
+-define(PAIR,{?MODULE,?MODULE_STRING}).
+-define(M,1 + 2).
+f() -> {?PAIR,3 * ?M}.
 "#;
         assert_eq_expected!(vec!["?M".to_owned()], slices(source));
         let result = diagnostics(source);
