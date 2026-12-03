@@ -128,9 +128,11 @@ fn function_context_rejects_illegal_usage_and_does_not_treat_variables_as_macros
     assert!(
         matches!(
             form.expanded_form(&db),
-            Err(ExpansionError::UnsupportedBuiltin { .. })
+            Err(ExpansionError::Context(
+                MacroContextError::Unresolved { .. }
+            ))
         ),
-        "quoted names remain in the separate dictionary prerequisite"
+        "quoted names use the native undefined dictionary entry, not the variable special clause"
     );
 }
 

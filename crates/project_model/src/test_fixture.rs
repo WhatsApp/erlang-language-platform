@@ -45,7 +45,8 @@
 //!
 //! Use `macros:[TEST,{VALUE,"A + B"}]` on a file's metadata line to set
 //! external macros for its app. Bare names are flags, and `{Name, Value}`
-//! pairs provide literal Erlang values.
+//! pairs provide literal Erlang values. `{Name, Value, redefine}` sets a
+//! predefined macro explicitly.
 //!
 //! Certain diagnostics (e.g. Common Test) need to operate on the filesystem directly.
 //! The default behaviour (`scratch_buffer:false`) uses the in-memory representation of the file system.
@@ -516,12 +517,20 @@ fn fixture_macro(expr: Expr) -> Option<Term> {
     match expr {
         Expr::ExprMax(ExprMax::Tuple(tuple)) => {
             let mut items = tuple.expr();
-            let name = fixture_macro_name(items.next()?)?;
-            let value = fixture_macro_value(items.next()?)?;
-            if items.next().is_some() {
-                return None;
+            let mut elements = vec![
+                fixture_macro_name(items.next()?)?,
+                fixture_macro_value(items.next()?)?,
+            ];
+            if let Some(marker) = items.next() {
+                let marker = fixture_macro_value(marker)?;
+                if !matches!(&marker, Term::Atom(atom) if atom.name == "redefine")
+                    || items.next().is_some()
+                {
+                    return None;
+                }
+                elements.push(marker);
             }
-            Some(eetf::Tuple::from(vec![name, value]).into())
+            Some(eetf::Tuple::from(elements).into())
         }
         expr => fixture_macro_name(expr),
     }
@@ -2065,7 +2074,7 @@ foo() -> ok.
     fn parse_fixture_macros_with_values_and_other_metadata() {
         let fixture = FixtureWithProjectMeta::parse(
             r#"
-//- /src/foo.erl macros:[DEBUG, {VALUE, {ok, "text ] with, spaces"}}] app:my_app
+//- /src/foo.erl macros:[DEBUG, {VALUE, {ok, "text ] with, spaces"}}, {MACHINE, chosen, redefine}] app:my_app
 -module(foo).
 "#,
         );
@@ -2078,6 +2087,12 @@ foo() -> ok.
         let expected_macros = vec![
             Term::from(eetf::Atom::from("DEBUG")),
             eetf::Tuple::from(vec![eetf::Atom::from("VALUE").into(), value.into()]).into(),
+            eetf::Tuple::from(vec![
+                eetf::Atom::from("MACHINE").into(),
+                eetf::Atom::from("chosen").into(),
+                eetf::Atom::from("redefine").into(),
+            ])
+            .into(),
         ];
         assert_eq_expected!(expected_macros, app.macros);
     }

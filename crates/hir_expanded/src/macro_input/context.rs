@@ -25,6 +25,7 @@ use hir::MacroName;
 use hir::db::DefDatabase;
 use hir::form_list::FormIdMap;
 use hir::form_list::PPConditionResult;
+use hir::preprocessor::MacroEnvironment;
 use hir::preprocessor::PreprocessorAnalysis;
 use hir::preprocessor::PreprocessorFailure;
 use hir::preprocessor::PreprocessorMacroDefs;
@@ -37,7 +38,18 @@ enum DefinitionValue {
     Written(InFile<DefineId>),
     Flag,
     Configured(Term),
+    ConfiguredPredefined(Term),
+    UndefinedPredefined,
     Predefined { kind: BuiltInMacroKind, value: Term },
+}
+
+impl DefinitionValue {
+    fn is_predefined(&self) -> bool {
+        matches!(
+            self,
+            Self::Predefined { .. } | Self::ConfiguredPredefined(_) | Self::UndefinedPredefined
+        )
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -120,6 +132,8 @@ pub enum MacroContextError {
     InvalidConfiguration,
     #[error("cannot redefine predefined macro {name} without undefining it")]
     RedefinedPredefined { name: Name },
+    #[error("configured macro {name} is already defined")]
+    RedefinedConfigured { name: Name },
     #[error("macro {name} is unavailable in this context")]
     Unresolved { name: Name },
     #[error("macro {name} has no matching function-like arity")]
@@ -141,6 +155,9 @@ fn resolve_definition(
             .or_else(|| definitions.values.get(&key).cloned())
     };
     if let Some(value) = get(name) {
+        if matches!(value, DefinitionValue::UndefinedPredefined) {
+            return Err(MacroContextError::Unresolved { name: *name.name() });
+        }
         return Ok((value, name.arity().is_some()));
     }
     if name.arity().is_some()
@@ -152,6 +169,7 @@ fn resolve_definition(
         return Err(MacroContextError::WrongArity { name: *name.name() });
     }
     get(name.with_arity(None))
+        .filter(|value| !matches!(value, DefinitionValue::UndefinedPredefined))
         .map(|value| (value, false))
         .ok_or(MacroContextError::Unresolved { name: *name.name() })
 }
@@ -219,40 +237,44 @@ fn file_macro_contexts_impl(
     ] {
         values.insert(name, DefinitionValue::Predefined { kind, value });
     }
+    for built_in in [BuiltInMacro::FUNCTION_NAME, BuiltInMacro::FUNCTION_ARITY] {
+        values.insert(built_in.name(), DefinitionValue::UndefinedPredefined);
+    }
     let mut values = Arc::new(values);
     Arc::make_mut(&mut values).insert(
         MacroName::new(Name::from_erlang_service("ELP_ERLANG_SERVICE"), None),
         DefinitionValue::Flag,
     );
     for term in app.macros(db).iter() {
-        let (name, value) = match term {
-            Term::Atom(atom) => (&atom.name, DefinitionValue::Flag),
-            Term::Tuple(tuple) if tuple.elements.len() == 2 => {
-                let Term::Atom(name) = &tuple.elements[0] else {
-                    return Err(MacroContextError::InvalidConfiguration);
-                };
-                (
+        let (name, value, redefine) = match term {
+            Term::Atom(atom) => (&atom.name, DefinitionValue::Flag, false),
+            Term::Tuple(tuple) => match tuple.elements.as_slice() {
+                [Term::Atom(name), value] => (
                     &name.name,
-                    DefinitionValue::Configured(tuple.elements[1].clone()),
-                )
-            }
+                    DefinitionValue::Configured(value.clone()),
+                    false,
+                ),
+                [Term::Atom(name), value, Term::Atom(marker)] if marker.name == "redefine" => (
+                    &name.name,
+                    DefinitionValue::ConfiguredPredefined(value.clone()),
+                    true,
+                ),
+                _ => return Err(MacroContextError::InvalidConfiguration),
+            },
             _ => return Err(MacroContextError::InvalidConfiguration),
         };
         let key = MacroName::new(Name::from_erlang_service(name), None);
-        if matches!(values.get(&key), Some(DefinitionValue::Predefined { .. })) {
-            return Err(MacroContextError::RedefinedPredefined { name: *key.name() });
+        if !redefine && let Some(previous) = values.get(&key) {
+            return Err(if previous.is_predefined() {
+                MacroContextError::RedefinedPredefined { name: *key.name() }
+            } else {
+                MacroContextError::RedefinedConfigured { name: *key.name() }
+            });
         }
         Arc::make_mut(&mut values).insert(key, value);
     }
     let (form_list, form_id_map) = crate::file_form_list_with_source(db, file_id);
-    let environment = Arc::new(
-        (*db.project_macro_environment(file_id))
-            .clone()
-            .for_expanded_forms()
-            .with_predefined_macros(values.iter().filter_map(|(name, value)| {
-                matches!(value, DefinitionValue::Predefined { .. }).then_some(*name)
-            })),
-    );
+    let environment = expanded_environment(db, file_id, &values);
     let analysis = db.file_preprocessor_analysis(file_id, environment.clone());
     let macro_defs = if compute_macro_defs {
         db.file_macro_defs(file_id, environment)
@@ -268,6 +290,23 @@ fn file_macro_contexts_impl(
         macro_defs,
         values,
     }))
+}
+
+fn expanded_environment(
+    db: &dyn DefDatabase,
+    file_id: FileId,
+    values: &FxHashMap<MacroName, DefinitionValue>,
+) -> Arc<MacroEnvironment> {
+    Arc::new(
+        (*db.project_macro_environment(file_id))
+            .clone()
+            .for_expanded_forms()
+            .with_predefined_macros(
+                values
+                    .iter()
+                    .filter_map(|(name, value)| value.is_predefined().then_some(*name)),
+            ),
+    )
 }
 
 #[cfg(test)]

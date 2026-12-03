@@ -671,6 +671,11 @@ impl<'input> Engine<'input> {
         {
             self.db.unwind_if_revision_cancelled();
             let name = Name::resolve(tokens[name_index].text());
+            // Keep this dispatch in sync with expand_macros/2 in
+            // erlang_service/src/elp_epp.erl. Its FUNCTION_NAME, FUNCTION_ARITY
+            // and LINE clauses apply only to `var` tokens. The scanner emits
+            // `atom` tokens for quoted names, so those use the macro dictionary.
+            // See scan_variable/5 and scan_qatom/5 in erlang_service/src/elp_scan.erl.
             if function::kind(&tokens[name_index]).is_some() {
                 scan = name_index + 1;
                 continue;
@@ -709,8 +714,6 @@ impl<'input> Engine<'input> {
                 BuiltInMacro::MODULE,
                 BuiltInMacro::MODULE_STRING,
                 BuiltInMacro::FILE,
-                BuiltInMacro::FUNCTION_NAME,
-                BuiltInMacro::FUNCTION_ARITY,
             ]
             .iter()
             .any(|built_in| *built_in.name().name() == name)
@@ -775,8 +778,12 @@ impl<'input> Engine<'input> {
                     recursion_parent: Some(expansion),
                     membership: MembershipId::default(),
                 }],
-                DefinitionValue::Configured(value) => {
+                DefinitionValue::Configured(value)
+                | DefinitionValue::ConfiguredPredefined(value) => {
                     configured::tokens(self.db, &value, expansion)?
+                }
+                DefinitionValue::UndefinedPredefined => {
+                    unreachable!("undefined predefinitions do not resolve")
                 }
                 DefinitionValue::Predefined { kind, value } => {
                     let mut tokens = configured::tokens(self.db, &value, expansion)?;

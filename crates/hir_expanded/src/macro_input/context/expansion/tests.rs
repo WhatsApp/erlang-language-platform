@@ -999,5 +999,6 @@ fn unsupported_configured_values_stop_expansion() {
     }
 }
 
+mod configured_dictionary;
 mod function_context;
 mod predefinitions;

@@ -1492,4 +1492,29 @@ f() -> {?VALUE, 3 * ?M}.
         db.file(file).set_text(&mut db).to(Arc::from(edited));
         assert!(fixture_diagnostics(&db, file).is_empty());
     }
+
+    #[test]
+    fn expanded_w0039_configured_dictionary_keeps_independent_physical_fixes() {
+        use elp_ide_db::elp_base_db::SourceDatabase;
+        use elp_ide_db::elp_base_db::salsa::Setter;
+
+        let fixture = r#"//- /src/main.erl macros:[{FUNCTION_NAME,configured,redefine}]
+-module(main).
+-define(M, 1 + 2).
+f() -> {?'FUNCTION_NAME',?FUNCTION_NAME,3 * ?M}.
+"#;
+        let (mut db, file) = ExpandedDatabase::with_single_file(fixture);
+        let source = db.file(file).text(&db);
+        let diagnostics = fixture_diagnostics(&db, file);
+        assert_eq_expected!(1, diagnostics.len());
+        let diagnostic = &diagnostics[0];
+        assert_eq_expected!("?M", &source[diagnostic.range]);
+        let fix = &diagnostic.fixes.as_ref().unwrap()[0];
+        assert_eq_expected!("macro_precedence_add_parens", fix.id.0);
+        let mut edited = source.to_string();
+        fix.source_change.as_ref().unwrap().source_file_edits[&file].apply(&mut edited);
+        assert_eq_expected!(source.replace("3 * ?M", "3 * (?M)"), edited);
+        db.file(file).set_text(&mut db).to(Arc::from(edited));
+        assert!(fixture_diagnostics(&db, file).is_empty());
+    }
 }
