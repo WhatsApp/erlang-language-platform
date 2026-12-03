@@ -30,6 +30,7 @@ use elp_project_model::rebar::RebarProject;
 use elp_project_model::test_fixture::DiagnosticsEnabled;
 use elp_project_model::test_fixture::FixtureWithProjectMeta;
 use elp_project_model::test_fixture::RangeOrOffset;
+use elp_project_model::test_fixture::fixture_abs_path;
 use elp_syntax::TextRange;
 use fxhash::FxHashMap;
 use paths::AbsPathBuf;
@@ -215,7 +216,7 @@ impl Fixture {
                     .or_default()
                     .extend(entry.distributed_deps.iter().cloned());
             }
-            let abs_entry_path = AbsPathBuf::assert(entry.path.clone().into());
+            let abs_entry_path = fixture_abs_path(&entry.path);
             app_file_paths
                 .entry(app_name.clone())
                 .or_default()
@@ -229,7 +230,7 @@ impl Fixture {
 
             app_map.combine(entry.app_data);
 
-            let path = VfsPath::new_real_path(entry.path);
+            let path = VfsPath::from(abs_entry_path);
             let file_id = add_file(db, &file_map, path.clone(), Arc::from(entry.text));
             if let Some(range) = entry.marker_pos {
                 assert!(file_position.is_none());
@@ -281,10 +282,10 @@ impl Fixture {
 
         let otp = otp.unwrap_or_else(|| Otp {
             // We only care about the otp lib_dir for the tests
-            lib_dir: AbsPathBuf::assert("/".into()),
+            lib_dir: fixture_abs_path("/"),
         });
 
-        let root = AbsPathBuf::assert("/".into());
+        let root = fixture_abs_path("/");
         let mut apps: Vec<ProjectAppData> = app_map.all_apps().cloned().collect();
         let mut project_buck_index = None;
 
@@ -579,6 +580,7 @@ impl SourceRootMap {
 mod tests {
     use elp_project_model::AppName;
     use elp_project_model::AppType;
+    use elp_project_model::test_fixture::fixture_abs_path;
     use paths::AbsPathBuf;
 
     use super::Fixture;
@@ -596,9 +598,7 @@ mod tests {
     }
 
     fn dirs(dirs: &[&str]) -> Vec<AbsPathBuf> {
-        dirs.iter()
-            .map(|dir| AbsPathBuf::assert(dir.into()))
-            .collect()
+        dirs.iter().map(|dir| fixture_abs_path(dir)).collect()
     }
 
     #[test]
