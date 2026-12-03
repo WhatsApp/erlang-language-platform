@@ -1063,6 +1063,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn large_crlf_request_is_reassembled() {
+        static CONNECTION: LazyLock<Connection> = LazyLock::new(|| Connection::start().unwrap());
+        let line = format!("%{}\r\n", "x".repeat(1_022));
+        let mut source = String::from("-module(large_request).\r\n");
+        source.push_str(&line.repeat(2_048));
+        let response = CONNECTION.request_parse(
+            ParseRequest {
+                options: vec![],
+                file_id: FileId::from_raw(0),
+                path: "large_request.erl".into(),
+                format: Format::Text,
+                file_text: source.into(),
+            },
+            || (),
+            &|_, _, _| None,
+        );
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert!(
+            !response.ast.is_empty(),
+            "large request should produce an AST"
+        );
+    }
+
+    #[test]
     fn write_escaped_leaves_no_carriage_return() {
         let mut out = Vec::new();
         write_escaped(&mut out, b"a\r\nb\x10c").unwrap();
