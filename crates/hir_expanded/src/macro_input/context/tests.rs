@@ -247,7 +247,7 @@ fn equal_incoming_include_environments_reuse_header_analysis() {
     let environment = expanded_environment(&db, file, &context.values);
     assert!(Arc::ptr_eq(
         &context.analysis,
-        &db.file_preprocessor_analysis(file, environment)
+        &expanded_preprocessor_analysis(&db, InternedFileId::new(&db, file), environment)
     ));
     let mut included = context.form_list.includes();
     let (first, _) = included.next().unwrap();
@@ -255,8 +255,16 @@ fn equal_incoming_include_environments_reuse_header_analysis() {
     let first = context.analysis.include_env(first).unwrap();
     let second = context.analysis.include_env(second).unwrap();
     assert!(Arc::ptr_eq(
-        &db.file_preprocessor_analysis(fixture.files[1], first.clone()),
-        &db.file_preprocessor_analysis(fixture.files[1], second.clone())
+        &expanded_preprocessor_analysis(
+            &db,
+            InternedFileId::new(&db, fixture.files[1]),
+            first.clone(),
+        ),
+        &expanded_preprocessor_analysis(
+            &db,
+            InternedFileId::new(&db, fixture.files[1]),
+            second.clone(),
+        )
     ));
 }
 

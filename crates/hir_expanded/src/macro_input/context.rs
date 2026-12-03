@@ -20,17 +20,22 @@ use hir::BuiltInMacro;
 use hir::FormList;
 use hir::InFile;
 use hir::MacroName;
+use hir::condition_expr::ConditionDiagnostic;
 use hir::db::DefDatabase;
 use hir::form_list::FormIdMap;
 use hir::form_list::PPConditionResult;
 #[cfg(test)]
 use hir::known;
+use hir::preprocessor::ConditionExpansion;
 use hir::preprocessor::DirectiveError;
 use hir::preprocessor::MacroEnvironment;
 use hir::preprocessor::PredefinedOverrides;
 use hir::preprocessor::PreprocessorAnalysis;
 use hir::preprocessor::PreprocessorFailure;
 use hir::preprocessor::PreprocessorMacroDefs;
+use hir::preprocessor::PreprocessorState;
+use hir::preprocessor::analyze_with_condition_expansion;
+use hir::preprocessor::macro_defs_with_condition_expansion;
 use thiserror::Error;
 
 use super::*;
@@ -69,6 +74,23 @@ struct Definitions {
     written: Arc<FxHashMap<MacroName, InFile<DefineId>>>,
     values: Arc<FxHashMap<MacroName, DefinitionValue>>,
     hidden_written: Arc<FxHashSet<Name>>,
+}
+
+#[derive(Clone, Copy)]
+struct DefinitionScope<'a> {
+    written: &'a FxHashMap<MacroName, InFile<DefineId>>,
+    values: &'a FxHashMap<MacroName, DefinitionValue>,
+    hidden_written: &'a FxHashSet<Name>,
+}
+
+impl<'a> From<&'a Definitions> for DefinitionScope<'a> {
+    fn from(definitions: &'a Definitions) -> Self {
+        Self {
+            written: &definitions.written,
+            values: &definitions.values,
+            hidden_written: &definitions.hidden_written,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -255,10 +277,11 @@ fn before_form_values(
     (values, hidden_written)
 }
 
-fn resolve_definition(
-    definitions: &Definitions,
+fn resolve_definition<'a>(
+    definitions: impl Into<DefinitionScope<'a>>,
     name: MacroName,
 ) -> Result<(DefinitionValue, bool), MacroContextError> {
+    let definitions = definitions.into();
     let get = |key| {
         definitions.values.get(&key).cloned().or_else(|| {
             if definitions.hidden_written.contains(key.name()) {
@@ -338,9 +361,9 @@ fn file_macro_contexts_impl(
     let values = initial_macro_values(db, fid)?;
     let (form_list, form_id_map) = crate::file_form_list_with_source(db, file_id);
     let environment = expanded_environment(db, file_id, &values);
-    let analysis = db.file_preprocessor_analysis(file_id, environment.clone());
+    let analysis = expanded_preprocessor_analysis(db, fid, environment.clone());
     let macro_defs = if compute_macro_defs {
-        db.file_macro_defs(file_id, environment)
+        expanded_macro_defs(db, fid, environment)
     } else {
         Arc::default()
     };
@@ -461,11 +484,75 @@ fn initial_macro_values(
     Ok(values)
 }
 
+struct ExpandedConditions<'db>(&'db dyn DefDatabase);
+
+impl ConditionExpansion for ExpandedConditions<'_> {
+    fn expand(
+        &self,
+        form: InFile<FormId<ast::Form>>,
+        expr: &ast::Expr,
+        state: &PreprocessorState,
+    ) -> Result<ast::Expr, ConditionDiagnostic> {
+        expansion::expand_condition(self.0, form, expr, state)
+            .map_err(|error| ConditionDiagnostic::new(error.to_string()))
+    }
+
+    fn analyze_include(
+        &self,
+        file_id: FileId,
+        env: Arc<MacroEnvironment>,
+    ) -> Arc<PreprocessorAnalysis> {
+        expanded_preprocessor_analysis(self.0, InternedFileId::new(self.0, file_id), env)
+    }
+}
+
+#[salsa::tracked(returns(clone), cycle_result = recover_preprocessor_cycle)]
+fn expanded_preprocessor_analysis(
+    db: &dyn DefDatabase,
+    fid: InternedFileId,
+    env: Arc<MacroEnvironment>,
+) -> Arc<PreprocessorAnalysis> {
+    analyze_with_condition_expansion(db, fid.file_id(db), &env, &ExpandedConditions(db))
+}
+
+fn recover_preprocessor_cycle(
+    _db: &dyn DefDatabase,
+    _id: salsa::Id,
+    _fid: InternedFileId,
+    _env: Arc<MacroEnvironment>,
+) -> Arc<PreprocessorAnalysis> {
+    // No final state: the caller treats a cyclic include as unavailable.
+    Arc::new(PreprocessorAnalysis::new())
+}
+
+#[salsa::tracked(returns(clone))]
+fn expanded_macro_defs(
+    db: &dyn DefDatabase,
+    fid: InternedFileId,
+    env: Arc<MacroEnvironment>,
+) -> Arc<PreprocessorMacroDefs> {
+    macro_defs_with_condition_expansion(db, fid.file_id(db), &env, &ExpandedConditions(db))
+}
+
 fn expanded_environment(
     db: &dyn DefDatabase,
     file_id: FileId,
     values: &FxHashMap<MacroName, DefinitionValue>,
 ) -> Arc<MacroEnvironment> {
+    let module = match values.get(&BuiltInMacro::MODULE.name()) {
+        Some(DefinitionValue::Predefined {
+            value: BuiltInMacroValue::Atom(name),
+            ..
+        }) => Some(*name),
+        _ => None,
+    };
+    let module_string = match values.get(&BuiltInMacro::MODULE_STRING.name()) {
+        Some(DefinitionValue::Predefined {
+            value: BuiltInMacroValue::String(name),
+            ..
+        }) => Some(Name::from_erlang_service(name)),
+        _ => None,
+    };
     let is_reserved_module = |name: MacroName, value: &DefinitionValue| {
         matches!(value, DefinitionValue::UndefinedPredefined)
             && [
@@ -478,6 +565,7 @@ fn expanded_environment(
         (*db.project_macro_environment(file_id))
             .clone()
             .for_expanded_forms()
+            .with_initial_module_macros(module, module_string)
             .with_predefined_macros(values.iter().filter_map(|(name, value)| {
                 (value.is_predefined() && !is_reserved_module(*name, value)).then_some(*name)
             }))

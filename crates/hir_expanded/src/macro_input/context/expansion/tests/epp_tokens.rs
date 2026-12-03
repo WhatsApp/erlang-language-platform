@@ -102,6 +102,7 @@ fn selected_forms(mut scan: Vec<EppScanItem>) -> Vec<Vec<EppToken>> {
     forms
 }
 
+// Use the same EPP connection and include resolver for both inputs.
 fn compare_last_form(fixture: &str) -> Vec<Vec<EppToken>> {
     let (db, fixture) = Database::with_fixture(fixture);
     let file = fixture.files[0];
@@ -217,6 +218,33 @@ fn live_epp_matches_standalone_header_module_macros() {
 }
 
 #[test]
+fn live_epp_matches_standalone_header_module_conditions() {
+    let native = compare_last_form(
+        r#"
+        //- /app/include/defs.hrl
+        -if(?MODULE =:= 'ELP_HEADER' andalso ?MODULE_STRING =:= "ELP_HEADER").
+        -define(CHOSEN, header_placeholder).
+        -else.
+        -define(CHOSEN, wrong_module).
+        -endif.
+        -undef(MODULE).
+        -define(MODULE, redefined).
+        -if(?MODULE =:= redefined).
+        -define(AFTER_UNDEF, written_module).
+        -endif.
+        f() -> {?CHOSEN, ?AFTER_UNDEF}.
+        "#,
+    );
+    for atom in ["header_placeholder", "written_module"] {
+        assert!(
+            native[0]
+                .iter()
+                .any(|token| { token.symbol == Some(EppTokenSymbol::Atom(atom.into())) })
+        );
+    }
+}
+
+#[test]
 fn live_epp_matches_line_and_explicit_predefinition_overrides() {
     for source in [
         "f() -> {?'LINE',?LINE}.",
@@ -252,6 +280,105 @@ fn live_epp_uses_nested_includes_and_configured_macros() {
             .iter()
             .any(|token| { token.symbol == Some(EppTokenSymbol::Integer("17".into())) })
     );
+}
+
+#[test]
+fn live_epp_matches_written_macro_precedence_in_if_and_elif() {
+    let native = compare_last_form(
+        r#"
+        //- /app/src/main.erl
+        -module(main).
+        -define(ADD, 1 + 2).
+        -define(TWICE(X), X * 2).
+        -if(?ADD * 3 =:= 9).
+        -define(CHOSEN, wrong_grouping).
+        -elif(?TWICE(?ADD) =:= 5).
+        -define(CHOSEN, token_precedence).
+        -else.
+        -define(CHOSEN, wrong_else).
+        -endif.
+        f() -> ?CHOSEN.
+        "#,
+    );
+    assert!(
+        native[0]
+            .iter()
+            .any(|token| { token.symbol == Some(EppTokenSymbol::Atom("token_precedence".into())) })
+    );
+}
+
+#[test]
+fn live_epp_matches_written_conditions_at_the_include_site() {
+    let native = compare_last_form(
+        r#"
+        //- /app/src/main.erl
+        -module(main).
+        -define(LEVEL, 1 + 2).
+        -include("selection.hrl").
+        -undef(LEVEL).
+        -define(LEVEL, 0).
+        -if(?LEVEL =:= 0).
+        -define(AFTER_INCLUDE, current_binding).
+        -endif.
+        f() -> {?FROM_HEADER, ?AFTER_INCLUDE}.
+        //- /app/src/selection.hrl
+        -if(?LEVEL * 3 =:= 7 andalso ?MODULE =:= main).
+        -define(FROM_HEADER, token_precedence).
+        -else.
+        -define(FROM_HEADER, wrong_grouping).
+        -endif.
+        "#,
+    );
+    for atom in ["token_precedence", "current_binding"] {
+        assert!(
+            native[0]
+                .iter()
+                .any(|token| { token.symbol == Some(EppTokenSymbol::Atom(atom.into())) })
+        );
+    }
+}
+
+#[test]
+fn invalid_written_conditions_do_not_select_a_branch() {
+    for (definitions, condition) in [
+        ("-define(LOOP, ?LOOP).", "?LOOP"),
+        ("-define(BAD, true, false).", "?BAD"),
+        ("", "?MISSING"),
+    ] {
+        let fixture = format!(
+            "//- /app/src/main.erl\n-module(main).\n{definitions}\n-if({condition}).\nf() -> yes.\n-else.\nf() -> no.\n-endif.\ng() -> ok."
+        );
+        let (db, fixture) = Database::with_fixture(&fixture);
+        let file = fixture.files[0];
+        let native = Connection::start()
+            .expect("start EPP oracle")
+            .request_epp_scan(
+                EppScanRequest {
+                    options: vec![],
+                    file_id: file,
+                    path: "/app/src/main.erl".into(),
+                    file_text: db.file(file).text(&db).clone(),
+                },
+                || db.unwind_if_revision_cancelled(),
+                &|current, kind, path| resolve_include(&db, file, current, kind, path),
+            )
+            .unwrap();
+        assert!(
+            native
+                .iter()
+                .any(|item| matches!(item, EppScanItem::Error(_))),
+            "native EPP must report {condition}: {native:?}"
+        );
+        assert!(
+            matches!(
+                last_form(&db, file).expanded_form(&db),
+                Err(ExpansionError::Context(
+                    MacroContextError::ConditionalSelection
+                ))
+            ),
+            "Expanded must not treat {condition} as false or continue with an incomplete environment"
+        );
+    }
 }
 
 #[test]

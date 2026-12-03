@@ -83,6 +83,17 @@ impl MacroEnvironment {
         self
     }
 
+    /// Seed the module macro values before processing any directives.
+    pub fn with_initial_module_macros(
+        mut self,
+        module: Option<Name>,
+        module_string: Option<Name>,
+    ) -> Self {
+        self.inherited_overrides.module = module;
+        self.inherited_overrides.module_string = module_string;
+        self
+    }
+
     pub fn with_predefined_macros(mut self, macros: impl IntoIterator<Item = MacroName>) -> Self {
         self.predefined_macros.extend(macros);
         self.externally_defined
@@ -344,6 +355,15 @@ impl PreprocessorState {
     fn restore_predefined(&mut self, key: MacroName) {
         self.defined_macros.insert(key);
         self.external_bindings.insert(key);
+    }
+
+    /// Whether a predefined binding is still visible at this directive.
+    pub fn has_external_binding(&self, name: &MacroName) -> bool {
+        self.external_bindings.contains(name)
+    }
+
+    pub fn predefined_overrides(&self) -> &PredefinedOverrides {
+        &self.overrides
     }
 
     pub fn define_attr_macros(&self) -> &FxHashMap<MacroName, InFile<DefineId>> {
@@ -611,7 +631,7 @@ pub fn file_preprocessor_analysis_with_diagnostics_inner(
 ) -> (Arc<PreprocessorAnalysis>, Arc<ConditionDiagnosticsMap>) {
     let file_id = fid.file_id(db);
     let (analysis, _macro_defs, diagnostics_map) =
-        file_preprocessor_analysis_impl(db, file_id, &env, false);
+        file_preprocessor_analysis_impl(db, file_id, &env, false, None);
     (Arc::new(analysis), Arc::new(diagnostics_map))
 }
 
@@ -676,21 +696,79 @@ pub fn file_macro_defs_inner(
 ) -> Arc<PreprocessorMacroDefs> {
     let file_id = fid.file_id(db);
     let (_analysis, macro_defs, _diagnostics) =
-        file_preprocessor_analysis_impl(db, file_id, &env, true);
+        file_preprocessor_analysis_impl(db, file_id, &env, true, None);
     Arc::new(macro_defs)
 }
 
-/// Core implementation of preprocessor analysis, shared between the
-/// `file_preprocessor_analysis*` and `file_macro_defs` queries.
-///
-/// When `compute_macro_defs` is false, skips the expensive per-env and
-/// per-condition macro snapshot work (the `file_preprocessor_analysis*` path).
-/// When true, populates `PreprocessorMacroDefs` (the `file_macro_defs` path).
+/// Backend-specific token expansion over the bindings available at the directive.
+/// Implementations must not look up the preprocessing result for the same file.
+pub trait ConditionExpansion {
+    fn expand(
+        &self,
+        form: InFile<FormId<ast::Form>>,
+        expr: &ast::Expr,
+        state: &PreprocessorState,
+    ) -> Result<ast::Expr, ConditionDiagnostic>;
+
+    /// An included file must use the same backend's preprocessing query.
+    fn analyze_include(
+        &self,
+        file_id: FileId,
+        env: Arc<MacroEnvironment>,
+    ) -> Arc<PreprocessorAnalysis>;
+}
+
+/// Compute activity and outgoing include bindings with the supplied token expander.
+pub fn analyze_with_condition_expansion(
+    db: &dyn DefDatabase,
+    file_id: FileId,
+    env: &MacroEnvironment,
+    expansion: &dyn ConditionExpansion,
+) -> Arc<PreprocessorAnalysis> {
+    let (analysis, _, _) =
+        file_preprocessor_analysis_impl(db, file_id, env, false, Some(expansion));
+    Arc::new(analysis)
+}
+
+/// Capture before-form bindings using the same activity rules as the analysis pass.
+pub fn macro_defs_with_condition_expansion(
+    db: &dyn DefDatabase,
+    file_id: FileId,
+    env: &MacroEnvironment,
+    expansion: &dyn ConditionExpansion,
+) -> Arc<PreprocessorMacroDefs> {
+    let (_, macro_defs, _) =
+        file_preprocessor_analysis_impl(db, file_id, env, true, Some(expansion));
+    Arc::new(macro_defs)
+}
+
+/// Reparse a condition after token expansion. Reject extra forms and recovery
+/// nodes; neither a partial parse nor an unexpanded macro is a valid condition.
+pub fn parse_expanded_condition(text: &str) -> Option<ast::Expr> {
+    let parse = ast::SourceFile::parse_text(&format!("-if({text})."));
+    if !parse.errors().is_empty() {
+        return None;
+    }
+    let tree = parse.tree();
+    let mut forms = tree.forms();
+    let ast::Form::PreprocessorDirective(ast::PreprocessorDirective::PpIf(form)) = forms.next()?
+    else {
+        return None;
+    };
+    if forms.next().is_some() {
+        return None;
+    }
+    form.cond()
+}
+
+/// Shared preprocessing walk. Keep macro snapshots optional: computing activity
+/// alone must not clone the bindings at every directive.
 fn file_preprocessor_analysis_impl(
     db: &dyn DefDatabase,
     file_id: FileId,
     env: &MacroEnvironment,
     compute_macro_defs: bool,
+    expansion: Option<&dyn ConditionExpansion>,
 ) -> (
     PreprocessorAnalysis,
     PreprocessorMacroDefs,
@@ -765,7 +843,9 @@ fn file_preprocessor_analysis_impl(
                         state.enter_elif(&ConditionExpr::LiteralBool(false));
                         ProcessedCondition::default()
                     }
-                    _ => process_pp_condition(db, file_id, &form_list, cond_id, &mut state),
+                    _ => process_pp_condition(
+                        db, file_id, &form_list, cond_id, &mut state, expansion,
+                    ),
                 };
 
                 // Snapshot macro defs for -if/-elif conditions so that
@@ -821,6 +901,7 @@ fn file_preprocessor_analysis_impl(
                     &mut state,
                     env,
                     &mut analysis.include_envs,
+                    expansion,
                 );
                 record_predefined_change(&mut analysis, form, &previous, &state);
                 match failure {
@@ -967,6 +1048,7 @@ pub(crate) fn process_pp_condition(
     form_list: &crate::form_list::FormList,
     cond_id: crate::PPConditionId,
     state: &mut PreprocessorState,
+    expansion: Option<&dyn ConditionExpansion>,
 ) -> ProcessedCondition {
     use crate::form_list::PPCondition;
 
@@ -979,14 +1061,45 @@ pub(crate) fn process_pp_condition(
     let lower_if_or_elif = |state: &mut PreprocessorState,
                             expr_ast: &ast::Expr|
      -> (ConditionLowerResult, BTreeSet<Name>) {
-        lower_condition_expr(
-            db,
-            file_id,
-            cond_id,
+        let Some(expansion) = expansion else {
+            return lower_condition_expr(
+                db,
+                file_id,
+                cond_id,
+                expr_ast,
+                state.module_name().cloned(),
+                Some(&state.define_attr_macros),
+            );
+        };
+        let macro_names = expr_ast
+            .syntax()
+            .descendants()
+            .filter_map(ast::MacroCallExpr::cast)
+            .filter_map(|call| call.name())
+            .map(|name| name.as_name())
+            .collect();
+        let result = match expansion.expand(
+            InFile::new(file_id, form_list[cond_id].form_id()),
             expr_ast,
-            state.module_name().cloned(),
-            Some(&state.define_attr_macros),
-        )
+            state,
+        ) {
+            Ok(expr) => {
+                lower_condition_expr(
+                    db,
+                    file_id,
+                    cond_id,
+                    &expr,
+                    None,
+                    Some(&FxHashMap::default()),
+                )
+                .0
+            }
+            Err(error) => ConditionLowerResult {
+                expr: ConditionExpr::Invalid,
+                diagnostics: vec![error],
+            },
+        };
+        (result, macro_names)
     };
 
     match &form_list[cond_id] {
@@ -1104,6 +1217,7 @@ fn process_pp_directive(
     state: &mut PreprocessorState,
     env: &MacroEnvironment,
     include_envs: &mut FxHashMap<IncludeAttributeId, Arc<MacroEnvironment>>,
+    expansion: Option<&dyn ConditionExpansion>,
 ) -> Option<PreprocessorFailure> {
     use crate::form_list::PPDirective;
 
@@ -1165,8 +1279,10 @@ fn process_pp_directive(
                     include_envs.insert(*include_id, Arc::clone(&include_env));
 
                     // Recursively analyze the included file
-                    let include_analysis =
-                        db.file_preprocessor_analysis(included_file_id, include_env);
+                    let include_analysis = match expansion {
+                        Some(expansion) => expansion.analyze_include(included_file_id, include_env),
+                        None => db.file_preprocessor_analysis(included_file_id, include_env),
+                    };
 
                     // Merge the final state from the included file
                     if env.expanded_forms {

@@ -19,6 +19,7 @@ use hir::FormId;
 use hir::InFile;
 use hir::known;
 use hir::preprocessor::is_source_predefined;
+use hir::preprocessor::parse_expanded_condition;
 use salsa::Database as _;
 
 use super::*;
@@ -551,11 +552,8 @@ fn expand_form(
         });
     }
     let input = form_macro_input(db, file_id, form_id).ok_or(ExpansionError::InvalidForm)?;
-    let mut engine = Engine::new(db, &definitions, &input, in_file);
-    let direct = engine.direct_tokens(&input.tokens);
-    let expanded = engine.expand(direct, false)?;
-    let expanded = engine.expand_function_context(expanded)?;
-    let tokens = separate_tokens(expanded);
+    let mut engine = Engine::new(db, (&definitions).into(), &input, in_file);
+    let tokens = engine.expand_form()?;
     let expansions = engine.expansions;
     let memberships = engine.memberships;
     Ok(ExpansionData {
@@ -596,9 +594,86 @@ fn definition_input(
     Ok((definition.with_value(form), input))
 }
 
+/// Expand just the condition's tokens over the bindings already accumulated by
+/// the preprocessor. The enclosing form supplies physical call-site identity.
+pub(super) fn expand_condition(
+    db: &dyn DefDatabase,
+    form: InFile<FormId<ast::Form>>,
+    expr: &ast::Expr,
+    state: &PreprocessorState,
+) -> Result<ast::Expr, ExpansionError> {
+    if !expr.syntax().descendants_with_tokens().any(|element| {
+        element
+            .into_token()
+            .is_some_and(|token| token.kind() == SyntaxKind::ANON_QMARK)
+    }) {
+        return Ok(expr.clone());
+    }
+    let input =
+        form_macro_input(db, form.file_id, form.value).ok_or(ExpansionError::InvalidForm)?;
+    let (.., map) = crate::file_form_list_with_source(db, form.file_id);
+    let start = map
+        .range(form.value)
+        .ok_or(ExpansionError::InvalidForm)?
+        .start();
+    let range = relative(expr.syntax().text_range(), start);
+    let first = input
+        .tokens
+        .partition_point(|token| token.range.end() <= range.start());
+    let last = input
+        .tokens
+        .partition_point(|token| token.range.start() < range.end());
+
+    let overrides = state.predefined_overrides();
+    let mut values = FxHashMap::default();
+    let mut hidden_written = FxHashSet::default();
+    for (builtin, value) in [
+        (
+            BuiltInMacro::MODULE,
+            overrides.module.map(BuiltInMacroValue::Atom),
+        ),
+        (
+            BuiltInMacro::MODULE_STRING,
+            overrides
+                .module_string
+                .map(|name| BuiltInMacroValue::String(name.as_str().to_owned())),
+        ),
+    ] {
+        let key = builtin.name();
+        if state.has_external_binding(&key)
+            && let Some(value) = value
+        {
+            hidden_written.insert(*key.name());
+            values.insert(
+                key,
+                DefinitionValue::Predefined {
+                    kind: BuiltInMacroKind::Fixed(builtin),
+                    value,
+                },
+            );
+        }
+    }
+    let scope = DefinitionScope {
+        written: state.define_attr_macros(),
+        values: &values,
+        hidden_written: &hidden_written,
+    };
+    let mut engine = Engine::new(db, scope, &input, form);
+    let tokens = engine.expand(engine.direct_tokens(&input.tokens[first..last]), false)?;
+    if tokens
+        .iter()
+        .any(|token| token.kind == SyntaxKind::ANON_QMARK)
+    {
+        return Err(ExpansionError::UnavailableFunctionContext);
+    }
+    let tokens = separate_tokens(tokens);
+    let text: String = tokens.iter().map(TokenData::text).collect();
+    parse_expanded_condition(&text).ok_or(ExpansionError::ExpandedSyntax)
+}
+
 struct Engine<'input> {
     db: &'input dyn DefDatabase,
-    definitions: &'input Definitions,
+    definitions: DefinitionScope<'input>,
     input: &'input MacroInputData,
     root: InFile<FormId<ast::Form>>,
     selected_inputs: FxHashMap<InFile<FormId<ast::Form>>, Arc<MacroInputData>>,
@@ -610,7 +685,7 @@ struct Engine<'input> {
 impl<'input> Engine<'input> {
     fn new(
         db: &'input dyn DefDatabase,
-        definitions: &'input Definitions,
+        definitions: DefinitionScope<'input>,
         input: &'input MacroInputData,
         root: InFile<FormId<ast::Form>>,
     ) -> Self {
@@ -665,6 +740,13 @@ impl<'input> Engine<'input> {
         self.memberships.push(members.clone());
         self.membership_ids.insert(members, id);
         id
+    }
+
+    fn expand_form(&mut self) -> Result<Vec<TokenData>, ExpansionError> {
+        let direct = self.direct_tokens(&self.input.tokens);
+        let expanded = self.expand(direct, false)?;
+        let expanded = self.expand_function_context(expanded)?;
+        Ok(separate_tokens(expanded))
     }
 
     fn expand(
