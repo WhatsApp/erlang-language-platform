@@ -1814,6 +1814,7 @@ mod tests {
     use elp_ide::diagnostics::Replacement;
     use elp_ide::elp_ide_db::diagnostic_code::BASE_URL;
     use elp_ide::elp_ide_db::elp_base_db::assert_eq_expected;
+    use elp_project_model::test_fixture::fixture_abs_path;
     use expect_test::Expect;
     use expect_test::expect;
     use fxhash::FxHashMap;
@@ -2513,7 +2514,7 @@ mod tests {
                 "lint",
                 "--no-stream",
                 "--path",
-                "/app_a",
+                fixture_abs_path("/app_a").as_str(),
                 "--diagnostic-filter",
                 "P1700",
             ],

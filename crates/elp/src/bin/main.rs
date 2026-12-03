@@ -1716,7 +1716,7 @@ mod tests {
             .expect("the bundled eqwalizer_specs should be in the module index");
         let path = loaded.file_path(file_id).to_string();
         assert!(
-            path.ends_with("/eqwalizer_support/src/eqwalizer_specs.erl"),
+            Path::new(&path).ends_with("eqwalizer_support/src/eqwalizer_specs.erl"),
             "eqwalizer_specs should come from the bundled app, got {path}"
         );
         let analysis = loaded.analysis();
@@ -1770,7 +1770,7 @@ mod tests {
             .expect("eqwalizer_specs should be in the module index");
         let path = loaded.file_path(file_id).to_string();
         assert!(
-            path.ends_with("/standard/eqwalizer/src/eqwalizer_specs.erl"),
+            Path::new(&path).ends_with("standard/eqwalizer/src/eqwalizer_specs.erl"),
             "eqwalizer_specs should come from the project's own eqwalizer app, got {path}"
         );
     }
@@ -2661,7 +2661,7 @@ mod tests {
             File not found in project, skipping: {project_path}/BUCK.ELP
             Errors found
         "#]]
-        .assert_eq(&stderr.replace(project_path, "{project_path}"));
+        .assert_eq(&replace_dir(&stderr, project_path, "{project_path}"));
     }
 
     #[test_case(false ; "rebar")]
@@ -2804,7 +2804,7 @@ mod tests {
         );
         // The trailing cause of each failure is the OS error text, which is not
         // worth pinning down, so match on the paths rather than snapshot it.
-        let stderr = stderr.replace(tmp_path.to_str().expect("tmp_path"), "{to}");
+        let stderr = replace_dir(&stderr, tmp_path.to_str().expect("tmp_path"), "{to}");
         assert!(
             stderr.starts_with("Apply fix failed: 2 of 3 fixed files could not be written:\n"),
             "stderr:\n{stderr}"
@@ -4019,11 +4019,15 @@ mod tests {
         first_line_only: bool,
     ) {
         let project_path: &str = &project_path.to_string_lossy();
-        let mut normalised = actual
-            .replace(project_path, "{project_path}")
+        let mut normalised = replace_dir(actual, project_path, "{project_path}")
+            .replace(&not_found_message(), "NOT_FOUND")
             .replace(BASE_URL, "");
         if normalise_urls {
             normalised = replace_url(&normalised);
+        }
+        if cfg!(windows) {
+            // Error messages quote lines of files checked out with CRLF.
+            normalised = normalised.replace("\r\n", "\n");
         }
         if first_line_only {
             let first_line = normalised.lines().next().unwrap_or("");
@@ -4031,6 +4035,29 @@ mod tests {
         } else {
             expected.assert_eq(&normalised);
         }
+    }
+
+    /// `output` with `dir` replaced by `placeholder`, and on Windows with the
+    /// separators of the paths below `dir` written as `/`, as on Unix.
+    fn replace_dir(output: &str, dir: &str, placeholder: &str) -> String {
+        let output = output.replace(dir, placeholder);
+        if !cfg!(windows) {
+            return output;
+        }
+        // `{:?}` and JSON escape the backslashes of a Windows path.
+        let output = output.replace(&dir.replace('\\', r"\\"), placeholder);
+        let below_dir = Regex::new(&format!(r#"{}[^\s"':]*"#, regex::escape(placeholder))).unwrap();
+        below_dir
+            .replace_all(&output, |path: &regex::Captures| {
+                path[0].replace(r"\\", "/").replace('\\', "/")
+            })
+            .into_owned()
+    }
+
+    /// The operating system's message for a missing file, which differs
+    /// between platforms.
+    fn not_found_message() -> String {
+        std::io::Error::from_raw_os_error(2).to_string()
     }
 
     fn replace_url(s: &str) -> String {
