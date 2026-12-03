@@ -55,6 +55,7 @@ pub use elp_project_model::AppName;
 pub use elp_project_model::AppType;
 pub use elp_project_model::buck::DepKind;
 pub use elp_project_model::otp::Otp;
+pub use elp_project_model::slash_separated_path;
 pub use elp_project_model::test_fixture::CURSOR_MARKER;
 pub use elp_project_model::test_fixture::RangeOrOffset;
 pub use elp_project_model::test_fixture::extract_offset;

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use elp_project_model::AppName;
 use elp_project_model::buck::DepKind;
 use elp_project_model::buck::IncludeMappingScope;
+use elp_project_model::slash_separated_path;
 use elp_syntax::SmolStr;
 use vfs::FileId;
 use vfs::VfsPath;
@@ -261,7 +262,11 @@ pub fn generated_file_include_lib(
         .include_dirs(db)
         .iter()
         .find_map(|dir| include_path.as_path()?.strip_prefix(dir))?;
-    let candidate = format!("{}/include/{}", inc_app.name(db), candidate_path.as_str());
+    let candidate = format!(
+        "{}/include/{}",
+        inc_app.name(db),
+        slash_separated_path(candidate_path)
+    );
     let resolved_file_id =
         IncludeCtx::new(db, db.file_app(file_id), file_id).resolve_include_lib(&candidate)?;
     if resolved_file_id == included_file_id {
