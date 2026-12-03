@@ -42,7 +42,7 @@ pub enum ExpansionError {
     ExpansionLimit,
     #[error("builtin {name} requires its contextual expansion capability")]
     UnsupportedBuiltin { name: Name },
-    #[error("configured Erlang value expansion is not available")]
+    #[error("configured macro value must be an atom or an integer representable as i128")]
     UnsupportedConfiguredValue,
     #[error("stringification expansion is not available")]
     UnsupportedStringification,
@@ -58,28 +58,33 @@ struct PhysicalSource {
     range: TextRange,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ExpansionIndex(usize);
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Origin {
     Direct,
-    Definition(usize),
+    Definition(ExpansionIndex),
     Argument {
-        expansion: usize,
+        expansion: ExpansionIndex,
         argument: usize,
     },
     Stringified {
-        expansion: usize,
+        expansion: ExpansionIndex,
         argument: usize,
         segments: Vec<PhysicalSource>,
     },
-    Flag(usize),
+    Flag(ExpansionIndex),
+    Configured(ExpansionIndex),
     Separator,
 }
 
 impl Origin {
-    fn expansion(&self) -> Option<usize> {
+    fn expansion(&self) -> Option<ExpansionIndex> {
         match self {
             Self::Definition(expansion)
             | Self::Flag(expansion)
+            | Self::Configured(expansion)
             | Self::Stringified { expansion, .. }
             | Self::Argument { expansion, .. } => Some(*expansion),
             Self::Direct | Self::Separator => None,
@@ -96,7 +101,7 @@ struct TokenData {
     text: SmolStr,
     source: Option<PhysicalSource>,
     origin: Origin,
-    recursion_parent: Option<usize>,
+    recursion_parent: Option<ExpansionIndex>,
     membership: MembershipId,
 }
 
@@ -123,14 +128,14 @@ struct Expansion {
     key: MacroName,
     source: PhysicalSource,
     arguments: Vec<Option<PhysicalSource>>,
-    parent: Option<usize>,
-    recursion_parent: Option<usize>,
+    parent: Option<ExpansionIndex>,
+    recursion_parent: Option<ExpansionIndex>,
 }
 
 #[derive(Debug, PartialEq)]
 struct ExpansionProvenance {
     expansions: Vec<Expansion>,
-    memberships: Vec<Arc<[(usize, usize)]>>,
+    memberships: Vec<Arc<[(ExpansionIndex, usize)]>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -140,11 +145,11 @@ struct ExpansionData {
 }
 
 impl ExpansionProvenance {
-    fn display_source(&self, mut index: usize) -> PhysicalSource {
-        while let Some(parent) = self.expansions[index].parent {
+    fn display_source(&self, mut index: ExpansionIndex) -> PhysicalSource {
+        while let Some(parent) = self.expansions[index.0].parent {
             index = parent;
         }
-        self.expansions[index].source
+        self.expansions[index.0].source
     }
 }
 
@@ -167,7 +172,7 @@ pub struct ExpandedTokenId<'form> {
 #[derive(Clone, Copy, Debug)]
 pub struct ExpansionId<'form> {
     owner: &'form ExpansionProvenance,
-    index: usize,
+    index: ExpansionIndex,
 }
 
 /// Physical correspondence and the operation that produced an occurrence differ.
@@ -186,6 +191,9 @@ pub enum ExpandedTokenOrigin<'form> {
         argument: usize,
     },
     ConfiguredFlag {
+        expansion: ExpansionId<'form>,
+    },
+    ConfiguredValue {
         expansion: ExpansionId<'form>,
     },
     GeneratedSeparator,
@@ -241,6 +249,9 @@ impl<'form> ExpandedTokenId<'form> {
             Origin::Flag(index) => ExpandedTokenOrigin::ConfiguredFlag {
                 expansion: expansion(index),
             },
+            Origin::Configured(index) => ExpandedTokenOrigin::ConfiguredValue {
+                expansion: expansion(index),
+            },
             Origin::Separator => ExpandedTokenOrigin::GeneratedSeparator,
         }
     }
@@ -248,16 +259,18 @@ impl<'form> ExpandedTokenId<'form> {
 
 impl<'form> ExpansionId<'form> {
     pub fn name(self) -> &'form str {
-        self.owner.expansions[self.index].key.name().as_str()
+        self.owner.expansions[self.index.0].key.name().as_str()
     }
     pub fn arity(self) -> Option<u32> {
-        self.owner.expansions[self.index].key.arity()
+        self.owner.expansions[self.index.0].key.arity()
     }
     pub fn parent(self) -> Option<Self> {
-        self.owner.expansions[self.index].parent.map(|index| Self {
-            owner: self.owner,
-            index,
-        })
+        self.owner.expansions[self.index.0]
+            .parent
+            .map(|index| Self {
+                owner: self.owner,
+                index,
+            })
     }
 }
 
@@ -272,7 +285,7 @@ impl ExpandedForm<'_> {
     pub fn expansions(&self) -> impl Iterator<Item = ExpansionId<'_>> {
         (0..self.data.provenance.expansions.len()).map(|index| ExpansionId {
             owner: &self.data.provenance,
-            index,
+            index: ExpansionIndex(index),
         })
     }
 
@@ -315,7 +328,7 @@ impl ExpandedProjection<'_> {
         physical_range(self.form.db, source)
     }
 
-    fn display_source(&self, index: usize) -> PhysicalSource {
+    fn display_source(&self, index: ExpansionIndex) -> PhysicalSource {
         self.form.data.provenance.display_source(index)
     }
 
@@ -551,8 +564,8 @@ struct Engine<'input> {
     root: InFile<FormId<ast::Form>>,
     selected_inputs: FxHashMap<InFile<FormId<ast::Form>>, Arc<MacroInputData>>,
     expansions: Vec<Expansion>,
-    memberships: Vec<Arc<[(usize, usize)]>>,
-    membership_ids: FxHashMap<Arc<[(usize, usize)]>, MembershipId>,
+    memberships: Vec<Arc<[(ExpansionIndex, usize)]>>,
+    membership_ids: FxHashMap<Arc<[(ExpansionIndex, usize)]>, MembershipId>,
 }
 
 impl<'input> Engine<'input> {
@@ -594,7 +607,7 @@ impl<'input> Engine<'input> {
     fn extend_membership(
         &mut self,
         id: MembershipId,
-        bindings: impl IntoIterator<Item = (usize, usize)>,
+        bindings: impl IntoIterator<Item = (ExpansionIndex, usize)>,
     ) -> MembershipId {
         let mut members = self.memberships[id.0 as usize].to_vec();
         members.extend(bindings);
@@ -609,7 +622,7 @@ impl<'input> Engine<'input> {
         let id = MembershipId(
             u32::try_from(self.memberships.len()).expect("argument membership indices fit in u32"),
         );
-        let members: Arc<[(usize, usize)]> = members.into();
+        let members: Arc<[(ExpansionIndex, usize)]> = members.into();
         self.memberships.push(members.clone());
         self.membership_ids.insert(members, id);
         id
@@ -654,7 +667,7 @@ impl<'input> Engine<'input> {
             let recursion_parent = tokens[question].recursion_parent;
             let mut ancestor = recursion_parent;
             while let Some(index) = ancestor {
-                let expansion = &self.expansions[index];
+                let expansion = &self.expansions[index.0];
                 if expansion.key == key {
                     return Err(ExpansionError::CircularExpansion { name: *key.name() });
                 }
@@ -665,7 +678,7 @@ impl<'input> Engine<'input> {
             }
             let (source, written_arguments) =
                 self.call_source(&tokens, question, arguments.as_ref().filter(|_| consumes))?;
-            let expansion = self.expansions.len();
+            let expansion = ExpansionIndex(self.expansions.len());
             self.expansions.push(Expansion {
                 key,
                 source,
@@ -690,8 +703,8 @@ impl<'input> Engine<'input> {
                     recursion_parent: Some(expansion),
                     membership: MembershipId::default(),
                 }],
-                DefinitionValue::Configured(_) => {
-                    return Err(ExpansionError::UnsupportedConfiguredValue);
+                DefinitionValue::Configured(value) => {
+                    configured::tokens(self.db, &value, expansion)?
                 }
                 DefinitionValue::Written(written) => {
                     let (form, input) = definition_input(self.db, written)?;
@@ -813,7 +826,7 @@ impl<'input> Engine<'input> {
         input: &MacroInputData,
         definition: &DefinitionData,
         form: InFile<FormId<ast::Form>>,
-        expansion: usize,
+        expansion: ExpansionIndex,
         arguments: &[Vec<TokenData>],
     ) -> Result<Vec<TokenData>, ExpansionError> {
         let replacement = &input.tokens[definition.replacement.tokens.clone()];
@@ -1007,6 +1020,7 @@ fn separate_tokens(tokens: Vec<TokenData>) -> Vec<TokenData> {
     separated
 }
 
+mod configured;
 #[cfg(test)]
 mod demand_tests;
 mod stringification;

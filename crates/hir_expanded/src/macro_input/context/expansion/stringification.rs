@@ -121,7 +121,7 @@ fn quote_string(raw: &str) -> String {
     quoted
 }
 
-fn atom_spelling(text: &str) -> String {
+pub(super) fn atom_spelling(text: &str) -> String {
     // `io_lib` asks `erl_scan:reserved_word/1`, which includes the enabled
     // feature keywords. OTP 29 enables `maybe_expr` permanently.
     if !matches!(text, "maybe" | "else") && !atom_needs_escape(text) {

@@ -66,7 +66,7 @@ pub enum MacroBoundaryKind {
 pub struct MacroBoundary<'form> {
     owner: &'form ExpansionProvenance,
     kind: MacroBoundaryKind,
-    expansion: usize,
+    expansion: ExpansionIndex,
     virtual_ranges: Vec<TextRange>,
 }
 
@@ -85,7 +85,7 @@ impl<'form> MacroBoundary<'form> {
     /// The outermost written call containing this boundary's expansion.
     pub fn outermost(&self) -> ExpansionId<'form> {
         let mut index = self.expansion;
-        while let Some(parent) = self.owner.expansions[index].parent {
+        while let Some(parent) = self.owner.expansions[index.0].parent {
             index = parent;
         }
         ExpansionId {
@@ -99,7 +99,7 @@ impl<'form> MacroBoundary<'form> {
     }
 
     fn written(&self) -> Option<PhysicalSource> {
-        let expansion = &self.owner.expansions[self.expansion];
+        let expansion = &self.owner.expansions[self.expansion.0];
         match self.kind {
             MacroBoundaryKind::Call => Some(expansion.source),
             MacroBoundaryKind::Argument(index) => expansion.arguments.get(index).copied().flatten(),
@@ -273,7 +273,8 @@ impl ParsedExpandedForm<'_> {
         let data = &self.data.provenance;
         let mut boundaries: Vec<MacroBoundary<'_>> = Vec::new();
         let mut indices = FxHashMap::default();
-        for (expansion, recorded) in data.expansions.iter().enumerate() {
+        for (index, recorded) in data.expansions.iter().enumerate() {
+            let expansion = ExpansionIndex(index);
             let kinds = std::iter::once(MacroBoundaryKind::Call).chain(
                 recorded
                     .arguments
@@ -303,7 +304,7 @@ impl ParsedExpandedForm<'_> {
                 let mut ancestor = Some(immediate);
                 while let Some(expansion) = ancestor {
                     add(expansion, MacroBoundaryKind::Call, range);
-                    ancestor = data.expansions[expansion].parent;
+                    ancestor = data.expansions[expansion.0].parent;
                 }
             }
             for &(expansion, argument) in &*data.memberships[token.membership.0 as usize] {
@@ -454,9 +455,10 @@ impl ParsedProjection<'_> {
             match token.origin {
                 Origin::Direct | Origin::Argument { .. } => {}
                 Origin::Definition(_) => use_site = false,
-                Origin::Flag(_) | Origin::Stringified { .. } | Origin::Separator => {
-                    verbatim = false
-                }
+                Origin::Flag(_)
+                | Origin::Configured(_)
+                | Origin::Stringified { .. }
+                | Origin::Separator => verbatim = false,
             }
             let Some(source) = token.source else {
                 continue;
@@ -543,7 +545,7 @@ impl ParsedProjection<'_> {
                         called
                     } else {
                         let called =
-                            is_within(self.parsed.data.provenance.expansions[expansion].source)?;
+                            is_within(self.parsed.data.provenance.expansions[expansion.0].source)?;
                         call_is_within.insert(expansion, called);
                         called
                     }

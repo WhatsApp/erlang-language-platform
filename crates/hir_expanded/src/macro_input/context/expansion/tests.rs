@@ -10,6 +10,8 @@
 
 use elp_base_db::SourceDatabase;
 use elp_base_db::assert_eq_expected;
+use elp_base_db::eetf::Atom;
+use elp_base_db::eetf::Tuple;
 use elp_base_db::fixture::WithFixture;
 use salsa::Setter;
 
@@ -403,21 +405,18 @@ f() -> ?FLAG."#,
             .token_range(flag, SourceRangePurpose::Substitutable)
             .unwrap()
     );
-    app.set_macros(&mut db)
-        .to(Arc::from([Term::Tuple(elp_base_db::eetf::Tuple {
-            elements: vec![
-                Term::Atom(elp_base_db::eetf::Atom {
-                    name: "FLAG".to_owned(),
-                }),
-                Term::Atom(elp_base_db::eetf::Atom {
-                    name: "configured_value".to_owned(),
-                }),
-            ],
-        })]));
-    assert!(matches!(
-        form.expanded_form(&db),
-        Err(ExpansionError::UnsupportedConfiguredValue)
-    ));
+    app.set_macros(&mut db).to(Arc::from([Tuple::from(vec![
+        Atom::from("FLAG").into(),
+        Atom::from("configured_value").into(),
+    ])
+    .into()]));
+    let current = form
+        .expanded_form(&db)
+        .expect("implemented configured value must expand");
+    assert_eq_expected!(
+        vec!["f", "(", ")", "->", "configured_value", "."],
+        significant(&current)
+    );
 }
 
 #[test]
@@ -818,4 +817,89 @@ g() -> ok."#,
             MacroContextError::ConditionalSelection
         ))
     ));
+}
+
+fn configured(value: &str) -> (Database, InFile<FormId<ast::Form>>) {
+    let fixture = format!(
+        r#"//- /app/src/main.erl macros:[{{VALUE,{value}}}]
+-define(ID(X), X).
+f() -> ?ID(?VALUE)."#,
+    );
+    let (db, file) = Database::with_single_file(&fixture);
+    let form = last_form(&db, file);
+    (db, form)
+}
+
+#[test]
+fn configured_atoms_and_integers_preserve_generated_provenance() {
+    let values = [
+        ("'and'", "'and'"),
+        ("-17", "-17"),
+        ("18446744073709551615", "18446744073709551615"),
+    ];
+    for (value, expected_value) in values {
+        let (db, form) = configured(value);
+        let expanded = form
+            .expanded_form(&db)
+            .expect("configured literal must expand");
+        assert_eq_expected!(
+            vec!["f", "(", ")", "->", expected_value, "."],
+            significant(&expanded)
+        );
+        assert!(expanded.parse().is_ok(), "generated literals must parse");
+        let projection = expanded.projection();
+        for token in expanded
+            .tokens()
+            .filter(|token| token.token.source.is_none() && !token.kind().is_trivia())
+        {
+            assert!(matches!(
+                token.origin(),
+                ExpandedTokenOrigin::ConfiguredValue { .. }
+            ));
+            assert!(projection.physical_token_source(token).unwrap().is_none());
+            assert!(
+                projection
+                    .token_range(token, SourceRangePurpose::Exact)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                projection
+                    .token_range(token, SourceRangePurpose::Substitutable)
+                    .unwrap()
+                    .is_none()
+            );
+            let display = projection
+                .token_range(token, SourceRangePurpose::Display)
+                .unwrap()
+                .unwrap();
+            assert_eq_expected!(
+                "?ID(?VALUE)",
+                &db.file(display.file_id).text(&db)[display.range]
+            );
+        }
+    }
+}
+
+#[test]
+fn unsupported_configured_values_stop_expansion() {
+    for value in [
+        "4.0",
+        r#""text""#,
+        "[]",
+        "[65, 66]",
+        "[1, ok | tail]",
+        "{ok, 4}",
+        "#{a => 1}",
+        "170141183460469231731687303715884105728",
+    ] {
+        let (db, form) = configured(value);
+        assert!(
+            matches!(
+                form.expanded_form(&db),
+                Err(ExpansionError::UnsupportedConfiguredValue)
+            ),
+            "expected the configured value to be unsupported: {value}"
+        );
+    }
 }

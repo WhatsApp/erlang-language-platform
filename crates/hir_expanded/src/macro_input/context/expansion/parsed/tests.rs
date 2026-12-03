@@ -10,9 +10,11 @@
 
 use elp_base_db::SourceDatabase;
 use elp_base_db::assert_eq_expected;
+use elp_base_db::fixture::WithFixture;
 use salsa::Setter;
 
 use super::super::super::demand_tests::observed_fixture;
+use super::super::tests::last_form;
 use super::super::tests::setup;
 use super::*;
 
@@ -590,6 +592,37 @@ f() -> ?OUTER(ok)."#,
         parsed
             .projection()
             .range(string, SourceRangePurpose::Substitutable)
+            .unwrap()
+    );
+}
+
+#[test]
+fn configured_values_retain_every_forwarded_argument_without_edit_authority() {
+    let (db, file) = Database::with_single_file(
+        r#"//- /app/src/main.erl macros:[{VALUE,configured}]
+-define(ID(X), X).
+-define(MID(Y), ?ID(Y)).
+-define(OUTER(Z), ?MID(Z)).
+f() -> ?OUTER(?VALUE)."#,
+    );
+    let form = last_form(&db, file);
+    let parsed = form.parsed_expanded_form(&db).unwrap();
+    let value = virtual_range(&parsed, "configured", 0);
+    let boundaries = parsed.boundaries();
+    for name in ["OUTER", "MID", "ID"] {
+        let argument = boundary(&boundaries, name, MacroBoundaryKind::Argument(0));
+        assert!(
+            argument
+                .virtual_ranges()
+                .iter()
+                .any(|range| range.contains_range(value))
+        );
+    }
+    assert_eq_expected!(
+        None,
+        parsed
+            .projection()
+            .range(value, SourceRangePurpose::Substitutable)
             .unwrap()
     );
 }
