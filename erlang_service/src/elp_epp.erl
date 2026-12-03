@@ -23,7 +23,7 @@
 
 -export([open/3, open/4, open/5, close/1, format_error/1]).
 -export([scan_erl_form/1, parse_erl_form/1, macro_defs/1]).
--export([scan_file/1, scan_file/4, parse_file/1, parse_file/5, parse_file/6]).
+-export([scan_file/1, scan_file/4, scan_file/5, parse_file/1, parse_file/5, parse_file/6]).
 -export([
     default_encoding/0,
     encoding_to_string/1,
@@ -329,12 +329,19 @@ scan_file(Id, Ifile, FileId, Options) ->
             {error, E}
     end.
 
+%% Scan the same in-memory source and with the same include callbacks as parse_file/5.
+scan_file(Id, Ifile, FileId, FileText, Options) ->
+    Pid = elp_io_string:new(FileText),
+    scan_file(Id, Ifile, FileId, [{fd, Pid} | standalone_file_options(Ifile, Options)]).
+
 scan_file(Epp) ->
     case scan_erl_form(Epp) of
         {ok, Toks} ->
             [Toks | scan_file(Epp)];
         {error, E} ->
             [{error, E} | scan_file(Epp)];
+        {warning, W} ->
+            [{warning, W} | scan_file(Epp)];
         {eof, Offset} ->
             [{eof, {Offset, Offset}}]
     end.
@@ -382,7 +389,7 @@ when
 
 parse_file(Id,  Ifile, FileId, FileText, Options) ->
     Pid = elp_io_string:new(FileText),
-    case open(Id, FileId, [{name, Ifile}, {fd, Pid} | Options]) of
+    case open(Id, FileId, [{name, Ifile}, {fd, Pid} | standalone_file_options(Ifile, Options)]) of
         {ok, Epp} ->
             Forms = parse_file(Epp),
             close(Epp),
@@ -393,6 +400,20 @@ parse_file(Id,  Ifile, FileId, FileText, Options) ->
             {ok, Forms, Extra};
         {error, E} ->
             {error, E}
+    end.
+
+%% A standalone header has no enclosing module to supply ?MODULE or ?MODULE_STRING.
+standalone_file_options(FileName, Options) ->
+    case filename:extension(FileName) of
+        ".hrl" ->
+            Macros = [
+                {'MODULE', 'ELP_HEADER', redefine},
+                {'MODULE_STRING', "ELP_HEADER", redefine}
+                | proplists:get_value(macros, Options, [])
+            ],
+            [{macros, Macros} | proplists:delete(macros, Options)];
+        _ ->
+            Options
     end.
 
 parse_file(Epp) ->

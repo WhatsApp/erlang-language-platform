@@ -1,0 +1,267 @@
+/*
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ *
+ * This source code is dual-licensed under either the MIT license found in the
+ * LICENSE-MIT file in the root directory of this source tree or the Apache
+ * License, Version 2.0 found in the LICENSE-APACHE file in the root directory
+ * of this source tree. You may select, at your option, one of the
+ * above-listed licenses.
+ */
+
+use elp_base_db::IncludeCtx;
+use elp_erlang_service::CompileOption;
+use elp_erlang_service::Connection;
+use elp_erlang_service::EppScanItem;
+use elp_erlang_service::EppScanRequest;
+use elp_erlang_service::EppToken;
+use elp_erlang_service::EppTokenSymbol;
+use elp_erlang_service::IncludeType;
+
+use super::last_form;
+use super::*;
+
+const BEGIN: &str = "elp_token_oracle_begin";
+const END: &str = "elp_token_oracle_end";
+
+fn resolve_include(
+    db: &Database,
+    origin: FileId,
+    current: FileId,
+    kind: IncludeType,
+    path: &str,
+) -> Option<(String, FileId, Arc<str>)> {
+    let includes = IncludeCtx::new(db, db.file_app(origin), current);
+    let file_id = match kind {
+        IncludeType::Normal => includes.resolve_include(path),
+        IncludeType::Lib => includes.resolve_include_lib(path),
+        IncludeType::Doc => includes.resolve_include_doc(path),
+    }?;
+    let file = db.file(file_id);
+    Some((file.path(db).to_string(), file_id, file.text(db).clone()))
+}
+
+fn marked(source: &str, range: TextRange) -> String {
+    let start = usize::from(range.start());
+    let end = usize::from(range.end());
+    format!(
+        "{}\n-{BEGIN}(true).\n{}\n-{END}(true).\n{}",
+        &source[..start],
+        &source[start..end],
+        &source[end..],
+    )
+}
+
+fn marker(tokens: &[EppToken]) -> Option<&str> {
+    let [dash, name, open, value, close, dot] = tokens else {
+        return None;
+    };
+    if dash.category == "-"
+        && name.category == "atom"
+        && open.category == "("
+        && value.category == "atom"
+        && value.symbol == Some(EppTokenSymbol::Atom("true".into()))
+        && close.category == ")"
+        && dot.category == "dot"
+        && let Some(EppTokenSymbol::Atom(name)) = &name.symbol
+    {
+        return Some(name.as_str());
+    }
+    None
+}
+
+fn selected_forms(mut scan: Vec<EppScanItem>) -> Vec<Vec<EppToken>> {
+    assert_eq_expected!(Some(EppScanItem::Eof), scan.pop());
+    let mut selection = None;
+    let mut ended = false;
+    for item in scan {
+        match item {
+            EppScanItem::Tokens(tokens) => match marker(&tokens) {
+                Some(BEGIN) => {
+                    assert!(selection.is_none(), "duplicate opening EPP marker");
+                    selection = Some(Vec::new());
+                }
+                Some(END) => {
+                    assert!(
+                        selection.is_some() && !ended,
+                        "out-of-order closing EPP marker"
+                    );
+                    ended = true;
+                }
+                _ if !ended => {
+                    if let Some(forms) = &mut selection {
+                        forms.push(tokens);
+                    }
+                }
+                _ => {}
+            },
+            other => panic!("EPP did not complete a clean scan: {other:?}"),
+        }
+    }
+    let forms = selection.expect("missing opening EPP marker");
+    assert!(ended && !forms.is_empty(), "EPP did not emit a marked form");
+    forms
+}
+
+fn compare_last_form(fixture: &str) -> Vec<Vec<EppToken>> {
+    let (db, fixture) = Database::with_fixture(fixture);
+    let file = fixture.files[0];
+    let form = last_form(&db, file);
+    let range = db
+        .file_form_list_with_source(file)
+        .1
+        .range(form.value)
+        .expect("selected form must have a physical range");
+    let app = db.file_app(file).expect("fixture file has an application");
+    let connection = Connection::start().expect("start EPP oracle");
+    let path = db.file(file).path(&db).as_path().unwrap().to_path_buf();
+    let scan = |text: String, options| {
+        connection
+            .request_epp_scan(
+                EppScanRequest {
+                    options,
+                    file_id: file,
+                    path: path.clone().into(),
+                    file_text: text.into(),
+                },
+                || db.unwind_if_revision_cancelled(),
+                &|current, kind, path| resolve_include(&db, file, current, kind, path),
+            )
+            .expect("selected Erlang service must answer the token scan")
+    };
+    let mut macros = app.macros(&db).to_vec();
+    macros.push(Atom::from("ELP_ERLANG_SERVICE").into());
+    // Native EPP is the oracle for Expanded HIR, so its scan defines the expected tokens.
+    let expected_from_epp = selected_forms(scan(
+        marked(db.file(file).text(&db), range),
+        vec![CompileOption::Macros(macros)],
+    ));
+
+    let expanded = form.expanded_form(&db).expect("selected form must expand");
+    assert!(
+        expanded
+            .tokens()
+            .all(|token| token.kind() != SyntaxKind::ANON_QMARK),
+        "Expanded must not leave a macro for the native rescan to resolve"
+    );
+    let rendered = expanded.text();
+    let scan_text = format!("-{BEGIN}(true).\n{rendered}\n-{END}(true).\n");
+    // Do not supply the original macro definitions or configured names again:
+    // the rescan must not expand a macro that Expanded accidentally left behind.
+    let actual = selected_forms(scan(scan_text, vec![]));
+    assert_eq_expected!(expected_from_epp, actual);
+    expected_from_epp
+}
+
+#[test]
+fn live_epp_matches_nested_overloads_stringification_and_token_boundaries() {
+    let native = compare_last_form(
+        r#"
+        //- /app/src/main.erl
+        -module(main).
+        -define(INNER(X), {X, ??X}).
+        -define(OUTER(X), ?INNER(X)).
+        -define(PICK(), zero).
+        -define(PICK(X), X).
+        -define(SUB(X), 1-X).
+        -define(SET(X), Y=X).
+        f(A, B) -> {?OUTER(A + B), ?PICK(), ?PICK(?PICK(17)), ?SUB( -1 ), ?SET(<<"x">>)}.
+        "#,
+    );
+    assert_eq_expected!(1, native.len());
+    assert!(
+        native[0]
+            .iter()
+            .any(|token| { token.symbol == Some(EppTokenSymbol::String("A + B".to_owned())) })
+    );
+    assert!(
+        native[0]
+            .windows(2)
+            .any(|pair| { pair[0].category == "-" && pair[1].category == "-" })
+    );
+}
+
+#[test]
+fn live_epp_matches_file_with_a_unicode_basename() {
+    let native = compare_last_form(
+        r#"
+        //- /app/src/東京.erl
+        -module(main).
+        f() -> ?FILE.
+        "#,
+    );
+    assert!(
+        native[0]
+            .iter()
+            .any(|token| { token.symbol == Some(EppTokenSymbol::String("東京.erl".into())) })
+    );
+}
+
+#[test]
+fn live_epp_matches_standalone_header_module_macros() {
+    let native = compare_last_form(
+        r#"
+        //- /app/include/defs.hrl
+        f() -> {?MODULE, ?MODULE_STRING}.
+        "#,
+    );
+    assert!(
+        native[0]
+            .iter()
+            .any(|token| { token.symbol == Some(EppTokenSymbol::Atom("ELP_HEADER".into())) })
+    );
+    assert!(
+        native[0]
+            .iter()
+            .any(|token| { token.symbol == Some(EppTokenSymbol::String("ELP_HEADER".into())) })
+    );
+}
+
+#[test]
+fn live_epp_matches_line_and_explicit_predefinition_overrides() {
+    for source in [
+        "f() -> {?'LINE',?LINE}.",
+        "-undef(LINE).\n-define(LINE, 99).\nf() -> {?'LINE',?LINE}.",
+        "-undef(MACHINE).\n-define(MACHINE, self).\nf() -> ?MACHINE().",
+    ] {
+        compare_last_form(&format!("//- /app/src/main.erl\n-module(main).\n{source}"));
+    }
+}
+
+#[test]
+fn live_epp_uses_nested_includes_and_configured_macros() {
+    let native = compare_last_form(
+        r#"
+        //- /app/src/main.erl app:app include_path:/app/include macros:[{CONFIG,17}]
+        -module(main).
+        -include("defs.hrl").
+        f() -> {?INCLUDED, ?CONFIG}.
+        //- /app/include/defs.hrl app:app
+        -include("value.hrl").
+        //- /app/include/value.hrl app:app
+        -define(INCLUDED, from_header).
+        "#,
+    );
+    assert_eq_expected!(1, native.len());
+    assert!(
+        native[0]
+            .iter()
+            .any(|token| { token.symbol == Some(EppTokenSymbol::Atom("from_header".into())) })
+    );
+    assert!(
+        native[0]
+            .iter()
+            .any(|token| { token.symbol == Some(EppTokenSymbol::Integer("17".into())) })
+    );
+}
+
+#[test]
+#[should_panic(expected = "EPP did not complete a clean scan")]
+fn live_epp_does_not_treat_preprocessor_errors_as_empty_success() {
+    compare_last_form(
+        r#"
+        //- /app/src/main.erl
+        -module(main).
+        f() -> ?MISSING.
+        "#,
+    );
+}

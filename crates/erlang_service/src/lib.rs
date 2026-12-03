@@ -161,6 +161,47 @@ pub struct ParseRequest {
     pub file_text: Arc<str>,
 }
 
+/// Source and options for a native EPP token scan.
+#[derive(Debug, Clone)]
+pub struct EppScanRequest {
+    pub options: Vec<CompileOption>,
+    pub file_id: FileId,
+    pub path: PathBuf,
+    pub file_text: Arc<str>,
+}
+
+/// One item in the native scan, before Erlang parsing or linting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EppScanItem {
+    Tokens(Vec<EppToken>),
+    Error(EppScanDiagnostic),
+    Warning(EppScanDiagnostic),
+    Eof,
+}
+
+/// Token category and value with the source location removed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EppToken {
+    pub category: SmolStr,
+    pub symbol: Option<EppTokenSymbol>,
+}
+
+/// Normalised token values as encoded by the Erlang service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EppTokenSymbol {
+    Atom(SmolStr),
+    Integer(SmolStr),
+    Float(SmolStr),
+    String(String),
+}
+
+/// A preprocessing error or warning, distinct from a token form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EppScanDiagnostic {
+    pub module: SmolStr,
+    pub reason: String,
+}
+
 /// Get docs via the EEP-48 standardised method from BEAM files.
 /// Required for dependencies which store docs in the relevant chunk of
 /// beam files which we can assume are up-to-date, e.g. OTP.
@@ -474,6 +515,37 @@ impl Connection {
                     code: "L0002".to_string(),
                 })
             })
+    }
+
+    /// Scan source with the selected Erlang service and its normal include callbacks.
+    pub fn request_epp_scan(
+        &self,
+        request: EppScanRequest,
+        unwind: impl Fn(),
+        resolve_include: &impl Fn(FileId, IncludeType, &str) -> Option<(String, FileId, Arc<str>)>,
+    ) -> Result<Vec<EppScanItem>> {
+        let request = encode_source_request(
+            request.options,
+            request.file_id,
+            request.path,
+            request.file_text,
+        );
+        let reply = self.request_reply_handle(b"TOK", request, unwind, |request| {
+            self.handle_request_parse_callback(request, resolve_include)
+        });
+        let mut scan = None;
+        reply.decode_segments(|tag, data| {
+            if tag != b"TOK" || scan.is_some() {
+                bail!("unexpected EPP scan segment: {tag:?}");
+            }
+            scan = Some(Term::decode(&*data).context("decoding EPP scan result")?);
+            Ok(())
+        })?;
+        let term = scan.context("EPP scan response had no TOK segment")?;
+        let Term::List(items) = term else {
+            bail!("expected EPP scan item list, got {term:?}");
+        };
+        items.elements.iter().map(decode_epp_scan_item).collect()
     }
 
     fn handle_request_parse_callback(
@@ -803,27 +875,98 @@ impl ParseRequest {
     }
 
     fn encode(self) -> Vec<u8> {
-        let options = self
-            .options
-            .into_iter()
-            .map(|option| option.into())
-            .collect::<Vec<eetf::Term>>();
-        let list = eetf::List::from(vec![
-            path_into_list(self.path).into(),
-            eetf::Term::FixInteger(eetf::FixInteger {
-                value: self.file_id.index() as i32,
-            }),
-            eetf::List::from(options).into(),
-        ]);
-        let mut buf = Vec::new();
-        // We first pass a length-preceded text buffer, then the options.
-        buf.write_u32::<BigEndian>(self.file_text.len() as u32)
-            .expect("buf write failed");
-        buf.write_all(self.file_text.as_bytes())
-            .expect("buf write failed");
-        eetf::Term::from(list).encode(&mut buf).unwrap();
-        buf
+        encode_source_request(self.options, self.file_id, self.path, self.file_text)
     }
+}
+
+fn encode_source_request(
+    options: Vec<CompileOption>,
+    file_id: FileId,
+    path: PathBuf,
+    file_text: Arc<str>,
+) -> Vec<u8> {
+    let options = options.into_iter().map(Into::into).collect::<Vec<Term>>();
+    let list = eetf::List::from(vec![
+        path_into_list(path).into(),
+        eetf::Term::FixInteger(eetf::FixInteger {
+            value: file_id.index() as i32,
+        }),
+        eetf::List::from(options).into(),
+    ]);
+    let mut buf = Vec::new();
+    // We first pass a length-preceded text buffer, then the options.
+    buf.write_u32::<BigEndian>(file_text.len() as u32)
+        .expect("buf write failed");
+    buf.write_all(file_text.as_bytes())
+        .expect("buf write failed");
+    eetf::Term::from(list).encode(&mut buf).unwrap();
+    buf
+}
+
+fn decode_epp_scan_item(term: &Term) -> Result<EppScanItem> {
+    match term {
+        Term::Atom(atom) if atom.name == "eof" => Ok(EppScanItem::Eof),
+        Term::Tuple(tuple) => match tuple.elements.as_slice() {
+            [Term::Atom(tag), Term::List(tokens)] if tag.name == "tokens" => {
+                let tokens = tokens
+                    .elements
+                    .iter()
+                    .map(decode_epp_token)
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(EppScanItem::Tokens(tokens))
+            }
+            [Term::Atom(tag), module, reason] if tag.name == "error" || tag.name == "warning" => {
+                let diagnostic = EppScanDiagnostic {
+                    module: epp_binary_string(module)?.into(),
+                    reason: epp_binary_string(reason)?.to_owned(),
+                };
+                if tag.name == "error" {
+                    Ok(EppScanItem::Error(diagnostic))
+                } else {
+                    Ok(EppScanItem::Warning(diagnostic))
+                }
+            }
+            _ => bail!("unexpected EPP scan item: {term:?}"),
+        },
+        _ => bail!("unexpected EPP scan item: {term:?}"),
+    }
+}
+
+fn decode_epp_token(term: &Term) -> Result<EppToken> {
+    let Term::Tuple(tuple) = term else {
+        bail!("expected EPP token pair, got {term:?}");
+    };
+    let [category, symbol] = tuple.elements.as_slice() else {
+        bail!("expected EPP token pair, got {term:?}");
+    };
+    let symbol = match symbol {
+        Term::Atom(atom) if atom.name == "none" => None,
+        Term::Tuple(tuple) => {
+            let [Term::Atom(kind), value] = tuple.elements.as_slice() else {
+                bail!("expected EPP token symbol, got {tuple:?}");
+            };
+            let value = epp_binary_string(value)?;
+            Some(match kind.name.as_str() {
+                "atom" => EppTokenSymbol::Atom(value.into()),
+                "integer" => EppTokenSymbol::Integer(value.into()),
+                "float" => EppTokenSymbol::Float(value.into()),
+                "string" => EppTokenSymbol::String(value.to_owned()),
+                _ => bail!("unexpected EPP token symbol kind: {}", kind.name),
+            })
+        }
+        _ => bail!("expected EPP token symbol, got {symbol:?}"),
+    };
+    Ok(EppToken {
+        category: epp_binary_string(category)?.into(),
+        symbol,
+    })
+}
+
+fn epp_binary_string(term: &Term) -> Result<&str> {
+    let Term::Binary(binary) = term else {
+        bail!("expected EPP binary string, got {term:?}");
+    };
+    std::str::from_utf8(&binary.bytes).context("EPP scan returned non-UTF-8 text")
 }
 
 impl DocRequest {
