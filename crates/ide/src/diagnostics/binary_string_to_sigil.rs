@@ -18,6 +18,10 @@ use elp_ide_assists::Assist;
 use elp_ide_db::DiagnosticCode;
 use elp_ide_db::elp_base_db::FileId;
 use elp_ide_db::source_change::SourceChangeBuilder;
+use elp_syntax::AstNode;
+use elp_syntax::algo::find_node_at_range;
+use elp_syntax::ast;
+use elp_syntax::unescape::unescape_string;
 use hir::Semantic;
 use hir::Strategy;
 use hir::fold::MacroStrategy;
@@ -65,16 +69,34 @@ impl SsrPatternsLinter for BinaryStringToSigilLinter {
         matched: &elp_ide_ssr::Match,
         ctx: &LinterContext,
     ) -> Option<bool> {
-        let string_content_match_src = matched.placeholder_text(ctx.sema, STRING_CONTENT_VAR)?;
-        // Only process if the content is a string literal (starts and ends with quotes)
-        if !string_content_match_src.starts_with('"') || !string_content_match_src.ends_with('"') {
+        let file = ctx.sema.parse(matched.range.file_id);
+        let binary = find_node_at_range::<ast::Binary>(file.value.syntax(), matched.range.range)?;
+        if binary.syntax().text_range() != matched.range.range {
             return None;
         }
-        // Ignore multi-line binary strings
-        if string_content_match_src.contains('\n') {
+        let mut elements = binary.elements();
+        let segment = elements.next()?;
+        if elements.next().is_some() || segment.size().is_some() {
             return None;
         }
-        Some(true)
+        let ast::BitExpr::ExprMax(ast::ExprMax::String(literal)) = segment.element()? else {
+            return None;
+        };
+        let src = literal.text();
+        if !src.starts_with('"') || !src.ends_with('"') || src.contains('\n') {
+            return None;
+        }
+
+        let decoded = unescape_string(&src)?;
+        match segment.types() {
+            // Untyped segments store each character in one byte; sigils use UTF-8.
+            None if decoded.is_ascii() => Some(true),
+            Some(types) => {
+                let mut types = types.types();
+                (types.next()?.to_string() == "utf8" && types.next().is_none()).then_some(true)
+            }
+            _ => None,
+        }
     }
 
     fn fixes(
@@ -200,6 +222,111 @@ mod tests {
          fn() -> <<"Hello everyone! "
                    "Nice to meet you?">>.
             "#,
+        )
+    }
+
+    #[test]
+    fn ignores_binary_string_with_non_ascii_escapes() {
+        check_diagnostics(
+            r#"
+         //- /src/binary_string_to_sigil.erl
+         -module(binary_string_to_sigil).
+
+         fn() -> {<<"\xca\xfe">>, <<"\x{e9}">>, <<"\351">>}.
+            "#,
+        )
+    }
+
+    #[test]
+    fn ignores_binary_string_with_non_ascii_characters() {
+        check_diagnostics(
+            r#"
+         //- /src/binary_string_to_sigil.erl
+         -module(binary_string_to_sigil).
+
+         fn() -> <<"café">>.
+            "#,
+        )
+    }
+
+    #[test]
+    fn ignores_binary_string_with_macro_interpolation() {
+        check_diagnostics(
+            r#"
+         //- /src/binary_string_to_sigil.erl
+         -module(binary_string_to_sigil).
+
+         -define(PREFIX, "prefix").
+         fn() -> <<"" ?PREFIX "-and-then">>.
+            "#,
+        )
+    }
+
+    #[test]
+    fn ignores_adjacent_string_literals() {
+        check_diagnostics(
+            r#"
+         //- /src/binary_string_to_sigil.erl
+         -module(binary_string_to_sigil).
+
+         fn() -> <<"hello " "world">>.
+            "#,
+        )
+    }
+
+    #[test]
+    fn detects_binary_string_with_ascii_escapes() {
+        check_diagnostics(
+            r#"
+         //- /src/binary_string_to_sigil.erl
+         -module(binary_string_to_sigil).
+
+         fn() -> <<"\x41\101\n">>.
+         %%      ^^^^^^^^^^^^^^^^ weak: W0051: Binary string can be written using sigil syntax.
+         %%                     | 💡 Convert to sigil syntax
+         %%                     | 💡 <suppression>
+            "#,
+        )
+    }
+
+    #[test]
+    fn ignores_binary_string_with_backslash_escaped_non_ascii_character() {
+        check_diagnostics(
+            r#"
+         //- /src/binary_string_to_sigil.erl
+         -module(binary_string_to_sigil).
+
+         fn() -> <<"\é">>.
+            "#,
+        )
+    }
+
+    #[test]
+    fn ignores_other_binary_segment_forms() {
+        check_diagnostics(
+            r#"
+         //- /src/binary_string_to_sigil.erl
+         -module(binary_string_to_sigil).
+
+         fn() -> {<<"hello"/utf16>>, <<"a":8>>, <<"a", "b"/utf8>>, <<"a" "b"/utf8>>}.
+            "#,
+        )
+    }
+
+    #[test]
+    fn fixes_binary_string_with_utf8_segment() {
+        check_fix(
+            r#"
+         //- /src/binary_string_to_sigil.erl
+         -module(binary_string_to_sigil).
+
+         fn() -> <<"~åéîøü\x{1f600}\é"/utf8>>.
+            "#,
+            expect![[r#"
+         -module(binary_string_to_sigil).
+
+         fn() -> ~"åéîøü\x{1f600}\é".
+            "#]],
         )
     }
 
