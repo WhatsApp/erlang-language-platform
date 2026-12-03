@@ -30,6 +30,7 @@ use serde::Serialize;
 use crate::AppName;
 use crate::AppType;
 use crate::ProjectAppData;
+use crate::slash_separated_path;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct JsonConfig {
@@ -155,7 +156,7 @@ fn convert_macro(mac: &eetf::Term) -> (String, String) {
 
 fn abs_path_buf_to_relative_string(abs_path: &AbsPathBuf, base: &AbsPathBuf) -> String {
     if let Some(relative) = abs_path.strip_prefix(base) {
-        relative.as_str().to_string()
+        slash_separated_path(relative)
     } else {
         // `abs_path` is outside `base`: climb from `base` up to their common
         // ancestor, then descend into `abs_path`. Use path components rather
