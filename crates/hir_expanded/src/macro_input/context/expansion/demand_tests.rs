@@ -63,6 +63,37 @@ f() -> ?OUTER."#,
 }
 
 #[test]
+fn file_directive_recovery_does_not_demand_definitions_for_direct_forms() {
+    let (db, file, events) = observed_fixture(
+        r#"-module(main).
+-undef(FILE).
+-file("skipped.erl",1).
+f() -> ok."#,
+    );
+    let (_, map) = db.file_form_list_with_source(file);
+    events.lock().unwrap().clear();
+    assert!(matches!(
+        InFile::new(file, map.forms().nth(2).unwrap()).expanded_form(&db),
+        Err(ExpansionError::Context(
+            MacroContextError::FileDirectiveWithoutFile
+        ))
+    ));
+    assert!(
+        InFile::new(file, map.forms().last().unwrap())
+            .expanded_form(&db)
+            .is_ok()
+    );
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|key| key.contains("file_macro_defs_interned")
+                || key.contains("form_macro_input_interned"))
+    );
+}
+
+#[test]
 fn direct_forms_preserve_errors_without_definition_or_lossless_input_demand() {
     let (db, file, events) = observed_fixture(
         r#"-module(main).

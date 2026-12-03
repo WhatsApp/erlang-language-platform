@@ -138,7 +138,14 @@ impl ConditionExpr {
     /// cannot be determined (e.g., due to an invalid expression or
     /// undefined variables).
     pub fn evaluate(&self, defined_macros: &BTreeSet<MacroName>) -> Option<bool> {
-        let value = evaluate(self, defined_macros)?;
+        self.evaluate_with(&|name| {
+            defined_macros.contains(name)
+                || crate::macro_exp::BuiltInMacro::is_built_in_name(name.name())
+        })
+    }
+
+    pub(crate) fn evaluate_with(&self, is_defined: &dyn Fn(&MacroName) -> bool) -> Option<bool> {
+        let value = evaluate(self, is_defined)?;
         coerce_value_to_bool(&value)
     }
 }
@@ -160,7 +167,10 @@ fn coerce_value_to_bool(value: &ConditionValue) -> Option<bool> {
 }
 
 /// Evaluate a sub-expression to a value (for use in comparisons and arithmetic).
-fn evaluate(expr: &ConditionExpr, defined_macros: &BTreeSet<MacroName>) -> Option<ConditionValue> {
+fn evaluate(
+    expr: &ConditionExpr,
+    is_defined: &dyn Fn(&MacroName) -> bool,
+) -> Option<ConditionValue> {
     match expr {
         ConditionExpr::LiteralBool(b) => Some(ConditionValue::Bool(*b)),
         ConditionExpr::Integer(i) => Some(ConditionValue::Integer(*i)),
@@ -177,14 +187,11 @@ fn evaluate(expr: &ConditionExpr, defined_macros: &BTreeSet<MacroName>) -> Optio
 
         ConditionExpr::Defined(name) => {
             let macro_name = MacroName::new(name.clone(), None);
-            Some(ConditionValue::Bool(
-                defined_macros.contains(&macro_name)
-                    || crate::macro_exp::BuiltInMacro::is_built_in_name(name),
-            ))
+            Some(ConditionValue::Bool(is_defined(&macro_name)))
         }
 
         ConditionExpr::Not(inner) => {
-            let value = evaluate(inner, defined_macros)?;
+            let value = evaluate(inner, is_defined)?;
             match value {
                 ConditionValue::Bool(b) => Some(ConditionValue::Bool(!b)),
                 // Type error: 'not' requires boolean operand
@@ -193,11 +200,11 @@ fn evaluate(expr: &ConditionExpr, defined_macros: &BTreeSet<MacroName>) -> Optio
         }
 
         ConditionExpr::AndAlso(left, right) => {
-            let left_value = evaluate(left, defined_macros)?;
+            let left_value = evaluate(left, is_defined)?;
             match left_value {
                 ConditionValue::Bool(false) => Some(ConditionValue::Bool(false)),
                 ConditionValue::Bool(true) => {
-                    let right_value = evaluate(right, defined_macros)?;
+                    let right_value = evaluate(right, is_defined)?;
                     match right_value {
                         ConditionValue::Bool(b) => Some(ConditionValue::Bool(b)),
                         // Type error: 'andalso' requires boolean operand
@@ -210,8 +217,8 @@ fn evaluate(expr: &ConditionExpr, defined_macros: &BTreeSet<MacroName>) -> Optio
         }
 
         ConditionExpr::And(left, right) => {
-            let left_value = evaluate(left, defined_macros)?;
-            let right_value = evaluate(right, defined_macros)?;
+            let left_value = evaluate(left, is_defined)?;
+            let right_value = evaluate(right, is_defined)?;
             match (left_value, right_value) {
                 (ConditionValue::Bool(l), ConditionValue::Bool(r)) => {
                     Some(ConditionValue::Bool(l && r))
@@ -222,11 +229,11 @@ fn evaluate(expr: &ConditionExpr, defined_macros: &BTreeSet<MacroName>) -> Optio
         }
 
         ConditionExpr::OrElse(left, right) => {
-            let left_value = evaluate(left, defined_macros)?;
+            let left_value = evaluate(left, is_defined)?;
             match left_value {
                 ConditionValue::Bool(true) => Some(ConditionValue::Bool(true)),
                 ConditionValue::Bool(false) => {
-                    let right_value = evaluate(right, defined_macros)?;
+                    let right_value = evaluate(right, is_defined)?;
                     match right_value {
                         ConditionValue::Bool(b) => Some(ConditionValue::Bool(b)),
                         // Type error: 'orelse' requires boolean operand
@@ -239,8 +246,8 @@ fn evaluate(expr: &ConditionExpr, defined_macros: &BTreeSet<MacroName>) -> Optio
         }
 
         ConditionExpr::Or(left, right) => {
-            let left_value = evaluate(left, defined_macros)?;
-            let right_value = evaluate(right, defined_macros)?;
+            let left_value = evaluate(left, is_defined)?;
+            let right_value = evaluate(right, is_defined)?;
             match (left_value, right_value) {
                 (ConditionValue::Bool(l), ConditionValue::Bool(r)) => {
                     Some(ConditionValue::Bool(l || r))
@@ -251,15 +258,15 @@ fn evaluate(expr: &ConditionExpr, defined_macros: &BTreeSet<MacroName>) -> Optio
         }
 
         ConditionExpr::Compare { op, left, right } => {
-            let left_val = evaluate(left, defined_macros)?;
-            let right_val = evaluate(right, defined_macros)?;
+            let left_val = evaluate(left, is_defined)?;
+            let right_val = evaluate(right, is_defined)?;
             let result = compare_values(*op, &left_val, &right_val)?;
             Some(ConditionValue::Bool(result))
         }
 
         ConditionExpr::Arithmetic { op, left, right } => {
-            let left_val = evaluate(left, defined_macros)?;
-            let right_val = evaluate(right, defined_macros)?;
+            let left_val = evaluate(left, is_defined)?;
+            let right_val = evaluate(right, is_defined)?;
 
             let left_int = match left_val {
                 ConditionValue::Integer(i) => i,
@@ -275,7 +282,7 @@ fn evaluate(expr: &ConditionExpr, defined_macros: &BTreeSet<MacroName>) -> Optio
         }
 
         ConditionExpr::UnaryArithmetic { op, operand } => {
-            let val = evaluate(operand, defined_macros)?;
+            let val = evaluate(operand, is_defined)?;
             let int_val = match val {
                 ConditionValue::Integer(i) => i,
                 _ => return None,

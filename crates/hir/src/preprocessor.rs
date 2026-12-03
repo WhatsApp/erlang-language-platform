@@ -17,11 +17,14 @@ use std::sync::Arc;
 use elp_base_db::App;
 use elp_base_db::FileId;
 use elp_base_db::salsa;
+use elp_syntax::AstNode;
 use elp_syntax::ast;
+use elp_syntax::unescape;
 use fxhash::FxHashMap;
 use fxhash::FxHashSet;
 
 use crate::DefineId;
+use crate::FormId;
 use crate::FormIdx;
 use crate::InFile;
 use crate::IncludeAttributeId;
@@ -38,6 +41,7 @@ use crate::form_list::PPCondition;
 use crate::form_list::PPConditionResult;
 #[cfg(test)]
 use crate::known;
+use crate::macro_exp::BuiltInMacro;
 
 // ============================================================================
 // Macro environment for preprocessing
@@ -122,6 +126,8 @@ pub struct PreprocessorState {
     define_attr_macros: FxHashMap<MacroName, InFile<DefineId>>,
     is_active: bool,
     module_name: Option<Name>,
+    expanded_forms: bool,
+    file_override_active: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -155,7 +161,22 @@ pub struct PreprocessorAnalysis {
     /// sequential processing. Allows callers to determine the exact
     /// macro state at each include point.
     include_envs: FxHashMap<IncludeAttributeId, Arc<MacroEnvironment>>,
-    first_failure: Option<(usize, PreprocessorFailure)>,
+    first_failure: Option<(FormId<ast::Form>, PreprocessorFailure)>,
+    file_macro_changes: Vec<(FormId<ast::Form>, FileMacroChange)>,
+    directive_errors: Vec<(FormId<ast::Form>, DirectiveError)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileMacroChange {
+    Set(String),
+    Clear,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectiveError {
+    MalformedFile,
+    MissingFileBinding,
+    RedefinedPredefined(Name),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +272,8 @@ impl PreprocessorState {
                 .collect(),
             is_active: true,
             module_name: env.module_name.clone(),
+            expanded_forms: env.expanded_forms,
+            file_override_active: false,
         }
     }
 
@@ -259,8 +282,13 @@ impl PreprocessorState {
     }
 
     pub fn is_defined(&self, name: &MacroName) -> bool {
-        self.defined_macros.contains(name)
-            || crate::macro_exp::BuiltInMacro::is_built_in_name(name.name())
+        if self.expanded_forms && name.name() == BuiltInMacro::FILE.name().name() {
+            return self
+                .defined_macros
+                .iter()
+                .any(|key| key.name() == name.name());
+        }
+        self.defined_macros.contains(name) || BuiltInMacro::is_built_in_name(name.name())
     }
 
     pub fn defined_macros(&self) -> &BTreeSet<MacroName> {
@@ -299,7 +327,7 @@ impl PreprocessorState {
     }
 
     pub fn enter_if(&mut self, expr: &ConditionExpr) {
-        match expr.evaluate(&self.defined_macros) {
+        match self.evaluate_condition(expr) {
             Some(true) => self.push_condition(true),
             Some(false) => self.push_condition(false),
             None => self.push_unknown_condition(),
@@ -342,7 +370,7 @@ impl PreprocessorState {
             self.is_active = false;
             // Keep the frame marked as unknown
         } else if should_evaluate {
-            match expr.evaluate(&self.defined_macros) {
+            match self.evaluate_condition(expr) {
                 Some(true) => {
                     self.is_active = true;
                     if let Some(frame) = self.condition_stack.last_mut() {
@@ -362,6 +390,14 @@ impl PreprocessorState {
             }
         } else {
             self.is_active = false;
+        }
+    }
+
+    fn evaluate_condition(&self, expr: &ConditionExpr) -> Option<bool> {
+        if self.expanded_forms {
+            expr.evaluate_with(&|name| self.is_defined(name))
+        } else {
+            expr.evaluate(&self.defined_macros)
         }
     }
 
@@ -450,9 +486,18 @@ impl PreprocessorState {
 }
 
 impl PreprocessorAnalysis {
-    pub fn failure_before(&self, form_index: usize) -> Option<PreprocessorFailure> {
+    pub fn file_macro_changes(&self) -> &[(FormId<ast::Form>, FileMacroChange)] {
+        &self.file_macro_changes
+    }
+
+    pub fn directive_errors(&self) -> &[(FormId<ast::Form>, DirectiveError)] {
+        &self.directive_errors
+    }
+
+    /// First preprocessing failure strictly before this physical form.
+    pub fn failure_before(&self, form: FormId<ast::Form>) -> Option<PreprocessorFailure> {
         self.first_failure
-            .filter(|(index, _)| *index < form_index)
+            .filter(|(failed_form, _)| failed_form.index() < form.index())
             .map(|(_, failure)| failure)
     }
 
@@ -588,11 +633,38 @@ fn file_preprocessor_analysis_impl(
     // Track which ConditionEnvIds we've already snapshotted macro state for.
     let mut recorded_envs: FxHashSet<ConditionEnvId> = FxHashSet::default();
 
-    // Process each form in order, updating preprocessor state
-    for &form_idx in form_list.forms() {
+    let source = env.expanded_forms.then(|| db.parse(file_id).tree());
+    let mut file_attributes = source
+        .iter()
+        .flat_map(|tree| tree.forms().enumerate())
+        .filter_map(|(index, form)| {
+            db.unwind_if_revision_cancelled();
+            match form {
+                ast::Form::FileAttribute(attribute) => Some((index, attribute)),
+                _ => None,
+            }
+        })
+        .peekable();
+    for form_idx in form_list.forms().iter().copied().map(Some).chain([None]) {
         if env.expanded_forms {
             db.unwind_if_revision_cancelled();
         }
+        let form = form_idx.map(|idx| form_list.get(idx).form_id(&form_list));
+        while let Some((index, attribute)) =
+            file_attributes.next_if(|(index, _)| form.is_none_or(|form| *index < form.index()))
+        {
+            if state.is_active() {
+                process_file_attribute(
+                    &mut state,
+                    &mut analysis,
+                    FormId::at_index(index),
+                    attribute,
+                );
+            }
+        }
+        let (Some(form_idx), Some(form)) = (form_idx, form) else {
+            break;
+        };
         // Snapshot macro state for each unique ConditionEnvId.
         // This must happen BEFORE processing the form, so directive forms
         // get the state from before their own effect.
@@ -673,27 +745,77 @@ fn file_preprocessor_analysis_impl(
                 analysis.condition_results.insert(cond_id, result);
                 (result == PPConditionResult::Unknown).then_some(PreprocessorFailure::Conditional)
             }
-            FormIdx::PPDirective(directive_id) => process_pp_directive(
-                db,
-                file_id,
-                &form_list,
-                directive_id,
-                &mut state,
-                env,
-                &mut analysis.include_envs,
-            ),
+            FormIdx::PPDirective(directive_id) => {
+                let file_key = BuiltInMacro::FILE.name();
+                let had_file_override = state.file_override_active;
+                if had_file_override
+                    && state.is_active()
+                    && let crate::PPDirective::Define(define_id) = &form_list[directive_id]
+                    && form_list[*define_id].name.name() == file_key.name()
+                {
+                    analysis
+                        .directive_errors
+                        .push((form, DirectiveError::RedefinedPredefined(*file_key.name())));
+                    continue;
+                }
+                let failure = process_pp_directive(
+                    db,
+                    file_id,
+                    &form_list,
+                    directive_id,
+                    &mut state,
+                    env,
+                    &mut analysis.include_envs,
+                );
+                if had_file_override && !state.external_bindings.contains(&file_key) {
+                    state.file_override_active = false;
+                    analysis
+                        .file_macro_changes
+                        .push((form, FileMacroChange::Clear));
+                }
+                failure
+            }
             _ => None,
         };
         if env.expanded_forms
             && let Some(failure) = failure
         {
-            let index = form_list.get(form_idx).form_id(&form_list).index();
-            analysis.first_failure.get_or_insert((index, failure));
+            analysis.first_failure.get_or_insert((form, failure));
         }
     }
 
     analysis.final_state = Some(state.snapshot());
     (analysis, macro_defs, diagnostics_map)
+}
+
+fn process_file_attribute(
+    state: &mut PreprocessorState,
+    analysis: &mut PreprocessorAnalysis,
+    form: FormId<ast::Form>,
+    attribute: ast::FileAttribute,
+) {
+    let source_name = attribute.original_line().and_then(|_| {
+        if elp_syntax::algo::has_errors(attribute.syntax()) {
+            return None;
+        }
+        let file = attribute.original_file()?;
+        unescape::unescape_string(&file.syntax().text().to_string()).map(|name| name.into_owned())
+    });
+    let key = BuiltInMacro::FILE.name();
+    let error = match source_name {
+        None => DirectiveError::MalformedFile,
+        Some(_) if !state.is_defined(&key) => DirectiveError::MissingFileBinding,
+        Some(source_name) => {
+            state.defined_macros.insert(key);
+            state.external_bindings.insert(key);
+            state.file_override_active = true;
+            analysis
+                .file_macro_changes
+                .push((form, FileMacroChange::Set(source_name)));
+            return;
+        }
+    };
+    analysis.directive_errors.push((form, error));
 }
 
 /// Outcome of processing a single `-ifdef`/`-ifndef`/`-if`/`-elif`/`-else`/

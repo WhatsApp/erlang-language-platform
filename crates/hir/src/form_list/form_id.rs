@@ -66,6 +66,13 @@ impl<N> fmt::Debug for FormId<N> {
 }
 
 impl<N> FormId<N> {
+    pub(crate) fn at_index(index: usize) -> Self {
+        Self {
+            raw: RawId(index.try_into().expect("form count fits in u32")),
+            _ty: PhantomData,
+        }
+    }
+
     /// Returns this form's zero-based position in its source file.
     pub fn index(self) -> usize {
         self.raw.0 as usize
@@ -122,10 +129,7 @@ impl FormIdMap {
 
     /// Enumerates all castable recovered forms, including forms skipped by lowering.
     pub fn forms(&self) -> impl Iterator<Item = FormId<ast::Form>> + '_ {
-        (0..self.source.len()).map(|id| FormId {
-            raw: RawId(id.try_into().expect("form count fits in u32")),
-            _ty: PhantomData,
-        })
+        (0..self.source.len()).map(FormId::at_index)
     }
 
     /// Returns the range in the parse paired with this map.

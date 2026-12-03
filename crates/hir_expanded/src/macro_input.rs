@@ -366,6 +366,7 @@ pub use context::MacroBoundaryKind;
 pub use context::MacroContextError;
 pub use context::ParsedExpandedForm;
 pub use context::ParsedProjection;
+pub use context::macro_directive_errors;
 
 #[cfg(test)]
 mod tests;

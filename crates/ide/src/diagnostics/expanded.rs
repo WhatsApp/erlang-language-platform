@@ -13,17 +13,21 @@
 //! comment suppression share the Legacy rules. Every eligible code without
 //! an Expanded producer is an explicit failure.
 
+use std::cell::RefCell;
+
 use elp_hir_expanded::Database as ExpandedDatabase;
 use elp_hir_expanded::macro_input::ExpansionError;
 use elp_hir_expanded::macro_input::FormExpansion;
 use elp_hir_expanded::macro_input::MacroContextError;
 use elp_hir_expanded::macro_input::ParsedExpandedForm;
+use elp_hir_expanded::macro_input::macro_directive_errors;
 #[cfg(test)]
 use elp_ide_db::LineIndexDatabase;
 #[cfg(test)]
 use elp_ide_db::elp_base_db::File;
 use elp_ide_db::metadata::elp_metadata;
 use hir::form_list::FormIdMap;
+use hir::preprocessor::DirectiveError;
 use thiserror::Error;
 
 use super::*;
@@ -57,6 +61,7 @@ struct ExpandedLinterContext<'db> {
     file_id: FileId,
     form_ids: OnceCell<Arc<FormIdMap>>,
     unavailable: OnceCell<ExpansionError>,
+    undefined_macro_uses: RefCell<FxHashSet<(hir::Name, TextRange)>>,
 }
 
 impl<'db> ExpandedLinterContext<'db> {
@@ -66,6 +71,7 @@ impl<'db> ExpandedLinterContext<'db> {
             file_id,
             form_ids: OnceCell::new(),
             unavailable: OnceCell::new(),
+            undefined_macro_uses: RefCell::default(),
         }
     }
 
@@ -78,7 +84,10 @@ impl<'db> ExpandedLinterContext<'db> {
             .get_or_init(|| self.db.file_form_list_with_source(self.file_id).1);
         form_ids
             .forms()
-            .filter(move |&form| include(form_ids.kind(form)))
+            .filter(move |&form| {
+                let kind = form_ids.kind(form);
+                kind != Some(SyntaxKind::FILE_ATTRIBUTE) && include(kind)
+            })
             .filter_map(|form| {
                 self.form_result(InFile::new(self.file_id, form).parsed_expanded_form(self.db))
             })
@@ -88,11 +97,52 @@ impl<'db> ExpandedLinterContext<'db> {
         match result {
             Ok(value) => Some(value),
             Err(ExpansionError::Context(MacroContextError::InactiveForm)) => None,
+            Err(ExpansionError::UndefinedMacro { name, location })
+                if location.file_id == self.file_id =>
+            {
+                self.undefined_macro_uses
+                    .borrow_mut()
+                    .insert((name, location.range));
+                None
+            }
             Err(error) => {
                 let _ = self.unavailable.set(error);
                 None
             }
         }
+    }
+
+    fn macro_diagnostics(&self) -> Vec<Diagnostic> {
+        let mut diagnostics = Vec::new();
+        if let Ok(errors) = macro_directive_errors(self.db, self.file_id) {
+            diagnostics.extend(errors.into_iter().map(|(range, error)| {
+                let (code, message) = match error {
+                    DirectiveError::MalformedFile => ("E1501", "badly formed 'file'".to_owned()),
+                    DirectiveError::MissingFileBinding => (
+                        "E1501",
+                        "cannot apply -file while macro FILE is undefined".to_owned(),
+                    ),
+                    DirectiveError::RedefinedPredefined(name) => {
+                        ("E1513", format!("redefining predefined macro '{name}'"))
+                    }
+                };
+                Diagnostic::error(
+                    DiagnosticCode::ErlangService(code.to_owned()),
+                    range,
+                    message,
+                )
+            }));
+        }
+        let mut uses: Vec<_> = self.undefined_macro_uses.borrow().iter().copied().collect();
+        uses.sort_by_key(|(_, range)| range.start());
+        diagnostics.extend(uses.into_iter().map(|(name, range)| {
+            Diagnostic::error(
+                DiagnosticCode::ErlangService("E1507".to_owned()),
+                range,
+                format!("undefined macro '{name}'"),
+            )
+        }));
+        diagnostics
     }
 }
 
@@ -239,6 +289,7 @@ fn collect_native_diagnostics(
             );
             res.extend(producer.diagnostics(&ctx, severity));
         }
+        res.extend(ctx.macro_diagnostics());
     }
     let labeled_syntax_errors = source.syntax_diagnostics();
     for diagnostic in &mut res {

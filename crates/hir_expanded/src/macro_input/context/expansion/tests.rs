@@ -11,8 +11,12 @@
 use elp_base_db::SourceDatabase;
 use elp_base_db::assert_eq_expected;
 use elp_base_db::eetf::Atom;
+use elp_base_db::eetf::FixInteger;
 use elp_base_db::eetf::Tuple;
 use elp_base_db::fixture::WithFixture;
+use elp_erlang_service::Format;
+use elp_erlang_service::ParseRequest;
+use elp_syntax::unescape;
 use salsa::Setter;
 
 use super::*;
@@ -999,18 +1003,278 @@ fn unsupported_configured_values_stop_expansion() {
     }
 }
 
+#[test]
+fn source_name_tracks_physical_basename_and_before_form_file_transitions() {
+    let source = r#"-module(main).
+first() -> ?FILE.
+-file("generated/alpha.hrl",17).
+second() -> ?FILE.
+-file("next/omega.hrl",29).
+third() -> ?'FILE'."#;
+    let (db, file, _) = setup(source);
+    let forms = db.file_form_list_with_source(file).1;
+    for (index, expected) in [(1, "main.erl"), (3, "alpha.hrl"), (5, "omega.hrl")] {
+        let expanded = InFile::new(file, forms.forms().nth(index).unwrap())
+            .expanded_form(&db)
+            .expect("FILE must use the active source name");
+        let token = expanded
+            .tokens()
+            .find(|token| token.kind() == SyntaxKind::STRING)
+            .unwrap();
+        let value = unescape::unescape_string(token.text()).unwrap();
+        assert_eq_expected!(expected, value.as_ref());
+    }
+}
+
+#[test]
+fn source_name_uses_call_context_through_nested_and_forwarded_expansion() {
+    let source = r#"-module(main).
+-define(NAME,?FILE).
+-define(ID(X),X).
+-define(FWD(X),?ID(X)).
+-file("generated/東京.hrl",9).
+f() -> {?NAME,?FWD(?FILE)}."#;
+    let (db, _, form) = setup(source);
+    let expanded = form.expanded_form(&db).unwrap();
+    let values = expanded
+        .tokens()
+        .filter(|token| token.kind() == SyntaxKind::STRING)
+        .map(|token| {
+            unescape::unescape_string(token.text())
+                .unwrap()
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq_expected!(vec!["東京.hrl".to_owned(), "東京.hrl".to_owned()], values);
+    let projection = expanded.projection();
+    let parsed = expanded.parse().unwrap();
+    let parsed_projection = parsed.projection();
+    for token in expanded
+        .tokens()
+        .filter(|token| token.kind() == SyntaxKind::STRING)
+    {
+        assert!(projection.physical_token_source(token).unwrap().is_none());
+        for purpose in [SourceRangePurpose::Exact, SourceRangePurpose::Substitutable] {
+            assert!(projection.token_range(token, purpose).unwrap().is_none());
+        }
+    }
+    for string in parsed.syntax().descendants().filter_map(ast::String::cast) {
+        for purpose in [SourceRangePurpose::Exact, SourceRangePurpose::Substitutable] {
+            assert!(
+                parsed_projection
+                    .range(string.syntax().text_range(), purpose)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn source_name_preserves_native_undef_redefinition_and_refreshes_source_names() {
+    let (db, _, form) = setup(
+        r#"-module(main).
+-undef(FILE).
+-define(FILE, changed).
+f() -> ?'FILE'."#,
+    );
+    assert_eq_expected!(
+        "f ( ) -> changed .",
+        significant(&form.expanded_form(&db).unwrap()).join(" ")
+    );
+    for source in [
+        r#"-module(main).
+-undef(FILE).
+f() -> ?FILE."#,
+        r#"-module(main).
+-define(FILE, changed).
+f() -> ?FILE."#,
+    ] {
+        let (db, _, form) = setup(source);
+        assert!(form.expanded_form(&db).is_err());
+    }
+    let (mut db, file, form) = setup(
+        r#"-module(main).
+-file("alpha.hrl",9).
+f() -> ?FILE."#,
+    );
+    assert!(
+        form.expanded_form(&db)
+            .unwrap()
+            .text()
+            .contains("alpha.hrl")
+    );
+    db.file(file).set_text(&mut db).to(Arc::from(
+        r#"-module(main).
+-file("beta.hrl",9).
+f() -> ?FILE."#,
+    ));
+    let form = InFile::new(
+        file,
+        db.file_form_list_with_source(file)
+            .1
+            .forms()
+            .last()
+            .unwrap(),
+    );
+    assert!(form.expanded_form(&db).unwrap().text().contains("beta.hrl"));
+}
+
+#[test]
+fn file_directive_errors_preserve_later_forms_and_bindings() {
+    let (db, file, _) = setup(
+        r#"-module(main).
+-define(OTHER, usable).
+-undef(FILE).
+-file("skipped.erl",1).
+undefined() -> ?FILE.
+-ifdef(FILE).
+inactive() -> ?FILE.
+-endif.
+-if(defined(FILE)).
+also_inactive() -> ?FILE.
+-endif.
+independent() -> ?OTHER.
+-define(FILE, again).
+redefined() -> ?FILE.
+-file("generated/next.erl",1).
+-define(FILE(X,Y), X).
+still_predefined() -> ?FILE."#,
+    );
+    let (_, map) = db.file_form_list_with_source(file);
+    let source = db.file(file).text(&db);
+    let errors = macro_directive_errors(&db, file).unwrap();
+    assert_eq_expected!(
+        vec![
+            (
+                r#"-file("skipped.erl",1)."#,
+                DirectiveError::MissingFileBinding
+            ),
+            (
+                "-define(FILE(X,Y), X).",
+                DirectiveError::RedefinedPredefined(*known::FILE)
+            ),
+        ],
+        errors
+            .into_iter()
+            .map(|(range, error)| (&source[range], error))
+            .collect::<Vec<_>>()
+    );
+    let expand = |index| InFile::new(file, map.forms().nth(index).unwrap()).expanded_form(&db);
+    assert!(matches!(
+        expand(4),
+        Err(ExpansionError::UndefinedMacro { name, location })
+            if name == *known::FILE && location.file_id == file && &source[location.range] == "?FILE"
+    ));
+    for index in [6, 9] {
+        assert!(matches!(
+            expand(index),
+            Err(ExpansionError::Context(MacroContextError::InactiveForm))
+        ));
+    }
+    for (index, expected) in [
+        (11, "independent ( ) -> usable ."),
+        (13, "redefined ( ) -> again ."),
+        (16, r#"still_predefined ( ) -> "next.erl" ."#),
+    ] {
+        assert_eq_expected!(expected, significant(&expand(index).unwrap()).join(" "));
+    }
+}
+
+#[test]
+fn malformed_file_directive_keeps_the_previous_binding() {
+    let (db, fixture) = Database::with_fixture(
+        r#"//- expect_parse_errors
+//- /app/src/main.erl
+-module(main).
+-file("active.erl",1).
+-file("broken.erl",nope).
+-export([f/0]).
+f() -> ?FILE.
+"#,
+    );
+    let file = fixture.files[0];
+    assert!(!db.parse(file).errors().is_empty());
+    let form = last_form(&db, file).expanded_form(&db).unwrap();
+    assert_eq_expected!(r#"f ( ) -> "active.erl" ."#, significant(&form).join(" "));
+}
+
+#[test]
+fn source_name_agrees_with_native_deterministic_file_context_on_same_connection() {
+    fn strings(term: &Term, values: &mut Vec<String>) {
+        match term {
+            Term::Tuple(tuple) => match tuple.elements.as_slice() {
+                [Term::Atom(tag), _, Term::List(list)] if tag.name == "string" => values.push(
+                    list.elements
+                        .iter()
+                        .map(|element| match element {
+                            Term::FixInteger(FixInteger { value }) => {
+                                char::from_u32(*value as u32).unwrap()
+                            }
+                            _ => panic!("native string character"),
+                        })
+                        .collect(),
+                ),
+                [Term::Atom(tag), _, Term::ByteList(list)] if tag.name == "string" => {
+                    values.push(list.bytes.iter().map(|byte| char::from(*byte)).collect())
+                }
+                elements => elements.iter().for_each(|element| strings(element, values)),
+            },
+            Term::List(list) => list
+                .elements
+                .iter()
+                .for_each(|element| strings(element, values)),
+            _ => {}
+        }
+    }
+    for source in [
+        r#"-module(main).
+f() -> {?FILE,?'FILE'}."#,
+        r#"-module(main).
+-define(NAME,?FILE).
+-file("generated/東京.hrl",9).
+f() -> {?NAME,?FILE}."#,
+    ] {
+        let (db, file, form) = setup(source);
+        let expanded = form.expanded_form(&db).unwrap();
+        let connection = elp_erlang_service::Connection::start().expect("start EPP oracle");
+        let native = connection.request_parse(
+            ParseRequest {
+                options: vec![],
+                file_id: file,
+                path: "main.erl".into(),
+                format: Format::OffsetEtf,
+                file_text: source.into(),
+            },
+            || (),
+            &|_, _, _| None,
+        );
+        assert!(
+            native.errors.is_empty(),
+            "native FILE context must complete: {:?}",
+            native.errors
+        );
+        let mut native_values = Vec::new();
+        strings(
+            &Term::decode(native.ast.as_slice()).unwrap(),
+            &mut native_values,
+        );
+        let expanded_values = expanded
+            .tokens()
+            .filter(|token| token.kind() == SyntaxKind::STRING)
+            .map(|token| {
+                unescape::unescape_string(token.text())
+                    .unwrap()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            native_values, expanded_values,
+            "the same selected compiler agrees on active deterministic source names"
+        );
+    }
+}
+
 mod configured_dictionary;
 mod function_context;
 mod predefinitions;
-
-#[test]
-fn file_macro_expands_to_the_physical_basename() {
-    let source = r#"-module(main).
-f() -> {?FILE, ?'FILE'}."#;
-    let (db, _, form) = setup(source);
-    let expanded = form.expanded_form(&db).unwrap();
-    assert_eq_expected!(
-        r#"f ( ) -> { "main.erl" , "main.erl" } ."#,
-        significant(&expanded).join(" ")
-    );
-}

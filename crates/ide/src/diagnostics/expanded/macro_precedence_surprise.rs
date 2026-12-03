@@ -449,6 +449,65 @@ mod tests {
     use crate::tests::assert_fixture_annotations;
     use crate::tests::convert_diagnostics_to_annotations;
 
+    #[test]
+    fn reports_file_macro_errors_and_lints_later_forms() {
+        let source = r#"//- /app/src/main.erl
+-module(main).
+-define(M, 1 + 2).
+-undef(FILE).
+-file("skipped.erl",1).
+undefined() -> ?FILE.
+first() -> 3 * ?M.
+-define(FILE, again).
+-file("generated/next.erl",1).
+-define(FILE(X,Y), X).
+second() -> {?FILE, 4 * ?M}.
+"#;
+        let (db, fixture) = ExpandedDatabase::with_fixture(source);
+        let file_id = fixture.files[0];
+        let (diagnostics, unavailable) = native_diagnostics_with_unavailable(
+            &db,
+            &w0039_config(),
+            &DiagnosticsTrigger::Cli,
+            file_id,
+        )
+        .unwrap();
+        assert!(unavailable.is_none());
+        let text = db.file(file_id).text(&db);
+        let mut errors: Vec<_> = diagnostics
+            .normal
+            .iter()
+            .filter(|diagnostic| matches!(diagnostic.code, DiagnosticCode::ErlangService(_)))
+            .map(|diagnostic| {
+                (
+                    diagnostic.range.start(),
+                    diagnostic.code.as_code(),
+                    &text[diagnostic.range],
+                )
+            })
+            .collect();
+        errors.sort_by_key(|(offset, _, _)| *offset);
+        assert_eq_expected!(
+            vec![
+                ("E1501".to_owned(), r#"-file("skipped.erl",1)."#),
+                ("E1507".to_owned(), "?FILE"),
+                ("E1513".to_owned(), "-define(FILE(X,Y), X)."),
+            ],
+            errors
+                .into_iter()
+                .map(|(_, code, source)| (code, source))
+                .collect::<Vec<_>>()
+        );
+        assert_eq_expected!(
+            2,
+            diagnostics
+                .normal
+                .iter()
+                .filter(|diagnostic| diagnostic.code == DiagnosticCode::MacroPrecedenceEscape)
+                .count()
+        );
+    }
+
     fn w0039_config() -> DiagnosticsConfig {
         DiagnosticsConfig::default()
             .configure_diagnostics(&LintConfig::default(), &["W0039".to_owned()], &[])
@@ -1516,5 +1575,30 @@ f() -> {?'FUNCTION_NAME',?FUNCTION_NAME,3 * ?M}.
         assert_eq_expected!(source.replace("3 * ?M", "3 * (?M)"), edited);
         db.file(file).set_text(&mut db).to(Arc::from(edited));
         assert!(fixture_diagnostics(&db, file).is_empty());
+    }
+
+    #[test]
+    fn expanded_w0039_active_file_name_preserves_independent_physical_fixes() {
+        let source = r#"-module(main).
+-define(NAME, ?FILE).
+-define(M, 1 + 2).
+-file("generated/header.hrl",17).
+f() -> {?NAME, 3 * ?M}.
+"#;
+        assert_eq_expected!(vec!["?M".to_owned()], slices(source));
+        let result = diagnostics(source);
+        let fix = &result[0].fixes.as_ref().unwrap()[0];
+        assert_eq_expected!("macro_precedence_add_parens", fix.id.0);
+        let mut edited = source.to_owned();
+        fix.source_change
+            .as_ref()
+            .unwrap()
+            .source_file_edits
+            .values()
+            .next()
+            .unwrap()
+            .apply(&mut edited);
+        assert_eq_expected!(source.replace("3 * ?M", "3 * (?M)"), edited);
+        assert!(diagnostics(&edited).is_empty());
     }
 }

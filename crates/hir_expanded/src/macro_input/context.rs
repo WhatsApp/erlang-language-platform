@@ -15,6 +15,7 @@ use elp_base_db::App;
 use elp_base_db::Project;
 use elp_base_db::eetf::Term;
 use fxhash::FxHashMap;
+use fxhash::FxHashSet;
 use hir::BuiltInMacro;
 use hir::FormList;
 use hir::InFile;
@@ -22,6 +23,10 @@ use hir::MacroName;
 use hir::db::DefDatabase;
 use hir::form_list::FormIdMap;
 use hir::form_list::PPConditionResult;
+#[cfg(test)]
+use hir::known;
+use hir::preprocessor::DirectiveError;
+use hir::preprocessor::FileMacroChange;
 use hir::preprocessor::MacroEnvironment;
 use hir::preprocessor::PreprocessorAnalysis;
 use hir::preprocessor::PreprocessorFailure;
@@ -63,6 +68,7 @@ impl DefinitionValue {
 struct Definitions {
     written: Arc<FxHashMap<MacroName, InFile<DefineId>>>,
     values: Arc<FxHashMap<MacroName, DefinitionValue>>,
+    hidden_written: Arc<FxHashSet<Name>>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -79,7 +85,7 @@ struct ContextData {
 impl ContextData {
     fn before_form(&self, id: FormId<ast::Form>) -> Option<Result<Definitions, MacroContextError>> {
         self.form_id_map.range(id)?;
-        if let Some(failure) = self.analysis.failure_before(id.index()) {
+        if let Some(failure) = self.analysis.failure_before(id) {
             return Some(Err(match failure {
                 PreprocessorFailure::Include => MacroContextError::IncludeResolution,
                 PreprocessorFailure::Conditional => MacroContextError::ConditionalSelection,
@@ -87,6 +93,10 @@ impl ContextData {
                     MacroContextError::RedefinedPredefined { name }
                 }
             }));
+        }
+        let errors = self.analysis.directive_errors();
+        if let Ok(index) = errors.binary_search_by_key(&id.index(), |(form, _)| form.index()) {
+            return Some(Err(errors[index].1.into()));
         }
         let pp_ctx = self
             .form_id_map
@@ -106,7 +116,7 @@ impl ContextData {
             .cloned()
             .unwrap_or_default();
         let external = pp_ctx.and_then(|ctx| self.macro_defs.external_bindings_for_env(ctx.env));
-        let values = match external {
+        let mut values = match external {
             Some(external) if !self.values.keys().all(|name| external.contains(name)) => Arc::new(
                 self.values
                     .iter()
@@ -116,7 +126,27 @@ impl ContextData {
             ),
             _ => self.values.clone(),
         };
-        Some(Ok(Definitions { written, values }))
+        let mut hidden_written = FxHashSet::default();
+        let changes = self.analysis.file_macro_changes();
+        let previous = changes.partition_point(|(form, _)| form.index() < id.index());
+        if let Some((_, FileMacroChange::Set(source_name))) = changes[..previous].last() {
+            let key = BuiltInMacro::FILE.name();
+            hidden_written.insert(*key.name());
+            Arc::make_mut(&mut values).insert(
+                key,
+                DefinitionValue::Predefined {
+                    kind: BuiltInMacroKind::Fixed(BuiltInMacro::FILE),
+                    value: BuiltInMacroValue::String(
+                        deterministic_source_name(source_name).to_owned(),
+                    ),
+                },
+            );
+        }
+        Some(Ok(Definitions {
+            written,
+            values,
+            hidden_written: Arc::new(hidden_written),
+        }))
     }
 }
 
@@ -125,6 +155,8 @@ impl ContextData {
 pub enum MacroContextError {
     #[error("malformed preprocessor directive")]
     InvalidDirective,
+    #[error("cannot apply -file while macro FILE is undefined")]
+    FileDirectiveWithoutFile,
     #[error("project context for {0:?} is unavailable")]
     MissingProjectContext(FileId),
     #[error("include resolution is not available")]
@@ -151,17 +183,45 @@ pub enum MacroContextError {
     StaleContext,
 }
 
+impl From<DirectiveError> for MacroContextError {
+    fn from(error: DirectiveError) -> Self {
+        match error {
+            DirectiveError::MalformedFile => Self::InvalidDirective,
+            DirectiveError::MissingFileBinding => Self::FileDirectiveWithoutFile,
+            DirectiveError::RedefinedPredefined(name) => Self::RedefinedPredefined { name },
+        }
+    }
+}
+
+/// Recoverable macro directive errors, anchored to the directive or macro use.
+pub fn macro_directive_errors(
+    db: &dyn DefDatabase,
+    file_id: FileId,
+) -> Result<Vec<(TextRange, DirectiveError)>, MacroContextError> {
+    let context = file_macro_availability_interned(db, InternedFileId::new(db, file_id))?;
+    Ok(context
+        .analysis
+        .directive_errors()
+        .iter()
+        .filter_map(|(form, error)| Some((context.form_id_map.range(*form)?, *error)))
+        .collect())
+}
+
 fn resolve_definition(
     definitions: &Definitions,
     name: MacroName,
 ) -> Result<(DefinitionValue, bool), MacroContextError> {
     let get = |key| {
-        definitions
-            .written
-            .get(&key)
-            .copied()
-            .map(DefinitionValue::Written)
-            .or_else(|| definitions.values.get(&key).cloned())
+        definitions.values.get(&key).cloned().or_else(|| {
+            if definitions.hidden_written.contains(key.name()) {
+                return None;
+            }
+            definitions
+                .written
+                .get(&key)
+                .copied()
+                .map(DefinitionValue::Written)
+        })
     };
     if let Some(value) = get(name) {
         if matches!(value, DefinitionValue::UndefinedPredefined) {
@@ -170,10 +230,11 @@ fn resolve_definition(
         return Ok((value, name.arity().is_some()));
     }
     if name.arity().is_some()
-        && definitions
-            .written
-            .keys()
-            .any(|key| key.name() == name.name() && key.arity().is_some())
+        && definitions.written.keys().any(|key| {
+            key.name() == name.name()
+                && key.arity().is_some()
+                && !definitions.hidden_written.contains(key.name())
+        })
     {
         return Err(MacroContextError::WrongArity { name: *name.name() });
     }
@@ -181,6 +242,13 @@ fn resolve_definition(
         .filter(|value| !matches!(value, DefinitionValue::UndefinedPredefined))
         .map(|value| (value, false))
         .ok_or(MacroContextError::Unresolved { name: *name.name() })
+}
+
+fn deterministic_source_name(path: &str) -> &str {
+    path.rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
 }
 
 fn file_macro_contexts(
@@ -298,7 +366,7 @@ fn file_macro_contexts_impl(
     let environment = expanded_environment(db, file_id, &values);
     let analysis = db.file_preprocessor_analysis(file_id, environment.clone());
     let macro_defs = if compute_macro_defs {
-        db.file_macro_defs(file_id, environment)
+        db.file_macro_defs(file_id, environment.clone())
     } else {
         Arc::default()
     };

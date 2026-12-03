@@ -35,6 +35,8 @@ pub enum ExpansionError {
     MissingSource(FileId),
     #[error("a macro definition is not an expanded form")]
     MacroDefinition,
+    #[error("undefined macro '{name}'")]
+    UndefinedMacro { name: Name, location: FileRange },
     #[error("malformed macro argument list")]
     MalformedCall,
     #[error("circular expansion of macro {name}")]
@@ -328,9 +330,11 @@ impl ExpandedForm<'_> {
     }
 }
 
-fn physical_range(db: &Database, source: PhysicalSource) -> Result<FileRange, ExpansionError> {
-    let physical = db
-        .file_form_list_with_source(source.form.file_id)
+fn physical_range(
+    db: &dyn DefDatabase,
+    source: PhysicalSource,
+) -> Result<FileRange, ExpansionError> {
+    let physical = crate::file_form_list_with_source(db, source.form.file_id)
         .1
         .range(source.form.value)
         .ok_or(ExpansionError::InvalidForm)?;
@@ -729,7 +733,24 @@ impl<'input> Engine<'input> {
                 .as_ref()
                 .and_then(|args| args.argument_ranges.len().try_into().ok());
             let written = MacroName::new(name, arity);
-            let (value, consumes) = resolve_definition(self.definitions, written)?;
+            let (value, consumes) = match resolve_definition(self.definitions, written) {
+                Err(MacroContextError::Unresolved { .. }) if name == *known::FILE => {
+                    let (mut source, _) = self.call_source(&tokens, question, None)?;
+                    let mut parent = tokens[question].origin.expansion();
+                    while source.form != self.root
+                        && let Some(index) = parent
+                    {
+                        let expansion = &self.expansions[index.0];
+                        source = expansion.source;
+                        parent = expansion.parent;
+                    }
+                    return Err(ExpansionError::UndefinedMacro {
+                        name,
+                        location: physical_range(self.db, source)?,
+                    });
+                }
+                definition => definition?,
+            };
             let key = if consumes {
                 written
             } else {

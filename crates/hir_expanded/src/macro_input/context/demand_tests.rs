@@ -278,3 +278,55 @@ f() -> ?UNUSED."#,
         assert_eq_expected!(reference != "UNUSED", requested);
     }
 }
+
+#[test]
+fn physical_file_replacement_masks_written_overloads_without_overwriting_shared_environment() {
+    let (db, file, _) = observed_fixture(
+        r#"-module(main).
+-undef(FILE).
+-define(FILE,before).
+-define(FILE(X),X).
+before_file() -> {?'FILE',?'FILE'(payload)}.
+-file("next.erl",1).
+after_file() -> {?FILE,?'FILE'(payload)}.
+-undef(FILE).
+-define(FILE,again).
+last() -> ?FILE."#,
+    );
+    let context = file_macro_contexts(&db, file).unwrap();
+    let before = context
+        .before_form(context.form_id_map.forms().nth(4).unwrap())
+        .unwrap()
+        .unwrap();
+    let after = context
+        .before_form(context.form_id_map.forms().nth(6).unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&before.written, &after.written),
+        "FILE changes the physical overlay, not the existing written environment snapshot"
+    );
+    assert!(!Arc::ptr_eq(&before.values, &after.values));
+    assert!(!before.hidden_written.contains(&*known::FILE));
+    assert!(after.hidden_written.contains(&*known::FILE));
+    for (index, expected) in [
+        (4, "before_file ( ) -> { before , payload } ."),
+        (
+            6,
+            r#"after_file ( ) -> { "next.erl" , "next.erl" ( payload ) } ."#,
+        ),
+        (9, "last ( ) -> again ."),
+    ] {
+        let form = InFile::new(file, context.form_id_map.forms().nth(index).unwrap());
+        let expanded = form.expanded_form(&db).unwrap();
+        assert_eq_expected!(
+            expected,
+            expanded
+                .tokens()
+                .filter(|token| !token.kind().is_trivia())
+                .map(|token| token.text())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+}
