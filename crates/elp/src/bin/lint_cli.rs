@@ -1235,7 +1235,7 @@ fn report_filtered_diagnostics(
             IdeDiagnosticContext {
                 analysis,
                 file_id: *file_id,
-                path: Some(relative_path),
+                path: Some(&relative_path),
                 use_cli_severity: args.uses_cli_severity(),
                 arc_patch: args.arc_patch,
             },

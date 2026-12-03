@@ -452,7 +452,7 @@ fn print_single_result(
                 diag,
                 &analysis,
                 *file_id,
-                relative_path,
+                &relative_path,
                 false,
                 args.format,
                 cli,
@@ -491,7 +491,7 @@ fn print_single_result(
 
             // Only show path when showing source context
             let path_to_show = if show_source {
-                Some(relative_path)
+                Some(relative_path.as_path())
             } else {
                 None
             };

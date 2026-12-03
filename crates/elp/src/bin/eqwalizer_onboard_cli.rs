@@ -301,7 +301,10 @@ fn relative_path(analysis: &Analysis, loaded: &LoadResult, file_id: FileId) -> R
     let root = analysis
         .project_root(file_id)?
         .context("could not find the project root")?;
-    Ok(reporting::get_relative_path(&root, &loaded.file_path(file_id)).to_path_buf())
+    Ok(reporting::get_relative_path(
+        &root,
+        &loaded.file_path(file_id),
+    ))
 }
 
 /// Inserts the `-typing([eqwalizer]).` attribute on the line after the
