@@ -773,6 +773,20 @@ f() -> ?S(changed)."#,
 #[test]
 fn unimplemented_contextual_capabilities_remain_explicit() {
     let (db, _, form) = setup("f() -> ?LINE.");
+    let expanded = form.expanded_form(&db).unwrap();
+    let line = expanded
+        .tokens()
+        .find(|token| token.kind() == SyntaxKind::INTEGER)
+        .unwrap();
+    assert_eq_expected!("0", line.text());
+    assert!(matches!(
+        line.origin(),
+        ExpandedTokenOrigin::BuiltIn {
+            kind: BuiltInMacro::LINE,
+            ..
+        }
+    ));
+    let (db, _, form) = setup("f() -> ?MODULE.");
     assert!(matches!(
         form.expanded_form(&db),
         Err(ExpansionError::UnsupportedBuiltin { .. })
@@ -817,6 +831,87 @@ g() -> ok."#,
             MacroContextError::ConditionalSelection
         ))
     ));
+}
+
+#[test]
+fn expanded_line_matches_service_for_direct_nested_and_forwarded_calls() {
+    for (source, expected) in [
+        ("f() -> ?LINE.", vec!["0"]),
+        (
+            r#"f() -> ?
+LINE."#,
+            vec!["0"],
+        ),
+        (
+            r#"-define(AT, ?LINE).
+-define(ID(X), X).
+-define(FWD(X), ?ID(X)).
+f() ->
+    {?AT,
+     ?FWD(
+         ?LINE),
+     ?LINE}."#,
+            vec!["0", "0", "0"],
+        ),
+        (
+            r#"-define(AT, ?LINE).
+-define(ID(X), {X,X}).
+f() -> ?ID(
+    ?AT)."#,
+            vec!["0", "0"],
+        ),
+    ] {
+        let (db, _, form) = setup(source);
+        let expanded = form.expanded_form(&db).expect("valid LINE must expand");
+        assert_eq_expected!(
+            expected,
+            expanded
+                .tokens()
+                .filter(|token| token.kind() == SyntaxKind::INTEGER)
+                .map(ExpandedTokenId::text)
+                .collect::<Vec<_>>()
+        );
+        assert!(expanded.parse().is_ok());
+    }
+}
+
+#[test]
+fn expanded_line_has_display_provenance_but_no_physical_edit_projection() {
+    let (db, file, form) = setup(
+        r#"-define(AT, ?LINE).
+f() -> ?AT."#,
+    );
+    let expanded = form.expanded_form(&db).unwrap();
+    let line = expanded
+        .tokens()
+        .find(|token| token.kind() == SyntaxKind::INTEGER)
+        .unwrap();
+    let projection = expanded.projection();
+    assert_eq_expected!(None, projection.physical_token_source(line).unwrap());
+    for purpose in [SourceRangePurpose::Exact, SourceRangePurpose::Substitutable] {
+        assert_eq_expected!(None, projection.token_range(line, purpose).unwrap());
+    }
+    let display = projection
+        .token_range(line, SourceRangePurpose::Display)
+        .unwrap()
+        .unwrap();
+    assert_eq_expected!(file, display.file_id);
+    assert_eq_expected!("?AT", &db.file(file).text(&db)[display.range]);
+    let parsed = expanded.parse().unwrap();
+    let integer = parsed
+        .syntax()
+        .descendants()
+        .find_map(ast::Integer::cast)
+        .unwrap();
+    let parsed_projection = parsed.projection();
+    for purpose in [SourceRangePurpose::Exact, SourceRangePurpose::Substitutable] {
+        assert_eq_expected!(
+            None,
+            parsed_projection
+                .range(integer.syntax().text_range(), purpose)
+                .unwrap()
+        );
+    }
 }
 
 fn configured(value: &str) -> (Database, InFile<FormId<ast::Form>>) {

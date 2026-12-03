@@ -17,6 +17,7 @@ use elp_base_db::SourceDatabase;
 use hir::BuiltInMacro;
 use hir::FormId;
 use hir::InFile;
+use hir::known;
 use salsa::Database as _;
 
 use super::*;
@@ -76,6 +77,10 @@ enum Origin {
     },
     Flag(ExpansionIndex),
     Configured(ExpansionIndex),
+    BuiltIn {
+        expansion: ExpansionIndex,
+        kind: BuiltInMacro,
+    },
     Separator,
 }
 
@@ -85,6 +90,7 @@ impl Origin {
             Self::Definition(expansion)
             | Self::Flag(expansion)
             | Self::Configured(expansion)
+            | Self::BuiltIn { expansion, .. }
             | Self::Stringified { expansion, .. }
             | Self::Argument { expansion, .. } => Some(*expansion),
             Self::Direct | Self::Separator => None,
@@ -196,6 +202,10 @@ pub enum ExpandedTokenOrigin<'form> {
     ConfiguredValue {
         expansion: ExpansionId<'form>,
     },
+    BuiltIn {
+        expansion: ExpansionId<'form>,
+        kind: BuiltInMacro,
+    },
     GeneratedSeparator,
 }
 
@@ -251,6 +261,13 @@ impl<'form> ExpandedTokenId<'form> {
             },
             Origin::Configured(index) => ExpandedTokenOrigin::ConfiguredValue {
                 expansion: expansion(index),
+            },
+            Origin::BuiltIn {
+                expansion: index,
+                kind,
+            } => ExpandedTokenOrigin::BuiltIn {
+                expansion: expansion(index),
+                kind,
             },
             Origin::Separator => ExpandedTokenOrigin::GeneratedSeparator,
         }
@@ -642,6 +659,36 @@ impl<'input> Engine<'input> {
         {
             self.db.unwind_if_revision_cancelled();
             let name = Name::resolve(tokens[name_index].text());
+            if name == *known::LINE && tokens[name_index].kind == SyntaxKind::VAR {
+                if self.expansions.len() >= 128 {
+                    return Err(ExpansionError::ExpansionLimit);
+                }
+                let (source, arguments) = self.call_source(&tokens, question, None)?;
+                let expansion = ExpansionIndex(self.expansions.len());
+                self.expansions.push(Expansion {
+                    key: BuiltInMacro::LINE.name(),
+                    source,
+                    arguments,
+                    parent: tokens[question].origin.expansion(),
+                    recursion_parent: tokens[question].recursion_parent,
+                });
+                tokens.splice(
+                    question..name_index + 1,
+                    [TokenData {
+                        kind: SyntaxKind::INTEGER,
+                        // The Erlang service's `elp_scan:line/1` returns zero.
+                        text: SmolStr::new_static("0"),
+                        source: None,
+                        origin: Origin::BuiltIn {
+                            expansion,
+                            kind: BuiltInMacro::LINE,
+                        },
+                        recursion_parent: Some(expansion),
+                        membership: tokens[question].membership,
+                    }],
+                );
+                continue;
+            }
             if BuiltInMacro::is_built_in_name(&name) {
                 return Err(ExpansionError::UnsupportedBuiltin { name });
             }

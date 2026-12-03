@@ -457,6 +457,7 @@ impl ParsedProjection<'_> {
                 Origin::Definition(_) => use_site = false,
                 Origin::Flag(_)
                 | Origin::Configured(_)
+                | Origin::BuiltIn { .. }
                 | Origin::Stringified { .. }
                 | Origin::Separator => verbatim = false,
             }
