@@ -103,17 +103,13 @@ mod tests {
     use std::sync::Arc;
 
     use vfs::FileId;
-    use vfs::VfsPath;
 
     use super::FileMap;
     use crate::LineEndings;
     use crate::SourceDatabase;
     use crate::assert_eq_expected;
+    use crate::fixture::fixture_vfs_path;
     use crate::test_db::TestDB;
-
-    fn path(path: &str) -> VfsPath {
-        VfsPath::new_real_path(path.to_string())
-    }
 
     fn set_exists(db: &mut TestDB, file_id: FileId, exists: bool) {
         let contents = exists.then(|| (Arc::from(""), LineEndings::Unix));
@@ -124,17 +120,17 @@ mod tests {
     fn interning_allocates_one_dense_id_per_path() {
         let db = TestDB::default();
         let file_map = FileMap::default();
-        let ids = ["/a.erl", "/b.erl", "/a.erl"].map(|p| file_map.intern(&db, path(p)));
+        let ids = ["/a.erl", "/b.erl", "/a.erl"].map(|p| file_map.intern(&db, fixture_vfs_path(p)));
 
         assert_eq_expected!([0, 1, 0].map(FileId::from_raw), ids);
-        assert_eq_expected!(&path("/b.erl"), db.file(ids[1]).path(&db));
+        assert_eq_expected!(&fixture_vfs_path("/b.erl"), db.file(ids[1]).path(&db));
     }
 
     #[test]
     fn a_file_keeps_its_id_when_deleted_and_recreated() {
         let mut db = TestDB::default();
         let file_map = FileMap::default();
-        let id = file_map.intern(&db, path("/a.erl"));
+        let id = file_map.intern(&db, fixture_vfs_path("/a.erl"));
         let file = db.file(id);
         assert_eq_expected!(false, file.exists(&db));
 
@@ -143,8 +139,8 @@ mod tests {
 
         set_exists(&mut db, id, false);
         assert_eq_expected!(false, file.exists(&db));
-        assert_eq_expected!(id, file_map.intern(&db, path("/a.erl")));
-        assert_eq_expected!(Some(id), file_map.file_id(&path("/a.erl")));
+        assert_eq_expected!(id, file_map.intern(&db, fixture_vfs_path("/a.erl")));
+        assert_eq_expected!(Some(id), file_map.file_id(&fixture_vfs_path("/a.erl")));
 
         set_exists(&mut db, id, true);
         assert_eq_expected!(true, file.exists(&db));
@@ -156,13 +152,13 @@ mod tests {
         let mut db = TestDB::default();
         let file_map = FileMap::default();
         for (p, exists) in [("/c.erl", true), ("/a.erl", false), ("/b.erl", true)] {
-            let id = file_map.intern(&db, path(p));
+            let id = file_map.intern(&db, fixture_vfs_path(p));
             set_exists(&mut db, id, exists);
         }
 
         let expected = vec![
-            (FileId::from_raw(0), path("/c.erl")),
-            (FileId::from_raw(2), path("/b.erl")),
+            (FileId::from_raw(0), fixture_vfs_path("/c.erl")),
+            (FileId::from_raw(2), fixture_vfs_path("/b.erl")),
         ];
         assert_eq_expected!(expected, file_map.existing_files(&db));
     }
@@ -172,7 +168,7 @@ mod tests {
         let mut db = TestDB::default();
         let file_map = FileMap::default();
         for (p, exists) in [("/a.erl", true), ("/b.erl", false)] {
-            let id = file_map.intern(&db, path(p));
+            let id = file_map.intern(&db, fixture_vfs_path(p));
             set_exists(&mut db, id, exists);
         }
 

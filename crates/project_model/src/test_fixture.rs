@@ -87,6 +87,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::fs::File;
 use std::io::Write;
@@ -116,6 +117,7 @@ use crate::AppType;
 use crate::ProjectAppData;
 use crate::filesystem_root;
 use crate::otp::Otp;
+use crate::slash_separated_path;
 use crate::temp_dir::TempDir;
 
 /// The absolute path a `/`-rooted test path stands for: the same path below
@@ -129,6 +131,17 @@ pub fn fixture_abs_path(path: &str) -> AbsPathBuf {
     path.split('/')
         .filter(|component| !component.is_empty())
         .fold(filesystem_root(), |dir, component| dir.join(component))
+}
+
+/// The `/`-rooted spelling of a path below [`filesystem_root`], the inverse
+/// of [`fixture_abs_path`], for test output that is the same on every
+/// platform. Other paths stay as they are.
+pub fn fixture_display_path(path: impl fmt::Display) -> String {
+    let path = path.to_string();
+    match Utf8Path::new(&path).strip_prefix(filesystem_root()) {
+        Ok(relative) => format!("/{}", slash_separated_path(relative)),
+        Err(_) => path,
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

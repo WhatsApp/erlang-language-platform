@@ -153,6 +153,11 @@ impl Builder {
     }
 }
 
+/// The VFS path of a `/`-rooted test path: see [`fixture_abs_path`].
+pub fn fixture_vfs_path(path: &str) -> VfsPath {
+    VfsPath::from(fixture_abs_path(path))
+}
+
 impl Fixture {
     /// Loads the files of `test_fixture` into `db` and a new file map, sets
     /// their source roots, and lowers the fixture's project as the language
@@ -676,7 +681,7 @@ foo() -> ?BAR.
     }
 
     #[test]
-    #[should_panic(expected = "the fixture lists /src/a.erl more than once")]
+    #[should_panic(expected = "a.erl more than once")]
     fn a_repeated_path_panics() {
         TestDB::with_fixture(
             r#"

@@ -1291,7 +1291,6 @@ mod tests {
     use std::sync::Arc;
 
     use vfs::FileId;
-    use vfs::VfsPath;
 
     use crate::File;
     use crate::LineEndings;
@@ -1323,7 +1322,7 @@ mod tests {
     #[test]
     fn setting_identical_contents_does_not_rerun_dependent_queries() {
         let mut db = TestDB::default();
-        let path = VfsPath::new_real_path("/a.erl".to_string());
+        let path = crate::fixture::fixture_vfs_path("/a.erl");
         let contents = Some((Arc::from("-module(a)."), LineEndings::Unix));
         let file = File::create(&db, FileId::from_raw(0), path, contents);
         assert_eq_expected!(1, executions(&db, file));
