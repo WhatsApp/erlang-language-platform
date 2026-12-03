@@ -13,8 +13,12 @@
 
 use elp_base_db::App;
 use elp_base_db::Project;
+use elp_base_db::eetf::Atom;
+use elp_base_db::eetf::BigInteger;
+use elp_base_db::eetf::FixInteger;
 use elp_base_db::eetf::Term;
 use fxhash::FxHashMap;
+use hir::BuiltInMacro;
 use hir::FormList;
 use hir::InFile;
 use hir::MacroName;
@@ -33,6 +37,7 @@ enum DefinitionValue {
     Written(InFile<DefineId>),
     Flag,
     Configured(Term),
+    Predefined { kind: BuiltInMacroKind, value: Term },
 }
 
 #[derive(Debug, PartialEq)]
@@ -59,6 +64,9 @@ impl ContextData {
             return Some(Err(match failure {
                 PreprocessorFailure::Include => MacroContextError::IncludeResolution,
                 PreprocessorFailure::Conditional => MacroContextError::ConditionalSelection,
+                PreprocessorFailure::RedefinedPredefined(name) => {
+                    MacroContextError::RedefinedPredefined { name }
+                }
             }));
         }
         let pp_ctx = self
@@ -110,6 +118,8 @@ pub enum MacroContextError {
     ParseTransform,
     #[error("configured macro is not an atom or a name/value pair")]
     InvalidConfiguration,
+    #[error("cannot redefine predefined macro {name} without undefining it")]
+    RedefinedPredefined { name: Name },
     #[error("macro {name} is unavailable in this context")]
     Unresolved { name: Name },
     #[error("macro {name} has no matching function-like arity")]
@@ -181,7 +191,35 @@ fn file_macro_contexts_impl(
     if !app.parse_transforms(db).is_empty() {
         return Err(MacroContextError::ParseTransform);
     }
-    let mut values = Arc::new(FxHashMap::default());
+    let project = app.project(db);
+    let mut values = FxHashMap::default();
+    for (name, kind, value) in [
+        (
+            BuiltInMacro::LINE.name(),
+            BuiltInMacroKind::Fixed(BuiltInMacro::LINE),
+            Term::from(FixInteger::from(1)),
+        ),
+        (
+            BuiltInMacro::MACHINE.name(),
+            BuiltInMacroKind::Fixed(BuiltInMacro::MACHINE),
+            Term::from(Atom::from(hir::known::ELP.as_str())),
+        ),
+        (
+            MacroName::new(*hir::known::BEAM, None),
+            BuiltInMacroKind::MachineFlag,
+            Term::from(Atom::from("true")),
+        ),
+        (
+            BuiltInMacro::OTP_RELEASE.name(),
+            BuiltInMacroKind::Fixed(BuiltInMacro::OTP_RELEASE),
+            Term::from(BigInteger::from(u64::from(
+                BuiltInMacro::legacy_otp_release(),
+            ))),
+        ),
+    ] {
+        values.insert(name, DefinitionValue::Predefined { kind, value });
+    }
+    let mut values = Arc::new(values);
     Arc::make_mut(&mut values).insert(
         MacroName::new(Name::from_erlang_service("ELP_ERLANG_SERVICE"), None),
         DefinitionValue::Flag,
@@ -200,14 +238,20 @@ fn file_macro_contexts_impl(
             }
             _ => return Err(MacroContextError::InvalidConfiguration),
         };
-        Arc::make_mut(&mut values)
-            .insert(MacroName::new(Name::from_erlang_service(name), None), value);
+        let key = MacroName::new(Name::from_erlang_service(name), None);
+        if matches!(values.get(&key), Some(DefinitionValue::Predefined { .. })) {
+            return Err(MacroContextError::RedefinedPredefined { name: *key.name() });
+        }
+        Arc::make_mut(&mut values).insert(key, value);
     }
     let (form_list, form_id_map) = crate::file_form_list_with_source(db, file_id);
     let environment = Arc::new(
         (*db.project_macro_environment(file_id))
             .clone()
-            .for_expanded_forms(),
+            .for_expanded_forms()
+            .with_predefined_macros(values.iter().filter_map(|(name, value)| {
+                matches!(value, DefinitionValue::Predefined { .. }).then_some(*name)
+            })),
     );
     let analysis = db.file_preprocessor_analysis(file_id, environment.clone());
     let macro_defs = if compute_macro_defs {
@@ -217,7 +261,7 @@ fn file_macro_contexts_impl(
     };
     Ok(Arc::new(ContextData {
         app,
-        project: app.project(db),
+        project,
         form_list,
         form_id_map,
         analysis,
@@ -229,6 +273,7 @@ fn file_macro_contexts_impl(
 #[cfg(test)]
 mod demand_tests;
 mod expansion;
+pub use expansion::BuiltInMacroKind;
 pub use expansion::ExpandedForm;
 pub use expansion::ExpandedProjection;
 pub use expansion::ExpandedTokenId;

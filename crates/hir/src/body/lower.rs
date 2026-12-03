@@ -3455,11 +3455,7 @@ impl<'a> Ctx<'a> {
             }
             BuiltInMacro::MACHINE => Some(Literal::Atom(Atom::new(&known::ELP))),
             BuiltInMacro::OTP_RELEASE => {
-                // Use real OTP version if available, otherwise default to 2000
-                let version = elp_base_db::Otp::version()
-                    .and_then(|v| v.parse::<u32>().ok())
-                    .unwrap_or(2000);
-                Some(Literal::Integer(version.into()))
+                Some(Literal::Integer(BuiltInMacro::legacy_otp_release().into()))
             }
         }
     }

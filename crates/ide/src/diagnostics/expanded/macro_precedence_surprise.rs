@@ -1444,6 +1444,30 @@ f(?ARGS) -> {?FUNCTION_NAME, ?FUNCTION_ARITY, 3 * ?M}.
     }
 
     #[test]
+    fn expanded_w0039_runtime_dictionary_preserves_independent_physical_fixes() {
+        let source = r#"-module(main).
+-define(M, 1 + 2).
+f() -> {?MACHINE,?OTP_RELEASE,?'LINE',3 * ?M}.
+"#;
+        let result = diagnostics(source);
+        assert_eq_expected!(vec!["?M".to_owned()], slices(source));
+        let fix = &result[0].fixes.as_ref().unwrap()[0];
+        assert_eq_expected!("macro_precedence_add_parens", fix.id.0);
+        let mut edited = source.to_owned();
+        fix.source_change
+            .as_ref()
+            .unwrap()
+            .source_file_edits
+            .values()
+            .next()
+            .unwrap()
+            .apply(&mut edited);
+        let expected = source.replace("3 * ?M", "3 * (?M)");
+        assert_eq_expected!(expected, edited);
+        assert!(diagnostics(&edited).is_empty());
+    }
+
+    #[test]
     fn expanded_w0039_configured_literals_preserve_independent_physical_fixes() {
         use elp_ide_db::elp_base_db::SourceDatabase;
         use elp_ide_db::elp_base_db::salsa::Setter;

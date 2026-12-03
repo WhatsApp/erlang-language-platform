@@ -192,13 +192,13 @@ f(?ARGS) -> {?FUNCTION_NAME,?FUNCTION_ARITY}."#,
             .tokens()
             .filter_map(|token| match token.origin() {
                 ExpandedTokenOrigin::BuiltIn {
-                    kind: BuiltInMacro::FUNCTION_NAME,
+                    kind: BuiltInMacroKind::Fixed(BuiltInMacro::FUNCTION_NAME),
                     ..
                 } => Some(Term::from(Atom::from(
                     unescape::unescape_string(token.text()).unwrap().as_ref(),
                 ))),
                 ExpandedTokenOrigin::BuiltIn {
-                    kind: BuiltInMacro::FUNCTION_ARITY,
+                    kind: BuiltInMacroKind::Fixed(BuiltInMacro::FUNCTION_ARITY),
                     ..
                 } => Some(Term::from(FixInteger::from(
                     token.text().parse::<i32>().unwrap(),

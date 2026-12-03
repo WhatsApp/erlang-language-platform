@@ -353,6 +353,7 @@ fn fun_opens_block<T: MacroTokenLike>(tokens: &[T], index: usize) -> bool {
 }
 
 mod context;
+pub use context::BuiltInMacroKind;
 pub use context::ExpandedForm;
 pub use context::ExpandedProjection;
 pub use context::ExpandedTokenId;

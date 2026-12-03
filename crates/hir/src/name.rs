@@ -269,6 +269,7 @@ pub mod known {
         assertEqualSorted,
         assertMatch,
         // predefined values
+        BEAM,
         ELP,
         // test macros
         TEST,

@@ -12,6 +12,7 @@ use std::sync::Mutex;
 
 use elp_base_db::LineEndings;
 use elp_base_db::SourceDatabase;
+use elp_base_db::assert_eq_expected;
 use elp_base_db::fixture::Fixture;
 
 use super::*;
@@ -189,5 +190,91 @@ f() -> ok."#
                 .any(|key| key.contains("form_macro_input_interned")),
             "preprocessor recovery should not request replacement tokens"
         );
+    }
+}
+
+#[test]
+fn selected_inputs_follow_source_and_reference_edits_without_demanding_unused_bodies() {
+    let (mut db, file, events) = observed_fixture(
+        r#"-module(main).
+-define(A,7).
+-define(B,9).
+-define(UNUSED,8).
+f() -> ?A."#,
+    );
+    for (source, reference, expected) in [
+        (
+            r#"-module(main).
+-define(A,7).
+-define(B,9).
+-define(UNUSED,8).
+f() -> ?A."#,
+            "A",
+            "f ( ) -> 7 .",
+        ),
+        (
+            r#"-module(main).
+-define(A,7).
+-define(B,9).
+-define(UNUSED,{much,longer,unused}).
+f() -> ?A."#,
+            "A",
+            "f ( ) -> 7 .",
+        ),
+        (
+            r#"-module(main).
+g() -> ok.
+-define(A,7).
+-define(B,9).
+-define(UNUSED,8).
+f() -> ?B."#,
+            "B",
+            "f ( ) -> 9 .",
+        ),
+        (
+            r#"-module(main).
+g() -> ok.
+-define(A,7).
+-define(B,9).
+-define(UNUSED,8).
+f() -> ?UNUSED."#,
+            "UNUSED",
+            "f ( ) -> 8 .",
+        ),
+    ] {
+        db.file(file)
+            .set_contents(&mut db, Some((Arc::from(source), LineEndings::Unix)));
+        events.lock().unwrap().clear();
+        let (list, map) = db.file_form_list_with_source(file);
+        let form = InFile::new(file, map.forms().last().unwrap());
+        let expanded = form.expanded_form(&db).unwrap();
+        assert_eq_expected!(
+            expected,
+            expanded
+                .tokens()
+                .filter(|token| !token.kind().is_trivia())
+                .map(|token| token.text())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|key| key.contains("form_expansion"))
+        );
+        let (_, unused) = list
+            .define_attributes()
+            .find(|(_, definition)| definition.name.name().as_str() == "UNUSED")
+            .unwrap();
+        events.lock().unwrap().clear();
+        form_macro_input(&db, file, unused.form_id.upcast()).unwrap();
+        let requested = events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|key| key.contains("form_macro_input_interned"));
+        assert_eq_expected!(reference != "UNUSED", requested);
     }
 }

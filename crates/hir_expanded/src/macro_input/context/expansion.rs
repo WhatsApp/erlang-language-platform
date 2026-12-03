@@ -61,6 +61,15 @@ struct PhysicalSource {
     range: TextRange,
 }
 
+/// The contextual builtin that generated an occurrence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BuiltInMacroKind {
+    /// A builtin the Erlang preprocessor always defines.
+    Fixed(BuiltInMacro),
+    /// The predefined `BEAM` flag.
+    MachineFlag,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ExpansionIndex(usize);
 
@@ -81,7 +90,7 @@ enum Origin {
     Configured(ExpansionIndex),
     BuiltIn {
         expansion: ExpansionIndex,
-        kind: BuiltInMacro,
+        kind: BuiltInMacroKind,
     },
     Separator,
 }
@@ -206,7 +215,7 @@ pub enum ExpandedTokenOrigin<'form> {
     },
     BuiltIn {
         expansion: ExpansionId<'form>,
-        kind: BuiltInMacro,
+        kind: BuiltInMacroKind,
     },
     GeneratedSeparator,
 }
@@ -578,7 +587,7 @@ fn definition_input(
 }
 
 struct Engine<'input> {
-    db: &'input dyn RootQueryDb,
+    db: &'input dyn DefDatabase,
     definitions: &'input Definitions,
     input: &'input MacroInputData,
     root: InFile<FormId<ast::Form>>,
@@ -590,7 +599,7 @@ struct Engine<'input> {
 
 impl<'input> Engine<'input> {
     fn new(
-        db: &'input dyn RootQueryDb,
+        db: &'input dyn DefDatabase,
         definitions: &'input Definitions,
         input: &'input MacroInputData,
         root: InFile<FormId<ast::Form>>,
@@ -688,7 +697,7 @@ impl<'input> Engine<'input> {
                         source: None,
                         origin: Origin::BuiltIn {
                             expansion,
-                            kind: BuiltInMacro::LINE,
+                            kind: BuiltInMacroKind::Fixed(BuiltInMacro::LINE),
                         },
                         recursion_parent: Some(expansion),
                         membership: tokens[question].membership,
@@ -696,7 +705,16 @@ impl<'input> Engine<'input> {
                 );
                 continue;
             }
-            if BuiltInMacro::is_built_in_name(&name) {
+            if [
+                BuiltInMacro::MODULE,
+                BuiltInMacro::MODULE_STRING,
+                BuiltInMacro::FILE,
+                BuiltInMacro::FUNCTION_NAME,
+                BuiltInMacro::FUNCTION_ARITY,
+            ]
+            .iter()
+            .any(|built_in| *built_in.name().name() == name)
+            {
                 return Err(ExpansionError::UnsupportedBuiltin { name });
             }
             let arguments = next_non_trivia_index(&tokens, name_index)
@@ -759,6 +777,13 @@ impl<'input> Engine<'input> {
                 }],
                 DefinitionValue::Configured(value) => {
                     configured::tokens(self.db, &value, expansion)?
+                }
+                DefinitionValue::Predefined { kind, value } => {
+                    let mut tokens = configured::tokens(self.db, &value, expansion)?;
+                    for token in &mut tokens {
+                        token.origin = Origin::BuiltIn { expansion, kind };
+                    }
+                    tokens
                 }
                 DefinitionValue::Written(written) => {
                     let (form, input) = definition_input(self.db, written)?;
@@ -859,7 +884,10 @@ impl<'input> Engine<'input> {
                     kind: token_kind,
                     text: SmolStr::new(text),
                     source: None,
-                    origin: Origin::BuiltIn { expansion, kind },
+                    origin: Origin::BuiltIn {
+                        expansion,
+                        kind: BuiltInMacroKind::Fixed(kind),
+                    },
                     recursion_parent: Some(expansion),
                     membership: tokens[question].membership,
                 }],

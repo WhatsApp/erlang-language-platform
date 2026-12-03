@@ -88,6 +88,13 @@ impl BuiltInMacro {
         };
         MacroName::new(name, None)
     }
+
+    /// The OTP release used by Legacy HIR lowering.
+    pub fn legacy_otp_release() -> u32 {
+        elp_base_db::Otp::version()
+            .and_then(|version| version.parse::<u32>().ok())
+            .unwrap_or(2000)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]

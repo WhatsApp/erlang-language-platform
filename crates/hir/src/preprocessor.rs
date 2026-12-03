@@ -58,7 +58,9 @@ pub struct MacroEnvironment {
     /// originating app's dependency graph instead of the current file's.
     pub orig_app: Option<App>,
     expanded_forms: bool,
+    predefined_macros: BTreeSet<MacroName>,
     inherited_definitions: BTreeMap<MacroName, InFile<DefineId>>,
+    inherited_external_bindings: Option<BTreeSet<MacroName>>,
 }
 
 impl MacroEnvironment {
@@ -70,6 +72,13 @@ impl MacroEnvironment {
     /// Request complete include bindings and report an incomplete preprocessing context.
     pub fn for_expanded_forms(mut self) -> Self {
         self.expanded_forms = true;
+        self
+    }
+
+    pub fn with_predefined_macros(mut self, macros: impl IntoIterator<Item = MacroName>) -> Self {
+        self.predefined_macros.extend(macros);
+        self.externally_defined
+            .extend(self.predefined_macros.iter().copied());
         self
     }
 
@@ -109,6 +118,7 @@ pub type ConditionDiagnosticsMap = FxHashMap<PPConditionId, Vec<ConditionDiagnos
 pub struct PreprocessorState {
     condition_stack: Vec<ConditionFrame>,
     defined_macros: BTreeSet<MacroName>,
+    external_bindings: BTreeSet<MacroName>,
     define_attr_macros: FxHashMap<MacroName, InFile<DefineId>>,
     is_active: bool,
     module_name: Option<Name>,
@@ -125,6 +135,7 @@ struct ConditionFrame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreprocessorSnapshot {
     pub defined: Arc<BTreeSet<MacroName>>,
+    external_bindings: BTreeSet<MacroName>,
     pub define_attr_macros: Arc<FxHashMap<MacroName, InFile<DefineId>>>,
     pub is_active: bool,
     pub is_unknown: bool,
@@ -151,6 +162,7 @@ pub struct PreprocessorAnalysis {
 pub enum PreprocessorFailure {
     Include,
     Conditional,
+    RedefinedPredefined(Name),
 }
 
 /// Point-in-time macro definition snapshots for a file.
@@ -224,6 +236,14 @@ impl PreprocessorState {
         Self {
             condition_stack: Vec::new(),
             defined_macros: env.externally_defined.clone(),
+            external_bindings: if env.expanded_forms {
+                env.inherited_external_bindings
+                    .as_ref()
+                    .unwrap_or(&env.externally_defined)
+                    .clone()
+            } else {
+                BTreeSet::new()
+            },
             define_attr_macros: env
                 .inherited_definitions
                 .iter()
@@ -354,6 +374,7 @@ impl PreprocessorState {
     pub fn define_macro(&mut self, name: MacroName, definition: Option<InFile<DefineId>>) {
         self.defined_macros.insert(name.clone());
         if let Some(def) = definition {
+            self.external_bindings.remove(&name);
             self.define_attr_macros.insert(name, def);
         }
     }
@@ -363,6 +384,7 @@ impl PreprocessorState {
         // exact MacroName. Remove all entries whose name matches.
         let undef_name = name.name();
         self.defined_macros.retain(|k| k.name() != undef_name);
+        self.external_bindings.retain(|k| k.name() != undef_name);
         self.define_attr_macros
             .retain(|k, _| k.name() != undef_name);
     }
@@ -374,6 +396,7 @@ impl PreprocessorState {
     pub fn snapshot(&self) -> PreprocessorSnapshot {
         PreprocessorSnapshot {
             defined: Arc::new(self.defined_macros.clone()),
+            external_bindings: self.external_bindings.clone(),
             define_attr_macros: Arc::new(self.define_attr_macros.clone()),
             is_active: self.is_active,
             is_unknown: self.is_current_unknown(),
@@ -584,13 +607,9 @@ fn file_preprocessor_analysis_impl(
             // inside other macro bodies.
             macro_defs.record_before_env(pp_ctx.env, &state);
             if env.expanded_forms {
-                macro_defs.external_bindings.insert(
-                    pp_ctx.env,
-                    env.externally_defined
-                        .intersection(state.defined_macros())
-                        .copied()
-                        .collect(),
-                );
+                macro_defs
+                    .external_bindings
+                    .insert(pp_ctx.env, state.external_bindings.clone());
             }
         }
 
@@ -845,6 +864,12 @@ fn process_pp_directive(
     match &form_list[directive_id] {
         PPDirective::Define(define_id) => {
             let define = &form_list[*define_id];
+            let predefined = define.name.with_arity(None);
+            if env.predefined_macros.contains(&predefined)
+                && state.external_bindings.contains(&predefined)
+            {
+                return Some(PreprocessorFailure::RedefinedPredefined(*predefined.name()));
+            }
             let definition = InFile::new(file_id, *define_id);
             state.define_macro(define.name.clone(), Some(definition));
         }
@@ -865,6 +890,9 @@ fn process_pp_directive(
                     include_env.externally_defined = state.defined_macros().clone();
                     if env.expanded_forms {
                         include_env.expanded_forms = true;
+                        include_env.predefined_macros = env.predefined_macros.clone();
+                        include_env.inherited_external_bindings =
+                            Some(state.external_bindings.clone());
                         include_env.inherited_definitions = state
                             .define_attr_macros()
                             .iter()
@@ -898,6 +926,7 @@ fn process_pp_directive(
                             (*final_state.defined).clone(),
                             (*final_state.define_attr_macros).clone(),
                         );
+                        state.external_bindings = final_state.external_bindings.clone();
                         return None;
                     }
                     if let Some(ref final_state) = include_analysis.final_state {

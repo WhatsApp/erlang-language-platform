@@ -247,7 +247,10 @@ fn equal_incoming_include_environments_reuse_header_analysis() {
     let environment = Arc::new(
         (*db.project_macro_environment(file))
             .clone()
-            .for_expanded_forms(),
+            .for_expanded_forms()
+            .with_predefined_macros(context.values.iter().filter_map(|(name, value)| {
+                matches!(value, DefinitionValue::Predefined { .. }).then_some(*name)
+            })),
     );
     assert!(Arc::ptr_eq(
         &context.analysis,

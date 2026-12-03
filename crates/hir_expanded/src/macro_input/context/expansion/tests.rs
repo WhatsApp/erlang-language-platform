@@ -782,7 +782,7 @@ fn unimplemented_contextual_capabilities_remain_explicit() {
     assert!(matches!(
         line.origin(),
         ExpandedTokenOrigin::BuiltIn {
-            kind: BuiltInMacro::LINE,
+            kind: BuiltInMacroKind::Fixed(BuiltInMacro::LINE),
             ..
         }
     ));
@@ -1000,3 +1000,4 @@ fn unsupported_configured_values_stop_expansion() {
 }
 
 mod function_context;
+mod predefinitions;
