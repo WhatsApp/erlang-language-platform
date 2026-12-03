@@ -773,16 +773,41 @@ fn writer_run(
             };
             let status_len = if reply_status.is_some() { 1 } else { 0 };
             let len = tag.len() + mem::size_of::<u64>() + status_len + request.len();
-            instream.write_u32::<BigEndian>(len.try_into().expect("message too large"))?;
-            instream.write_all(tag)?;
-            instream.write_u64::<BigEndian>(id)?;
+            let mut header = Vec::new();
+            header.write_u32::<BigEndian>(len.try_into().expect("message too large"))?;
+            header.write_all(tag)?;
+            header.write_u64::<BigEndian>(id)?;
             if let Some(status) = reply_status {
-                instream.write_u8(status.into())?;
+                header.write_u8(status.into())?;
             }
-            instream.write_all(&request)?;
+            if cfg!(windows) {
+                write_escaped(&mut instream, &header)?;
+                write_escaped(&mut instream, &request)?;
+            } else {
+                instream.write_all(&header)?;
+                instream.write_all(&request)?;
+            }
             instream.flush()
         })?;
     Ok(())
+}
+
+/// ASCII DLE (Data Link Escape), the escape byte for the messages sent to the
+/// Erlang service on Windows, where OTP releases before 30 turn every `\r`
+/// that a port reads from stdin into `\n` (erlang/otp#10258).
+/// `erlang_service_server` undoes the escaping.
+const DLE: u8 = 0x10;
+
+/// Writes `bytes` with each `\r` and [`DLE`] byte replaced by [`DLE`]
+/// followed by the byte XOR `0x20`, so that no `\r` is written.
+fn write_escaped(out: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    let mut rest = bytes;
+    while let Some(pos) = rest.iter().position(|&b| b == b'\r' || b == DLE) {
+        out.write_all(&rest[..pos])?;
+        out.write_all(&[DLE, rest[pos] ^ 0x20])?;
+        rest = &rest[pos + 1..];
+    }
+    out.write_all(rest)
 }
 
 fn decode_utf8_or_latin1(data: Vec<u8>) -> String {
@@ -1036,6 +1061,13 @@ mod tests {
     use paths::Utf8PathBuf;
 
     use super::*;
+
+    #[test]
+    fn write_escaped_leaves_no_carriage_return() {
+        let mut out = Vec::new();
+        write_escaped(&mut out, b"a\r\nb\x10c").unwrap();
+        assert_eq_expected!(b"a\x10\x2d\nb\x10\x30c".as_slice(), out.as_slice());
+    }
 
     #[cfg(buck_build)]
     fn get_fixtures_dir() -> AbsPathBuf {
