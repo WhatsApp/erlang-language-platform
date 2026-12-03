@@ -54,9 +54,10 @@
     own_requests := [own_request_entry()],
     input := input()
 }.
-%% Escaped input: bytes not yet unescaped (an incomplete escape sequence)
-%% and unescaped bytes not yet forming a complete message.
--type input() :: {binary(), binary()}.
+%% Decoded stdin chunks, their total size, and a trailing escape byte if one
+%% has arrived without its escaped byte. Chunks stay separate until a full
+%% length-prefixed message is available.
+-type input() :: {queue:queue(binary()), non_neg_integer(), binary()}.
 -type request_entry() :: {pid(), id(), reference() | infinity}.
 -type own_request_entry() :: {id(), gen_server:from()}.
 -type result() :: {result, id(), [segment()]}.
@@ -116,7 +117,7 @@ init(noargs) ->
         {busy_limits_port, disabled},
         {busy_limits_msgq, disabled}
     ]),
-    State = #{io => Port, requests => [], own_requests => [], input => {<<>>, <<>>}},
+    State = #{io => Port, requests => [], own_requests => [], input => {queue:new(), 0, <<>>}},
     {ok, State}.
 
 %% On Windows, OTP releases before 30 turn every `\r` that a port reads from
@@ -173,11 +174,16 @@ handle_cast({exception, Id, ExceptionData}, #{io := IO, requests := Requests} = 
     end.
 
 -spec handle_info(any(), state()) -> {noreply, state()}.
-handle_info({IO, {data, Data}}, #{io := IO, input := {Pending, Unescaped}} = State) when is_binary(Data) ->
+handle_info({IO, {data, Data}}, #{io := IO, input := {Chunks, Size, Pending}} = State) when is_binary(Data) ->
     case escaped_stdin() of
         true ->
             {More, NewPending} = unescape(<<Pending/binary, Data/binary>>),
-            handle_messages(<<Unescaped/binary, More/binary>>, State#{input => {NewPending, <<>>}});
+            NewQueue =
+                case More of
+                    <<>> -> Chunks;
+                    _ -> queue:in(More, Chunks)
+                end,
+            handle_messages(NewQueue, Size + byte_size(More), NewPending, State);
         false ->
             handle_request(Data, State)
     end;
@@ -244,12 +250,76 @@ unescape(Bin, Acc) ->
             unescape(Rest, [Plain | Acc])
     end.
 
--spec handle_messages(binary(), state()) -> {noreply, state()}.
-handle_messages(<<Size:32/big, Message:Size/binary, Rest/binary>>, State) ->
-    {noreply, NewState} = handle_request(Message, State),
-    handle_messages(Rest, NewState);
-handle_messages(Incomplete, #{input := {Pending, <<>>}} = State) ->
-    {noreply, State#{input => {Pending, Incomplete}}}.
+-spec handle_messages(queue:queue(binary()), non_neg_integer(), binary(), state()) -> {noreply, state()}.
+handle_messages(Chunks, Size, Pending, State) ->
+    case process_complete_messages(Chunks, Size, []) of
+        {incomplete, IncompleteChunks, IncompleteSize} ->
+            {noreply, State#{input => {IncompleteChunks, IncompleteSize, Pending}}};
+        {complete, Messages, RestChunks, RestSize} ->
+            NewState = lists:foldl(
+                fun(Message, AccState) ->
+                    {noreply, NextState} = handle_request(Message, AccState),
+                    NextState
+                end,
+                State,
+                Messages
+            ),
+            handle_messages(RestChunks, RestSize, Pending, NewState)
+    end.
+
+-spec process_complete_messages(queue:queue(binary()), non_neg_integer(), [binary()]) ->
+    {incomplete, queue:queue(binary()), non_neg_integer()}
+    | {complete, [binary()], queue:queue(binary()), non_neg_integer()}.
+process_complete_messages(Chunks, Size, Acc) when Size < 4 ->
+    finish_messages(Chunks, Size, Acc);
+process_complete_messages(Chunks, Size, Acc) ->
+    {value, FirstChunk} = queue:peek(Chunks),
+    case byte_size(FirstChunk) >= 4 of
+        true ->
+            <<Length:32/big, _/binary>> = FirstChunk,
+            process_message(Length, Chunks, Size, Acc);
+        false ->
+            {PrefixChunks, _RestChunks, _RestSize} = take_bytes(4, Chunks, Size, queue:new()),
+            <<Length:32/big>> = iolist_to_binary(queue:to_list(PrefixChunks)),
+            process_message(Length, Chunks, Size, Acc)
+    end.
+
+-spec process_message(non_neg_integer(), queue:queue(binary()), non_neg_integer(), [binary()]) ->
+    {incomplete, queue:queue(binary()), non_neg_integer()}
+    | {complete, [binary()], queue:queue(binary()), non_neg_integer()}.
+process_message(Length, Chunks, Size, Acc) ->
+    MessageSize = 4 + Length,
+    case Size >= MessageSize of
+        false ->
+            finish_messages(Chunks, Size, Acc);
+        true ->
+            {MessageChunks, RemainingChunks, RemainingSize} =
+                take_bytes(MessageSize, Chunks, Size, queue:new()),
+            <<_:32, Message:Length/binary>> = iolist_to_binary(queue:to_list(MessageChunks)),
+            process_complete_messages(RemainingChunks, RemainingSize, [Message | Acc])
+    end.
+
+-spec finish_messages(queue:queue(binary()), non_neg_integer(), [binary()]) ->
+    {incomplete, queue:queue(binary()), non_neg_integer()}
+    | {complete, [binary()], queue:queue(binary()), non_neg_integer()}.
+finish_messages(Chunks, Size, []) ->
+    {incomplete, Chunks, Size};
+finish_messages(Chunks, Size, Acc) ->
+    {complete, lists:reverse(Acc), Chunks, Size}.
+
+-spec take_bytes(non_neg_integer(), queue:queue(binary()), non_neg_integer(), queue:queue(binary())) ->
+    {queue:queue(binary()), queue:queue(binary()), non_neg_integer()}.
+take_bytes(0, Chunks, Size, Acc) ->
+    {Acc, Chunks, Size};
+take_bytes(Count, Chunks, Size, Acc) ->
+    {{value, Chunk}, Rest} = queue:out(Chunks),
+    case byte_size(Chunk) =< Count of
+        true ->
+            take_bytes(Count - byte_size(Chunk), Rest, Size - byte_size(Chunk), queue:in(Chunk, Acc));
+        false ->
+            <<Taken:Count/binary, Remaining/binary>> = Chunk,
+            {queue:in(Taken, Acc), queue:in_r(Remaining, Rest), Size - Count}
+    end.
 
 -spec process_request_async(atom(), id(), binary(), [any()]) -> pid().
 process_request_async(Module, Id, Data, AdditionalParams) ->
