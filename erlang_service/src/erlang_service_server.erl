@@ -42,11 +42,21 @@
 %% Macros
 %%==============================================================================
 -define(SERVER, ?MODULE).
+%% ASCII DLE (Data Link Escape), the escape byte ELP uses on Windows.
+-define(DLE, 16#10).
 
 %%==============================================================================
 %% Type Definitions
 %%==============================================================================
--type state() :: #{io := port(), requests := [request_entry()], own_requests := [own_request_entry()]}.
+-type state() :: #{
+    io := port(),
+    requests := [request_entry()],
+    own_requests := [own_request_entry()],
+    input := input()
+}.
+%% Escaped input: bytes not yet unescaped (an incomplete escape sequence)
+%% and unescaped bytes not yet forming a complete message.
+-type input() :: {binary(), binary()}.
 -type request_entry() :: {pid(), id(), reference() | infinity}.
 -type own_request_entry() :: {id(), gen_server:from()}.
 -type result() :: {result, id(), [segment()]}.
@@ -95,7 +105,10 @@ init(noargs) ->
     Port = open_port({fd, 0, 1}, [
         eof,
         binary,
-        {packet, 4},
+        case escaped_stdin() of
+            true -> stream;
+            false -> {packet, 4}
+        end,
         %% Disable busy limits.
         %% Experience shows that if they are enabled they can cause
         %% the entire process to hang, on the send to the device, when
@@ -103,8 +116,18 @@ init(noargs) ->
         {busy_limits_port, disabled},
         {busy_limits_msgq, disabled}
     ]),
-    State = #{io => Port, requests => [], own_requests => []},
+    State = #{io => Port, requests => [], own_requests => [], input => {<<>>, <<>>}},
     {ok, State}.
+
+%% On Windows, OTP releases before 30 turn every `\r` that a port reads from
+%% stdin into `\n` (erlang/otp#10258), so ELP escapes `\r` in the messages it
+%% sends and the messages carry their own length prefix.
+-spec escaped_stdin() -> boolean().
+escaped_stdin() ->
+    case os:type() of
+        {win32, _} -> true;
+        _ -> false
+    end.
 
 -spec handle_call({request, id(), any()}, gen_server:from(), state()) ->
     {noreply, state()} | {stop | reply, any(), state()}.
@@ -150,8 +173,14 @@ handle_cast({exception, Id, ExceptionData}, #{io := IO, requests := Requests} = 
     end.
 
 -spec handle_info(any(), state()) -> {noreply, state()}.
-handle_info({IO, {data, Data}}, #{io := IO} = State) when is_binary(Data) ->
-    handle_request(Data, State);
+handle_info({IO, {data, Data}}, #{io := IO, input := {Pending, Unescaped}} = State) when is_binary(Data) ->
+    case escaped_stdin() of
+        true ->
+            {More, NewPending} = unescape(<<Pending/binary, Data/binary>>),
+            handle_messages(<<Unescaped/binary, More/binary>>, State#{input => {NewPending, <<>>}});
+        false ->
+            handle_request(Data, State)
+    end;
 handle_info({IO, eof}, #{io := IO} = State) ->
     %% stdin closed, we're done
     reply(-1, <<"EXT">>, IO),
@@ -172,19 +201,55 @@ handle_info({timeout, Pid}, #{io := IO, requests := Requests} = State) ->
 %% Internal Functions
 %%==============================================================================
 reply(Id, Data, Device) ->
-    Reply = [<<Id:64/big, 0>> | Data],
-    Device ! {self(), {command, Reply}},
-    ok.
+    send([<<Id:64/big, 0>> | Data], Device).
 
 reply_exception(Id, Data, Device) ->
-    Reply = [<<Id:64/big, 1>> | Data],
-    Device ! {self(), {command, Reply}},
-    ok.
+    send([<<Id:64/big, 1>> | Data], Device).
 
 request(Id, Data, Device) ->
-    Req = [<<Id:64/big, 2>> | Data],
-    Device ! {self(), {command, Req}},
+    send([<<Id:64/big, 2>> | Data], Device).
+
+-spec send(iodata(), port()) -> ok.
+send(Message, Device) ->
+    Command =
+        case escaped_stdin() of
+            true -> [<<(iolist_size(Message)):32/big>> | Message];
+            false -> Message
+        end,
+    Device ! {self(), {command, Command}},
     ok.
+
+-doc """
+Undoes the escaping of `\r` and of the escape byte itself, each sent as the
+escape byte followed by the original byte XOR 16#20. Returns the unescaped
+bytes and a trailing escape byte whose escaped byte has not arrived yet.
+""".
+-spec unescape(binary()) -> {binary(), binary()}.
+unescape(Bin) ->
+    unescape(Bin, []).
+
+-spec unescape(binary(), [binary() | byte()]) -> {binary(), binary()}.
+unescape(<<>>, Acc) ->
+    {iolist_to_binary(lists:reverse(Acc)), <<>>};
+unescape(<<?DLE>>, Acc) ->
+    {iolist_to_binary(lists:reverse(Acc)), <<?DLE>>};
+unescape(<<?DLE, Byte, Rest/binary>>, Acc) ->
+    unescape(Rest, [Byte bxor 16#20 | Acc]);
+unescape(Bin, Acc) ->
+    case binary:match(Bin, <<?DLE>>) of
+        nomatch ->
+            unescape(<<>>, [Bin | Acc]);
+        {Pos, 1} ->
+            <<Plain:Pos/binary, Rest/binary>> = Bin,
+            unescape(Rest, [Plain | Acc])
+    end.
+
+-spec handle_messages(binary(), state()) -> {noreply, state()}.
+handle_messages(<<Size:32/big, Message:Size/binary, Rest/binary>>, State) ->
+    {noreply, NewState} = handle_request(Message, State),
+    handle_messages(Rest, NewState);
+handle_messages(Incomplete, #{input := {Pending, <<>>}} = State) ->
+    {noreply, State#{input => {Pending, Incomplete}}}.
 
 -spec process_request_async(atom(), id(), binary(), [any()]) -> pid().
 process_request_async(Module, Id, Data, AdditionalParams) ->
