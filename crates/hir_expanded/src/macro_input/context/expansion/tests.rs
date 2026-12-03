@@ -1279,5 +1279,6 @@ f() -> {?NAME,?FILE}."#,
 
 mod configured_dictionary;
 mod function_context;
+mod header_context;
 mod module_context;
 mod predefinitions;

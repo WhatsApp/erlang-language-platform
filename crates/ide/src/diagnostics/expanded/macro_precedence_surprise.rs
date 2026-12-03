@@ -1672,4 +1672,39 @@ f() -> {?PAIR,3 * ?M}.
         assert_eq_expected!(source.replace("3 * ?M", "3 * (?M)"), edited);
         assert!(diagnostics(&edited).is_empty());
     }
+
+    #[test]
+    fn expanded_w0039_standalone_header_context_preserves_physical_fixes() {
+        let analyze = |source: &str| {
+            let (db, fixture) = ExpandedDatabase::with_fixture(&format!(
+                r#"//- /app/include/context.hrl
+{source}"#
+            ));
+            let config = DiagnosticsConfig::default()
+                .configure_diagnostics(&LintConfig::default(), &["W0039".to_owned()], &[])
+                .unwrap();
+            native_diagnostics(&db, &config, &DiagnosticsTrigger::Cli, fixture.files[0])
+                .unwrap()
+                .normal
+        };
+        let source = r#"-define(PAIR,{?MODULE,?MODULE_STRING}).
+-define(M,1 + 2).
+f() -> {?PAIR,3 * ?M}.
+"#;
+        let result = analyze(source);
+        assert_eq_expected!(1, result.len());
+        let fix = &result[0].fixes.as_ref().unwrap()[0];
+        assert_eq_expected!("macro_precedence_add_parens", fix.id.0);
+        let mut edited = source.to_owned();
+        fix.source_change
+            .as_ref()
+            .unwrap()
+            .source_file_edits
+            .values()
+            .next()
+            .unwrap()
+            .apply(&mut edited);
+        assert_eq_expected!(source.replace("3 * ?M", "3 * (?M)"), edited);
+        assert!(analyze(&edited).is_empty());
+    }
 }

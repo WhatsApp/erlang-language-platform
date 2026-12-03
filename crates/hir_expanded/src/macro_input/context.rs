@@ -409,6 +409,22 @@ fn initial_macro_values(
     ] {
         values.insert(built_in.name(), DefinitionValue::UndefinedPredefined);
     }
+    if extension == Some("hrl") {
+        for (name, kind, value) in [
+            (
+                BuiltInMacro::MODULE.name(),
+                BuiltInMacroKind::Fixed(BuiltInMacro::MODULE),
+                BuiltInMacroValue::Atom(Name::from_erlang_service("ELP_HEADER")),
+            ),
+            (
+                BuiltInMacro::MODULE_STRING.name(),
+                BuiltInMacroKind::Fixed(BuiltInMacro::MODULE_STRING),
+                BuiltInMacroValue::String("ELP_HEADER".to_owned()),
+            ),
+        ] {
+            values.insert(name, DefinitionValue::Predefined { kind, value });
+        }
+    }
     let mut values = Arc::new(values);
     Arc::make_mut(&mut values).insert(
         MacroName::new(Name::from_erlang_service("ELP_ERLANG_SERVICE"), None),
