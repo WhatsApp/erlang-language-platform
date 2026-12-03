@@ -830,6 +830,11 @@ impl PartialEq for Project {
     }
 }
 
+/// The root of the file system: `/`, or `C:\` on Windows.
+pub fn filesystem_root() -> AbsPathBuf {
+    AbsPathBuf::assert(Utf8PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }))
+}
+
 impl Project {
     pub fn otp(otp: Otp, project_apps: Vec<ProjectAppData>) -> Self {
         Self {
@@ -872,7 +877,7 @@ impl Project {
             ProjectBuildData::Buck(buck) => buck.buck_conf.source_root(),
             ProjectBuildData::Static(stat) => match stat.config_path.parent() {
                 Some(parent) => Cow::Owned(parent.to_path_buf()),
-                None => Cow::Owned(AbsPathBuf::assert(Utf8PathBuf::from("/"))),
+                None => Cow::Owned(filesystem_root()),
             },
         }
     }

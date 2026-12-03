@@ -102,7 +102,6 @@ use elp_syntax::ast::ExprMax;
 use elp_syntax::ast::MapOp;
 use elp_syntax::ast::UnaryOp;
 use elp_syntax::unescape::unescape_string;
-use paths::AbsPath;
 use paths::AbsPathBuf;
 use paths::Utf8Path;
 use paths::Utf8PathBuf;
@@ -115,8 +114,22 @@ use url::Url;
 use crate::AppName;
 use crate::AppType;
 use crate::ProjectAppData;
+use crate::filesystem_root;
 use crate::otp::Otp;
 use crate::temp_dir::TempDir;
+
+/// The absolute path a `/`-rooted test path stands for: the same path below
+/// [`filesystem_root`], which is on drive `C:` on Windows, where a path
+/// without a drive is not absolute. A path that is already absolute, such as
+/// one in a temporary directory, stays as it is.
+pub fn fixture_abs_path(path: &str) -> AbsPathBuf {
+    if Utf8Path::new(path).is_absolute() {
+        return AbsPathBuf::assert(Utf8PathBuf::from(path));
+    }
+    path.split('/')
+        .filter(|component| !component.is_empty())
+        .fold(filesystem_root(), |dir, component| dir.join(component))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Fixture {
@@ -384,11 +397,10 @@ impl FixtureWithProjectMeta {
                 .unwrap_or_else(|| panic!("invalid meta line: {meta:?}"));
             match key {
                 "app" => app_name = Some(AppName(value.to_string())),
-                "include_path" => include_dirs
-                    .push(AbsPath::assert(&Utf8PathBuf::from(value.to_string())).normalize()),
+                "include_path" => include_dirs.push(fixture_abs_path(value).normalize()),
                 "otp_app" => {
                     // We have an app directory, the OTP lib dir is its parent
-                    let path = AbsPathBuf::assert(Utf8PathBuf::from(value.to_string()));
+                    let path = fixture_abs_path(value);
                     let lib_dir = path.parent().unwrap().normalize();
                     let versioned_name = path.file_name().unwrap();
                     let app = ProjectAppData::otp_app_data(versioned_name, &path);
@@ -437,10 +449,10 @@ impl FixtureWithProjectMeta {
             (Some(otp), app)
         } else {
             // Try inferring dir - parent once to get to ./src, parent twice to get to app root
-            let dir = AbsPath::assert(Utf8Path::new(&path)).parent().unwrap();
+            let abs_path = fixture_abs_path(&path);
+            let dir = abs_path.parent().unwrap();
             let dir = dir.parent().unwrap_or(dir).normalize();
             let app_name = app_name.unwrap_or(AppName("test-fixture".to_string()));
-            let abs_path = AbsPathBuf::assert(Utf8PathBuf::from(path.clone()));
             let mut src_dirs = vec![];
             if let Some(ext) = abs_path.extension()
                 && ext == "erl"
@@ -1468,8 +1480,6 @@ mod tests {
     use eetf::Term;
     use elp_base_db::assert_eq_expected;
     use expect_test::expect;
-    use paths::AbsPath;
-    use paths::Utf8PathBuf;
 
     use super::FixtureWithProjectMeta;
     use crate::AppName;
@@ -1477,6 +1487,7 @@ mod tests {
     use crate::test_fixture::contains_annotation;
     use crate::test_fixture::extract_annotations;
     use crate::test_fixture::extract_tags;
+    use crate::test_fixture::fixture_abs_path;
     use crate::test_fixture::remove_annotations;
     use crate::test_fixture::render_annotations;
 
@@ -1603,7 +1614,7 @@ bar() -> ok.
 
         let app_data = &parsed[0].app_data;
         assert_eq!(
-            vec![AbsPath::assert(&Utf8PathBuf::from("/include")).normalize()],
+            vec![fixture_abs_path("/include").normalize()],
             app_data.include_dirs
         );
         let meta0 = &parsed[0];
