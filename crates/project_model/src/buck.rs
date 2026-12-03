@@ -1769,6 +1769,8 @@ mod tests {
     use crate::buck::targets_to_project_data_bxl;
     use crate::temp_dir::TempDir;
     use crate::test_fixture::FixtureWithProjectMeta;
+    use crate::test_fixture::fixture_abs_path;
+    use crate::test_fixture::fixture_display_path;
     use crate::to_abs_path_buf;
 
     fn as_absolute_string(dir: &TempDir, path: &str) -> String {
@@ -1941,7 +1943,7 @@ mod tests {
     #[test]
     fn otp_apps_are_reached_through_their_prelude_targets() {
         let mut mapping = app_dep_graph(&[("app_a", &[], &[]), ("app_b", &[], &[])]);
-        let otp_dir = AbsPathBuf::assert("/otp/lib".into());
+        let otp_dir = fixture_abs_path("/otp/lib");
         let otp_apps = ["kernel-10.0", "ssl-11.0", "crypto-5.0", "app_b-1.0"]
             .map(|name| ProjectAppData::otp_app_data(name, &otp_dir.join(name)));
         mapping.add_otp(&otp_apps);
@@ -2322,6 +2324,11 @@ mod tests {
         assert_eq!(expected, actual)
     }
 
+    /// The directory of the `cell` cell in the tests.
+    fn cell_dir() -> String {
+        fixture_abs_path("/cell").to_string()
+    }
+
     /// A target of the quick load, from `buck2 targets`, that declares only
     /// headers.
     fn quick_load_header_only_target() -> BuckTarget {
@@ -2335,7 +2342,7 @@ mod tests {
         )
         .unwrap();
         let cells = BuckCellInfo {
-            cells: FxHashMap::from_iter([("cell".to_string(), "/cell".to_string())]),
+            cells: FxHashMap::from_iter([("cell".to_string(), cell_dir())]),
         };
         BuckTargetBare::as_buck_target(bare, &cells)
     }
@@ -2343,15 +2350,20 @@ mod tests {
     #[test]
     fn the_quick_load_keeps_header_files() {
         let target = quick_load_header_only_target();
+        let cell = cell_dir();
         assert_eq_expected!(
-            vec!["/cell/a/include/a.hrl", "/cell/a/include/b.hrl"],
+            vec![
+                format!("{cell}/a/include/a.hrl"),
+                format!("{cell}/a/include/b.hrl")
+            ],
             target.includes
         );
     }
 
     #[test]
     fn a_header_only_target_has_the_same_directory_on_both_loads() {
-        let _guard = set_test_cell_info(vec![("cell".to_string(), "/cell".to_string())]);
+        let cell = cell_dir();
+        let _guard = set_test_cell_info(vec![("cell".to_string(), cell.clone())]);
         let quick = quick_load_header_only_target();
         // The bxl reports the same headers, as absolute paths.
         let bxl = BuckTarget {
@@ -2360,8 +2372,8 @@ mod tests {
             suite: None,
             srcs: vec![],
             includes: vec![
-                "/cell/a/include/a.hrl".to_string(),
-                "/cell/a/include/b.hrl".to_string(),
+                format!("{cell}/a/include/a.hrl"),
+                format!("{cell}/a/include/b.hrl"),
             ],
             gen_srcs: vec![],
             labels: FxHashSet::default(),
@@ -2371,10 +2383,11 @@ mod tests {
             extra_includes: vec![],
             extra_properties: None,
         };
-        let root = AbsPath::assert(Utf8Path::new("/cell"));
+        let root = fixture_abs_path("/cell");
+        let root = root.as_path();
         let label = "cell//a:a".to_string();
 
-        let expected_dir = Some(AbsPathBuf::assert("/cell/a/include".into()));
+        let expected_dir = Some(fixture_abs_path("/cell/a/include"));
         assert_eq_expected!(expected_dir, find_app_root_bxl(root, &label, &bxl));
         assert_eq_expected!(expected_dir, find_app_root_bxl(root, &label, &quick));
     }
@@ -2387,12 +2400,12 @@ mod tests {
         src_files: &[&str],
         include_files: &[&str],
     ) -> Target {
-        let path = |path: &&str| AbsPathBuf::assert((*path).into());
+        let path = |path: &&str| fixture_abs_path(path);
         let (package, name) = label.split_once(':').unwrap();
         Target {
             name: label.to_string(),
             app_name: AppName(name.to_string()),
-            dir: AbsPathBuf::assert(package.replace("cell//", "/cell/").into()),
+            dir: fixture_abs_path(&package.replace("cell//", "/cell/")),
             src_files: src_files.iter().map(path).collect(),
             include_files: include_files.iter().map(path).collect(),
             gen_src_files: vec![],
@@ -2410,7 +2423,7 @@ mod tests {
 
     #[test]
     fn a_targets_include_directories_come_once_public_ones_first() {
-        let path = |path: &str| AbsPathBuf::assert(path.into());
+        let path = fixture_abs_path;
         let target = target(
             "cell//app:app",
             TargetType::ErlangApp,
@@ -2451,7 +2464,7 @@ mod tests {
                 .find(|app| app.name.0 == name)
                 .unwrap_or_else(|| panic!("{name} should be an app"));
             [&app.srcs, &app.includes, &app.extra_srcs]
-                .map(|list| list.iter().map(|path| path.as_str()).collect::<Vec<_>>())
+                .map(|list| list.iter().map(fixture_display_path).collect::<Vec<_>>())
         };
 
         let files = vec!["/cell/x/src/a.erl", "/cell/x/src/b.erl"];
@@ -2480,37 +2493,19 @@ mod tests {
 
     #[test]
     fn test_buck_path_to_abs_path() {
+        let root = fixture_abs_path("/blah");
         let _guard = set_test_cell_info(vec![
-            ("".to_string(), "/blah".to_string()),
-            ("cell".to_string(), "/blah".to_string()),
+            ("".to_string(), root.to_string()),
+            ("cell".to_string(), root.to_string()),
         ]);
-        let root = AbsPath::assert(Utf8Path::new("/blah"));
-        expect![[r#"
-            Ok(
-                AbsPathBuf(
-                    "/blah/foo/bar",
-                ),
-            )
-        "#]]
-        .assert_debug_eq(&buck_path_to_abs_path(root, "cell//foo/bar"));
-
-        expect![[r#"
-            Ok(
-                AbsPathBuf(
-                    "/blah/foo/bar",
-                ),
-            )
-        "#]]
-        .assert_debug_eq(&buck_path_to_abs_path(root, "//foo/bar"));
-
-        expect![[r#"
-            Ok(
-                AbsPathBuf(
-                    "/blah/foo/bar",
-                ),
-            )
-        "#]]
-        .assert_debug_eq(&buck_path_to_abs_path(root, "foo/bar"))
+        let expected = fixture_abs_path("/blah/foo/bar");
+        for target in ["cell//foo/bar", "//foo/bar", "foo/bar"] {
+            assert_eq_expected!(
+                expected,
+                buck_path_to_abs_path(&root, target).unwrap(),
+                "{target}"
+            );
+        }
     }
 
     #[test]
