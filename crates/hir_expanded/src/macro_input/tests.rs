@@ -44,6 +44,54 @@ fn span_text(input: &MacroInputData, span: &TokenSpan) -> String {
         .collect()
 }
 
+// These cases track `elp_epp:macro_arg/3` in `erlang_service/src/elp_epp.erl`.
+// Update them if the Erlang service changes how it collects `cond` macro arguments.
+#[track_caller]
+fn check_cond_arguments(text: &str, expected: &[(&str, Range<u32>)], expected_complete: bool) {
+    let db = Database::default();
+    source(&db, 0, text);
+    let input = inputs(&db, 0).remove(0);
+    let arguments = input.calls[0].arguments.as_ref().unwrap();
+    assert_eq_expected!(expected_complete, arguments.complete);
+    assert_eq_expected!(expected.len(), arguments.spans.len());
+    for (span, (expected_text, expected_range)) in arguments.spans.iter().zip(expected) {
+        let expected_range = TextRange::new(expected_range.start.into(), expected_range.end.into());
+        assert_eq_expected!(expected_range, span.range);
+        assert_eq_expected!(*expected_text, span_text(&input, span));
+        assert_eq_expected!(*expected_text, &text[span.range]);
+    }
+}
+
+#[test]
+fn quoted_cond_is_an_ordinary_complete_macro_argument() {
+    check_cond_arguments("f() -> ?M('cond').", &[("'cond'", 10..16)], true);
+    check_cond_arguments(
+        "f() -> ?M('cond', 'cond').",
+        &[("'cond'", 10..16), (" 'cond'", 17..24)],
+        true,
+    );
+}
+
+#[test]
+fn bare_cond_keeps_macro_arguments_incomplete_without_end() {
+    check_cond_arguments("f() -> ?M(cond).", &[("cond)", 10..15)], false);
+    check_cond_arguments("f() -> ?M(cond, tail).", &[("cond, tail)", 10..21)], false);
+}
+
+#[test]
+fn balanced_cond_is_a_complete_macro_argument() {
+    check_cond_arguments(
+        "f() -> ?M(cond a, b end).",
+        &[("cond a, b end", 10..23)],
+        true,
+    );
+    check_cond_arguments(
+        "f() -> ?M(cond a, b end, tail).",
+        &[("cond a, b end", 10..23), (" tail", 24..29)],
+        true,
+    );
+}
+
 #[test]
 fn retains_replacements_without_reparsing_them_as_expressions() {
     let cases = [
