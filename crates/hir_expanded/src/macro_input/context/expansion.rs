@@ -1211,6 +1211,7 @@ mod stringification;
 
 mod parsed;
 pub use parsed::MacroBoundary;
+pub use parsed::MacroBoundaryIndex;
 pub use parsed::MacroBoundaryKind;
 pub use parsed::ParsedExpandedForm;
 pub use parsed::ParsedProjection;

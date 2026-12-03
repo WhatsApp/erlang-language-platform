@@ -15,6 +15,7 @@
 
 use elp_hir_expanded::macro_input::ExpansionError;
 use elp_hir_expanded::macro_input::MacroBoundary;
+use elp_hir_expanded::macro_input::MacroBoundaryIndex;
 use elp_hir_expanded::macro_input::MacroBoundaryKind;
 use elp_hir_expanded::macro_input::ParsedExpandedForm;
 use elp_hir_expanded::macro_input::ParsedProjection;
@@ -142,7 +143,7 @@ struct Operator {
 }
 
 struct Escape<'form> {
-    boundary: MacroBoundary<'form>,
+    boundary: &'form MacroBoundary<'form>,
     written: FileRange,
     source: FileRange,
     occurrence: TextRange,
@@ -228,7 +229,7 @@ fn operators(parsed: &ParsedExpandedForm<'_>) -> Vec<Operator> {
 }
 
 fn separator_escapes(
-    parsed: &ParsedExpandedForm<'_>,
+    boundaries: &MacroBoundaryIndex<'_>,
     projection: &ParsedProjection<'_>,
     list: &SyntaxNode,
     separator: SyntaxKind,
@@ -242,11 +243,11 @@ fn separator_escapes(
             continue;
         }
         let separator_range = token.text_range();
-        let Some(boundary) = parsed.immediate_boundary(separator_range) else {
+        let Some(boundary) = boundaries.immediate_boundary(separator_range) else {
             continue;
         };
-        let Some(occurrence) = parsed
-            .occurrence_ranges(&boundary)?
+        let Some(occurrence) = boundaries
+            .occurrence_ranges(boundary)?
             .into_iter()
             .find(|range| range.contains_range(separator_range))
         else {
@@ -276,6 +277,10 @@ fn boundary_escapes(
     parsed: &ParsedExpandedForm<'_>,
 ) -> Result<Vec<PrecedenceMatch>, ExpansionError> {
     let projection = parsed.projection();
+    let boundaries = parsed.boundary_index();
+    if boundaries.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut exact_expressions = FxHashSet::default();
     let mut matches = Vec::new();
     for node in parsed.syntax().descendants() {
@@ -303,7 +308,7 @@ fn boundary_escapes(
             // A separator splice cannot be parenthesized. Keep this finding
             // ahead of any operator finding at the same call.
             matches.extend(
-                separator_escapes(parsed, &projection, &node, separator)?
+                separator_escapes(&boundaries, &projection, &node, separator)?
                     .into_iter()
                     .filter(|matched| matched.range.file_id == file_id),
             );
@@ -311,7 +316,7 @@ fn boundary_escapes(
     }
     let mut escapes: Vec<Escape<'_>> = Vec::new();
     for operator in operators(parsed) {
-        let Some(boundary) = parsed.immediate_boundary(operator.token) else {
+        let Some(boundary) = boundaries.immediate_boundary(operator.token) else {
             continue;
         };
         if projection
@@ -344,14 +349,14 @@ fn boundary_escapes(
         }
         let mut sealed = false;
         for &(open, close) in &operator.sealing_parentheses {
-            sealed |= parsed.range_is_from_definition(open, &boundary)?
-                && parsed.range_is_from_definition(close, &boundary)?;
+            sealed |= parsed.range_is_from_definition(open, boundary)?
+                && parsed.range_is_from_definition(close, boundary)?;
         }
         if sealed {
             continue;
         }
-        let Some(occurrence) = parsed
-            .occurrence_ranges(&boundary)?
+        let Some(occurrence) = boundaries
+            .occurrence_ranges(boundary)?
             .into_iter()
             .find(|range| range.contains_range(operator.token))
         else {
@@ -361,7 +366,7 @@ fn boundary_escapes(
         {
             continue;
         }
-        let written = projection.boundary_range(&boundary)?;
+        let written = projection.boundary_range(boundary)?;
         let source = projection
             .range(occurrence, SourceRangePurpose::Substitutable)?
             .unwrap_or(written);

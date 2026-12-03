@@ -503,6 +503,7 @@ pub use expansion::ExpansionError;
 pub use expansion::ExpansionId;
 pub use expansion::FormExpansion;
 pub use expansion::MacroBoundary;
+pub use expansion::MacroBoundaryIndex;
 pub use expansion::MacroBoundaryKind;
 pub use expansion::ParsedExpandedForm;
 pub use expansion::ParsedProjection;

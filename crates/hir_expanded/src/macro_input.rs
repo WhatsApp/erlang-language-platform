@@ -362,6 +362,7 @@ pub use context::ExpansionError;
 pub use context::ExpansionId;
 pub use context::FormExpansion;
 pub use context::MacroBoundary;
+pub use context::MacroBoundaryIndex;
 pub use context::MacroBoundaryKind;
 pub use context::MacroContextError;
 pub use context::ParsedExpandedForm;

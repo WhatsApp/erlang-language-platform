@@ -107,6 +107,34 @@ impl<'form> MacroBoundary<'form> {
     }
 }
 
+/// Call and argument boundaries collected once for an analysis of a parsed form.
+pub struct MacroBoundaryIndex<'form> {
+    parsed: &'form ParsedExpandedForm<'form>,
+    boundaries: Vec<MacroBoundary<'form>>,
+    indices: FxHashMap<(ExpansionIndex, MacroBoundaryKind), usize>,
+}
+
+impl<'form> MacroBoundaryIndex<'form> {
+    /// Whether the form has any written macro boundaries.
+    pub fn is_empty(&self) -> bool {
+        self.boundaries.is_empty()
+    }
+
+    /// The boundary whose immediate expansion emitted the token covering `range`.
+    pub fn immediate_boundary(&self, range: TextRange) -> Option<&MacroBoundary<'form>> {
+        let key = self.parsed.immediate_boundary_key(range)?;
+        Some(&self.boundaries[*self.indices.get(&key)?])
+    }
+
+    /// Contiguous occurrences; argument occurrences split at surrounding text.
+    pub fn occurrence_ranges(
+        &self,
+        boundary: &MacroBoundary<'_>,
+    ) -> Result<Vec<TextRange>, ExpansionError> {
+        self.parsed.occurrence_ranges(boundary)
+    }
+}
+
 impl<'db> ExpandedForm<'db> {
     /// Parse failure is explicit; an expansion is not a body without syntax.
     pub fn parse(&self) -> Result<ParsedExpandedForm<'db>, ExpansionError> {
@@ -233,7 +261,13 @@ impl ParsedExpandedForm<'_> {
         let selected = first.zip(last).map_or(range, |(first, last)| {
             TextRange::new(first.text_range().start(), last.text_range().end())
         });
-        let range = selected;
+        self.origins_in_range(selected)
+    }
+
+    fn origins_in_range(
+        &self,
+        range: TextRange,
+    ) -> impl Iterator<Item = (TextRange, OriginView<'_>)> {
         let start = self
             .data
             .runs
@@ -270,11 +304,22 @@ impl ParsedExpandedForm<'_> {
 
     /// Every written call/argument boundary and its virtual occurrences.
     pub fn boundaries(&self) -> Vec<MacroBoundary<'_>> {
+        self.boundary_index().boundaries
+    }
+
+    /// Prepare repeated boundary lookups without rebuilding the form's boundaries.
+    pub fn boundary_index(&self) -> MacroBoundaryIndex<'_> {
         let data = &self.data.provenance;
-        let mut boundaries: Vec<MacroBoundary<'_>> = Vec::new();
-        let mut indices = FxHashMap::default();
-        for (index, recorded) in data.expansions.iter().enumerate() {
-            let expansion = ExpansionIndex(index);
+        let mut index = MacroBoundaryIndex {
+            parsed: self,
+            boundaries: Vec::new(),
+            indices: FxHashMap::default(),
+        };
+        if data.expansions.is_empty() {
+            return index;
+        }
+        for (position, recorded) in data.expansions.iter().enumerate() {
+            let expansion = ExpansionIndex(position);
             let kinds = std::iter::once(MacroBoundaryKind::Call).chain(
                 recorded
                     .arguments
@@ -285,8 +330,10 @@ impl ParsedExpandedForm<'_> {
                     }),
             );
             for kind in kinds {
-                indices.insert((expansion, kind), boundaries.len());
-                boundaries.push(MacroBoundary {
+                index
+                    .indices
+                    .insert((expansion, kind), index.boundaries.len());
+                index.boundaries.push(MacroBoundary {
                     owner: data,
                     kind,
                     expansion,
@@ -295,8 +342,8 @@ impl ParsedExpandedForm<'_> {
             }
         }
         let mut add = |expansion, kind, range| {
-            if let Some(&index) = indices.get(&(expansion, kind)) {
-                push_virtual_range(&mut boundaries[index].virtual_ranges, range);
+            if let Some(&position) = index.indices.get(&(expansion, kind)) {
+                push_virtual_range(&mut index.boundaries[position].virtual_ranges, range);
             }
         };
         for (range, token) in self.origins(self.syntax().text_range()) {
@@ -311,7 +358,7 @@ impl ParsedExpandedForm<'_> {
                 add(expansion, MacroBoundaryKind::Argument(argument), range);
             }
         }
-        boundaries
+        index
     }
 
     /// Contiguous occurrences; argument occurrences split at surrounding text.
@@ -320,7 +367,7 @@ impl ParsedExpandedForm<'_> {
         boundary: &MacroBoundary<'_>,
     ) -> Result<Vec<TextRange>, ExpansionError> {
         self.owns(boundary)?;
-        if boundary.kind == MacroBoundaryKind::Call {
+        let MacroBoundaryKind::Argument(argument) = boundary.kind else {
             return Ok(boundary
                 .virtual_ranges
                 .first()
@@ -328,31 +375,14 @@ impl ParsedExpandedForm<'_> {
                 .map(|(first, last)| TextRange::new(first.start(), last.end()))
                 .into_iter()
                 .collect());
-        }
-        let separators: Vec<_> = self
-            .syntax()
-            .descendants_with_tokens()
-            .filter_map(|element| element.into_token())
-            .filter(|token| !token.kind().is_trivia())
-            .map(|token| token.text_range())
-            .filter(|&range| {
-                self.origins(range).any(|(_, token)| {
-                    !self.data.provenance.memberships[token.membership.0 as usize].contains(&(
-                        boundary.expansion,
-                        match boundary.kind {
-                            MacroBoundaryKind::Argument(argument) => argument,
-                            MacroBoundaryKind::Call => unreachable!(),
-                        },
-                    ))
-                })
-            })
-            .collect();
+        };
+        let argument = (boundary.expansion, argument);
         Ok(boundary.virtual_ranges.iter().fold(
             Vec::new(),
             |mut occurrences: Vec<TextRange>, &range| {
                 if let Some(previous) = occurrences.last_mut() {
                     let gap = TextRange::new(previous.end(), range.start());
-                    if !separators.iter().any(|token| gap.contains_range(*token)) {
+                    if !self.has_argument_separator(gap, argument) {
                         *previous = TextRange::new(previous.start(), range.end());
                         return occurrences;
                     }
@@ -363,9 +393,34 @@ impl ParsedExpandedForm<'_> {
         ))
     }
 
+    fn has_argument_separator(&self, gap: TextRange, argument: (ExpansionIndex, usize)) -> bool {
+        let first = self.syntax().token_at_offset(gap.start()).right_biased();
+        std::iter::successors(first, |token| token.next_token())
+            .take_while(|token| token.text_range().end() <= gap.end())
+            .any(|token| {
+                let range = token.text_range();
+                !token.kind().is_trivia()
+                    && gap.contains_range(range)
+                    && self.origins_in_range(range).any(|(_, origin)| {
+                        !self.data.provenance.memberships[origin.membership.0 as usize]
+                            .contains(&argument)
+                    })
+            })
+    }
+
     /// The boundary whose immediate expansion emitted the token covering `range`.
     pub fn immediate_boundary(&self, range: TextRange) -> Option<MacroBoundary<'_>> {
-        let (expansion, kind) = self.origins(range).find_map(|(token_range, token)| {
+        let key = self.immediate_boundary_key(range)?;
+        let index = self.boundary_index();
+        let position = *index.indices.get(&key)?;
+        index.boundaries.into_iter().nth(position)
+    }
+
+    fn immediate_boundary_key(
+        &self,
+        range: TextRange,
+    ) -> Option<(ExpansionIndex, MacroBoundaryKind)> {
+        self.origins(range).find_map(|(token_range, token)| {
             token_range.contains_range(range).then_some(())?;
             let expansion = token.origin.expansion()?;
             let kind = match token.origin {
@@ -373,10 +428,7 @@ impl ParsedExpandedForm<'_> {
                 _ => MacroBoundaryKind::Call,
             };
             Some((expansion, kind))
-        })?;
-        self.boundaries()
-            .into_iter()
-            .find(|boundary| boundary.expansion == expansion && boundary.kind == kind)
+        })
     }
 
     /// Whether `range` contains definition text of the boundary's expansion.

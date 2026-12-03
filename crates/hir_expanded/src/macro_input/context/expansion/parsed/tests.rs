@@ -268,6 +268,50 @@ f() -> ?DUP(a)."#,
     );
 }
 
+#[test]
+fn boundary_index_reuses_the_boundary_for_repeated_argument_occurrences() {
+    let (db, _, form) = setup(
+        r#"-define(DUP(X), X + X).
+f() -> {?DUP(a), ?DUP(b), plain}."#,
+    );
+    let parsed = parsed(&db, &form);
+    let index = parsed.boundary_index();
+    let first_a = virtual_range(&parsed, "a", 0);
+    let second_a = virtual_range(&parsed, "a", 1);
+    let first_b = virtual_range(&parsed, "b", 0);
+    let second_b = virtual_range(&parsed, "b", 1);
+    let argument_a = index.immediate_boundary(first_a).unwrap();
+    let argument_b = index.immediate_boundary(first_b).unwrap();
+
+    assert_eq_expected!(MacroBoundaryKind::Argument(0), argument_a.kind());
+    assert_eq_expected!(MacroBoundaryKind::Argument(0), argument_b.kind());
+    assert!(std::ptr::eq(
+        argument_a,
+        index.immediate_boundary(second_a).unwrap()
+    ));
+    assert!(!std::ptr::eq(argument_a, argument_b));
+    assert_eq_expected!(
+        vec![first_a, second_a],
+        index.occurrence_ranges(argument_a).unwrap()
+    );
+    assert_eq_expected!(
+        vec![first_b, second_b],
+        index.occurrence_ranges(argument_b).unwrap()
+    );
+    let plus = virtual_range(&parsed, "+", 0);
+    let call = index.immediate_boundary(plus).unwrap();
+    assert_eq_expected!(MacroBoundaryKind::Call, call.kind());
+    assert_eq!(
+        argument_a.expansion, call.expansion,
+        "the call and its argument share an expansion"
+    );
+    assert!(
+        index
+            .immediate_boundary(virtual_range(&parsed, "plain", 0))
+            .is_none()
+    );
+}
+
 fn setup_recovered_source(source: &str) -> (Database, FileId, InFile<FormId<ast::Form>>) {
     let (mut db, file, _) = setup("f() -> ok.");
     db.file(file).set_text(&mut db).to(Arc::from(source));
