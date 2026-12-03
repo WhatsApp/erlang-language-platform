@@ -178,7 +178,6 @@ impl Fixture {
         let file_map = FileMap::default();
 
         let mut files = Vec::new();
-        let source_root_prefix = "/".to_string();
 
         let mut file_position = None;
         let mut app_map = AppMap::default();
@@ -195,8 +194,6 @@ impl Fixture {
         let mut has_buck_metadata = false;
 
         for entry in fixture.clone() {
-            assert!(entry.path.starts_with(&source_root_prefix));
-
             let app_name = entry.app_data.name.clone();
 
             if let Some(otp_extra) = entry.otp

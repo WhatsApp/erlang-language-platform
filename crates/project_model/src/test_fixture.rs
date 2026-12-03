@@ -390,7 +390,7 @@ impl FixtureWithProjectMeta {
         let (path, mut remaining) = split_meta_word(meta);
         let path = path.to_string();
         assert!(
-            path.starts_with('/'),
+            path.starts_with('/') || Utf8Path::new(&path).is_absolute(),
             "fixture path does not start with `/`: {path:?}"
         );
 
