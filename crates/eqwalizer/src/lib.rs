@@ -198,8 +198,10 @@ impl EqwalizerExe {
         } else {
             let extension = env!("ELP_EQWALIZER_EXT").to_string();
             let eqwalizer_src = include_bytes!(env!("ELP_EQWALIZER_PATH"));
+            let suffix = if extension == "exe" { ".exe" } else { "" };
             let mut temp_file = Builder::new()
                 .prefix("eqwalizer")
+                .suffix(suffix)
                 .tempfile()
                 .expect("eqwalizer temp executable should be writable");
             temp_file
@@ -238,7 +240,7 @@ impl EqwalizerExe {
                 env!("ELP_EQWALIZER_JAVA").into(),
                 vec!["-Xss40M".into(), "-jar".into(), path.into()],
             ),
-            "" => (path, vec![]),
+            "" | "exe" => (path, vec![]),
             _ => panic!("Unknown eqwalizer executable {path:?}"),
         };
 
