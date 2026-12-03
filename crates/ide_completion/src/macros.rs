@@ -13,6 +13,7 @@ use elp_base_db::IncludeCtx;
 use elp_base_db::RootQueryDb;
 use elp_base_db::VfsPath;
 use elp_base_db::generated_file_include_lib;
+use elp_base_db::slash_separated_path;
 use elp_syntax::AstNode;
 use elp_syntax::algo;
 use elp_syntax::ast;
@@ -243,7 +244,11 @@ fn try_include_from_app_dir(
         return None;
     }
 
-    let candidate = format!("{}/{}", inc_app.name(db), candidate_path.as_str());
+    let candidate = format!(
+        "{}/{}",
+        inc_app.name(db),
+        slash_separated_path(candidate_path)
+    );
     // Check that it is valid
     let resolved_file_id =
         IncludeCtx::new(db, db.file_app(file_id), file_id).resolve_include_lib(&candidate)?;
