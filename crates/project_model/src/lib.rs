@@ -830,6 +830,15 @@ impl PartialEq for Project {
     }
 }
 
+/// `path` with `/` separators on every platform.
+pub fn slash_separated_path(path: impl AsRef<Utf8Path>) -> String {
+    path.as_ref()
+        .components()
+        .map(|component| component.as_str())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// The root of the file system: `/`, or `C:\` on Windows.
 pub fn filesystem_root() -> AbsPathBuf {
     AbsPathBuf::assert(Utf8PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }))

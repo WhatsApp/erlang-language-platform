@@ -472,6 +472,8 @@ pub(crate) mod tests {
     use elp_project_model::ProjectBuildData;
     use elp_project_model::StaticProject;
     use elp_project_model::otp::Otp;
+    use elp_project_model::test_fixture::fixture_abs_path;
+    use elp_project_model::test_fixture::fixture_display_path;
     use fxhash::FxHashSet;
     use vfs::AbsPathBuf;
     use vfs::FileId;
@@ -488,6 +490,7 @@ pub(crate) mod tests {
     use crate::Workspace;
     use crate::assert_eq_expected;
     use crate::fixture::WithFixture;
+    use crate::fixture::fixture_vfs_path;
     use crate::test_db::TestDB;
 
     thread_local! {
@@ -577,7 +580,7 @@ pub(crate) mod tests {
 
         pub(crate) fn file_id(&self, path: &str) -> FileId {
             self.file_map
-                .file_id(&VfsPath::new_real_path(path.to_string()))
+                .file_id(&fixture_vfs_path(path))
                 .unwrap_or_else(|| panic!("{path} should be interned"))
         }
 
@@ -593,30 +596,29 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn path(path: &str) -> AbsPathBuf {
-        AbsPathBuf::assert(path.into())
-    }
-
     pub(crate) fn app(name: &str, dir: &str) -> ProjectAppData {
         ProjectAppData::fixture_app_data(
             AppName(name.to_string()),
-            path(dir),
+            fixture_abs_path(dir),
             vec![],
-            vec![path(&format!("{dir}/src"))],
+            vec![fixture_abs_path(&format!("{dir}/src"))],
             vec![],
         )
     }
 
     pub(crate) fn listing(mut app: ProjectAppData, files: &[&str]) -> ProjectAppData {
-        app.srcs = files.iter().map(|file| path(file)).collect();
+        app.srcs = files.iter().map(|file| fixture_abs_path(file)).collect();
         app
     }
 
     #[test]
     fn an_apps_files_are_its_lists_merged_and_sorted_by_path() {
         let mut a = listing(app("a", "/p/a"), &["/p/a/src/b.erl", "/p/a/src/a.hrl"]);
-        a.includes = vec![path("/p/a/include/a.hrl"), path("/p/a/src/a.hrl")];
-        a.extra_srcs = vec![path("/p/a/test/a_SUITE.erl")];
+        a.includes = vec![
+            fixture_abs_path("/p/a/include/a.hrl"),
+            fixture_abs_path("/p/a/src/a.hrl"),
+        ];
+        a.extra_srcs = vec![fixture_abs_path("/p/a/test/a_SUITE.erl")];
         let mut model = Model::default();
         model.lower(&[json_project("/p", vec![a])]);
         let db = &model.db;
@@ -633,7 +635,7 @@ pub(crate) mod tests {
             "/p/a/src/b.erl",
             "/p/a/test/a_SUITE.erl",
         ]
-        .map(|file| VfsPath::from(path(file)));
+        .map(fixture_vfs_path);
         assert_eq_expected!(expected.iter().collect::<Vec<_>>(), files);
     }
 
@@ -653,10 +655,10 @@ pub(crate) mod tests {
         apps: Vec<ProjectAppData>,
     ) -> elp_project_model::Project {
         let mut project = elp_project_model::Project::empty(Otp {
-            lib_dir: path("/otp"),
+            lib_dir: fixture_abs_path("/otp"),
         });
         project.project_build_data = ProjectBuildData::Static(StaticProject {
-            config_path: path(&format!("{root}/build_info.json")),
+            config_path: fixture_abs_path(&format!("{root}/build_info.json")),
         });
         project.add_apps(apps);
         project
@@ -672,12 +674,12 @@ pub(crate) mod tests {
     ) -> elp_project_model::Project {
         let mut project = json_project(root, apps);
         project.otp = Otp {
-            lib_dir: path(lib_dir),
+            lib_dir: fixture_abs_path(lib_dir),
         };
         project.otp_apps = otp_apps
             .iter()
             .map(|name| {
-                let dir = path(&format!("{lib_dir}/{name}-1.0"));
+                let dir = fixture_abs_path(&format!("{lib_dir}/{name}-1.0"));
                 ProjectAppData::otp_app_data(&format!("{name}-1.0"), &dir)
             })
             .collect();
@@ -822,7 +824,7 @@ pub(crate) mod tests {
     fn a_generated_input_goes_to_the_first_project_listing_it() {
         let generating = |root: &str| {
             let mut app = target(app("a", "/cell/a"), "cell//a:a");
-            app.gen_src_files = Some(FxHashSet::from_iter([path("/cell/a/a.thrift")]));
+            app.gen_src_files = Some(FxHashSet::from_iter([fixture_abs_path("/cell/a/a.thrift")]));
             json_project(root, vec![app])
         };
         let mut model = Model::default();
@@ -833,7 +835,7 @@ pub(crate) mod tests {
             &ProjectApps::new(&projects, IncludeOtp::No),
         );
 
-        let owner = gen_src_apps[&path("/cell/a/a.thrift")];
+        let owner = gen_src_apps[&fixture_abs_path("/cell/a/a.thrift")];
         assert_eq!(
             model.project(0),
             owner.project(&model.db),
@@ -862,7 +864,7 @@ pub(crate) mod tests {
         let files: Vec<String> = b
             .files(db)
             .iter()
-            .map(|file| file.path(db).to_string())
+            .map(|file| fixture_display_path(file.path(db)))
             .collect();
         let expected_files = vec!["/p/b/src/a.erl".to_string(), "/p/b/src/z.erl".to_string()];
         assert_eq_expected!(expected_files, files);
@@ -938,12 +940,8 @@ pub(crate) mod tests {
         let project = model.projects()[0];
         let db = &model.db;
         let dir = |name: &str| {
-            Some(
-                project
-                    .app_named(db, AppName(name.to_string()))?
-                    .dir(db)
-                    .to_string(),
-            )
+            Some(project.app_named(db, AppName(name.to_string()))?.dir(db))
+                .map(fixture_display_path)
         };
         assert_eq_expected!(Some("/p/a2".to_string()), dir("a"), "the last app named a");
         assert_eq_expected!(Some("/p/b".to_string()), dir("b"));
@@ -1028,7 +1026,7 @@ pub(crate) mod tests {
             expected_otps,
             [model.project(0).otp(db), model.project(1).otp(db)]
         );
-        let kernel_dir = |idx: usize| model.app_named(idx, "kernel").dir(db).to_string();
+        let kernel_dir = |idx: usize| fixture_display_path(model.app_named(idx, "kernel").dir(db));
         assert_eq_expected!("/otp1/kernel-1.0", kernel_dir(0));
         assert_eq_expected!("/otp2/kernel-1.0", kernel_dir(1));
     }
@@ -1055,16 +1053,19 @@ pub(crate) mod tests {
     fn only_otp_apps_keep_their_ebin() {
         let mut dep = app("dep", "/p/dep");
         dep.app_type = AppType::ThirdParty;
-        dep.ebin = Some(path("/p/dep/ebin"));
+        dep.ebin = Some(fixture_abs_path("/p/dep/ebin"));
         let mut model = Model::default();
         model.lower_with_otp(&[json_project_on_otp("/p", "/otp", vec![dep], &["kernel"])]);
 
         let db = &model.db;
         let ebin = |name: &str| model.app_named(0, name).ebin(db).clone();
         assert_eq_expected!(None::<AbsPathBuf>, ebin("dep"), "a third-party app's ebin");
-        assert_eq_expected!(Some(path("/otp/kernel-1.0/ebin")), ebin("kernel"));
         assert_eq_expected!(
-            vec![path("/p/dep/ebin")],
+            Some(fixture_abs_path("/otp/kernel-1.0/ebin")),
+            ebin("kernel")
+        );
+        assert_eq_expected!(
+            vec![fixture_abs_path("/p/dep/ebin")],
             model.project(0).code_path(db).to_vec(),
             "a third-party app's ebin goes on the code path"
         );

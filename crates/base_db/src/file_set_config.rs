@@ -272,6 +272,7 @@ mod windows_paths {
 mod tests {
     use std::sync::Arc;
 
+    use elp_project_model::test_fixture::fixture_display_path;
     use vfs::Vfs;
     use vfs::VfsPath;
 
@@ -280,6 +281,7 @@ mod tests {
     use crate::LineEndings;
     use crate::SourceDatabase;
     use crate::assert_eq_expected;
+    use crate::fixture::fixture_vfs_path;
     use crate::test_db::TestDB;
 
     /// Apart from matching roots by whole path components, the port must
@@ -308,10 +310,7 @@ mod tests {
         let mut builder = FileSetConfig::builder();
         let mut vfs_builder = vfs::file_set::FileSetConfig::builder();
         for set in roots {
-            let paths: Vec<VfsPath> = set
-                .iter()
-                .map(|root| VfsPath::new_real_path(root.to_string()))
-                .collect();
+            let paths: Vec<VfsPath> = set.iter().map(|root| fixture_vfs_path(root)).collect();
             builder.add_file_set(paths.clone());
             vfs_builder.add_file_set(paths);
         }
@@ -323,7 +322,7 @@ mod tests {
         };
         let mut vfs = Vfs::default();
         for (path, exists) in files {
-            let path = VfsPath::new_real_path(path.to_string());
+            let path = fixture_vfs_path(path);
             set_exists(path.clone(), exists);
             vfs.set_file_contents(path.clone(), Some(vec![]));
             if !exists {
@@ -360,12 +359,12 @@ mod tests {
     fn partitioned(roots: &[&str], files: &[&str]) -> Vec<Vec<String>> {
         let mut builder = FileSetConfig::builder();
         for root in roots {
-            builder.add_file_set(vec![VfsPath::new_real_path(root.to_string())]);
+            builder.add_file_set(vec![fixture_vfs_path(root)]);
         }
         let mut db = TestDB::default();
         let file_map = FileMap::default();
         for path in files {
-            let file = db.file(file_map.intern(&db, VfsPath::new_real_path(path.to_string())));
+            let file = db.file(file_map.intern(&db, fixture_vfs_path(path)));
             file.set_contents(&mut db, Some((Arc::from(""), LineEndings::Unix)));
         }
         builder
@@ -375,7 +374,7 @@ mod tests {
             .map(|set| {
                 let mut paths: Vec<String> = set
                     .iter()
-                    .map(|file_id| set.path_for_file(&file_id).unwrap().to_string())
+                    .map(|file_id| fixture_display_path(set.path_for_file(&file_id).unwrap()))
                     .collect();
                 paths.sort();
                 paths
