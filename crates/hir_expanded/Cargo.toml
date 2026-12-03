@@ -19,5 +19,8 @@ ryu.workspace = true
 salsa.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+elp_erlang_service.workspace = true
+
 [lints]
 workspace = true

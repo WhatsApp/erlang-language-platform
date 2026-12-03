@@ -657,6 +657,35 @@ f() -> ?OUTER(?LINE)."#,
 }
 
 #[test]
+fn function_builtin_retains_every_forwarded_argument_without_edit_authority() {
+    let (db, _, form) = setup(
+        r#"-define(ID(X), X).
+-define(MID(Y), ?ID(Y)).
+-define(OUTER(Z), ?MID(Z)).
+f() -> ?OUTER(?FUNCTION_ARITY)."#,
+    );
+    let parsed = form.parsed_expanded_form(&db).unwrap();
+    let value = virtual_range(&parsed, "0", 0);
+    let boundaries = parsed.boundaries();
+    for name in ["OUTER", "MID", "ID"] {
+        let argument = boundary(&boundaries, name, MacroBoundaryKind::Argument(0));
+        assert!(
+            argument
+                .virtual_ranges()
+                .iter()
+                .any(|range| range.contains_range(value))
+        );
+    }
+    assert_eq_expected!(
+        None,
+        parsed
+            .projection()
+            .range(value, SourceRangePurpose::Substitutable)
+            .unwrap()
+    );
+}
+
+#[test]
 fn mixed_and_partial_ranges_are_not_exact() {
     let (db, _, form) = setup(
         r#"-define(TWO, 2).

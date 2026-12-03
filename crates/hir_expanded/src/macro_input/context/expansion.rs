@@ -43,6 +43,8 @@ pub enum ExpansionError {
     ExpansionLimit,
     #[error("builtin {name} requires its contextual expansion capability")]
     UnsupportedBuiltin { name: Name },
+    #[error("function builtin requires a complete expanded first function head")]
+    UnavailableFunctionContext,
     #[error("configured macro value must be an atom or an integer representable as i128")]
     UnsupportedConfiguredValue,
     #[error("stringification expansion is not available")]
@@ -533,6 +535,7 @@ fn expand_form(
     let mut engine = Engine::new(db, &definitions, &input, in_file);
     let direct = engine.direct_tokens(&input.tokens);
     let expanded = engine.expand(direct, false)?;
+    let expanded = engine.expand_function_context(expanded)?;
     let tokens = separate_tokens(expanded);
     let expansions = engine.expansions;
     let memberships = engine.memberships;
@@ -659,6 +662,10 @@ impl<'input> Engine<'input> {
         {
             self.db.unwind_if_revision_cancelled();
             let name = Name::resolve(tokens[name_index].text());
+            if function::kind(&tokens[name_index]).is_some() {
+                scan = name_index + 1;
+                continue;
+            }
             if name == *known::LINE && tokens[name_index].kind == SyntaxKind::VAR {
                 if self.expansions.len() >= 128 {
                     return Err(ExpansionError::ExpansionLimit);
@@ -790,11 +797,73 @@ impl<'input> Engine<'input> {
                 question
             };
         }
-        if tokens
-            .iter()
-            .any(|token| token.kind == SyntaxKind::ANON_QMARK)
-        {
+        if tokens.iter().enumerate().any(|(index, token)| {
+            token.kind == SyntaxKind::ANON_QMARK
+                && !macro_name_index(&tokens, index)
+                    .is_some_and(|name| function::kind(&tokens[name]).is_some())
+        }) {
             return Err(ExpansionError::UnsupportedStringification);
+        }
+        Ok(tokens)
+    }
+
+    fn expand_function_context(
+        &mut self,
+        mut tokens: Vec<TokenData>,
+    ) -> Result<Vec<TokenData>, ExpansionError> {
+        if !tokens.iter().enumerate().any(|(index, _)| {
+            macro_name_index(&tokens, index)
+                .is_some_and(|name| function::kind(&tokens[name]).is_some())
+        }) {
+            return Ok(tokens);
+        }
+        let context =
+            function::first_head(&tokens).ok_or(ExpansionError::UnavailableFunctionContext)?;
+        while let Some((question, name_index, kind)) =
+            tokens.iter().enumerate().find_map(|(index, _)| {
+                let name = macro_name_index(&tokens, index)?;
+                function::kind(&tokens[name]).map(|kind| (index, name, kind))
+            })
+        {
+            self.db.unwind_if_revision_cancelled();
+            if self.expansions.len() >= 128 {
+                return Err(ExpansionError::ExpansionLimit);
+            }
+            let (source, arguments) = self.call_source(&tokens, question, None)?;
+            let expansion = ExpansionIndex(self.expansions.len());
+            self.expansions.push(Expansion {
+                key: kind.name(),
+                source,
+                arguments,
+                parent: tokens[question].origin.expansion(),
+                recursion_parent: tokens[question].recursion_parent,
+            });
+            let (token_kind, text) = match kind {
+                BuiltInMacro::FUNCTION_NAME => (
+                    SyntaxKind::ATOM,
+                    stringification::atom_spelling(context.name()),
+                ),
+                BuiltInMacro::FUNCTION_ARITY => (SyntaxKind::INTEGER, context.arity().to_string()),
+                BuiltInMacro::FILE
+                | BuiltInMacro::LINE
+                | BuiltInMacro::MODULE
+                | BuiltInMacro::MODULE_STRING
+                | BuiltInMacro::MACHINE
+                | BuiltInMacro::OTP_RELEASE => {
+                    unreachable!("function pass selects only function builtins")
+                }
+            };
+            tokens.splice(
+                question..name_index + 1,
+                [TokenData {
+                    kind: token_kind,
+                    text: SmolStr::new(text),
+                    source: None,
+                    origin: Origin::BuiltIn { expansion, kind },
+                    recursion_parent: Some(expansion),
+                    membership: tokens[question].membership,
+                }],
+            );
         }
         Ok(tokens)
     }
@@ -1070,6 +1139,7 @@ fn separate_tokens(tokens: Vec<TokenData>) -> Vec<TokenData> {
 mod configured;
 #[cfg(test)]
 mod demand_tests;
+mod function;
 mod stringification;
 
 mod parsed;

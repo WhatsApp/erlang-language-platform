@@ -998,3 +998,5 @@ fn unsupported_configured_values_stop_expansion() {
         );
     }
 }
+
+mod function_context;
