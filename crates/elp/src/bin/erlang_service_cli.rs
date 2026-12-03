@@ -28,6 +28,7 @@ use elp::otp_file_to_ignore;
 use elp::sort_by_file_size_descending;
 use elp_eqwalizer::Mode;
 use elp_ide::Analysis;
+use elp_ide::elp_ide_db::elp_base_db::AbsPath;
 use elp_ide::elp_ide_db::elp_base_db::FileId;
 use elp_ide::erlang_service::DiagnosticLocation;
 use elp_log::telemetry;
@@ -35,6 +36,7 @@ use elp_log::timeit;
 use elp_project_model::DiscoverConfig;
 use elp_project_model::buck::BuckQueryConfig;
 use indicatif::ParallelProgressIterator;
+use paths::Utf8Path;
 use rayon::prelude::*;
 
 use crate::args::module_completer;
@@ -190,7 +192,12 @@ pub fn do_parse_one(
             .iter()
             .chain(result.warnings.iter())
             .map(|err| {
-                let relative_path: &Path = err.path.strip_prefix(root_dir).unwrap_or(&err.path);
+                let relative_path = Utf8Path::from_path(&err.path)
+                    .and_then(|path| <&AbsPath>::try_from(path).ok())
+                    .map_or_else(
+                        || err.path.clone(),
+                        |path| reporting::get_relative_abs_path(root_dir, path),
+                    );
                 let (range, line_num) = match &err.location {
                     None => (None, convert::position(&line_index, 0.into()).line + 1),
                     Some(DiagnosticLocation::Normal(range)) => (
@@ -207,7 +214,7 @@ pub fn do_parse_one(
                     ),
                 };
                 ParseDiagnostic {
-                    relative_path: relative_path.to_owned(),
+                    relative_path,
                     line_num,
                     msg: err.msg.to_owned(),
                     range: range.copied(),

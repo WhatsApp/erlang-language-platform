@@ -49,6 +49,7 @@ use elp_ide::elp_ide_db::elp_base_db::FileId;
 use elp_ide::elp_ide_db::elp_base_db::FileMap;
 use elp_ide::elp_ide_db::elp_base_db::ModuleName;
 use elp_ide::elp_ide_db::elp_base_db::VfsPath;
+use elp_ide::elp_ide_db::elp_base_db::slash_separated_path;
 use elp_ide::elp_ide_db::memory_usage::MemoryUsage;
 use elp_ide::elp_ide_db::memory_usage::memory_usage;
 use indicatif::ProgressBar;
@@ -285,7 +286,7 @@ impl<'a> Report<'a> {
                     .analysis
                     .project_root(context.file_id)?
                     .context("could not find the project root")?;
-                Some(get_relative_path(&project_root, &file_path).to_path_buf())
+                Some(get_relative_path(&project_root, &file_path))
             } else {
                 None
             };
@@ -604,7 +605,7 @@ fn get_relative_file_path(
     let project_root = analysis
         .project_root(file_id)?
         .context("could not find the project root")?;
-    Ok(get_relative_path(&project_root, &file_path).to_path_buf())
+    Ok(get_relative_path(&project_root, &file_path))
 }
 
 fn get_reporting_data(
@@ -739,11 +740,17 @@ pub fn format_raw_parse_error(errs: &[ParseDiagnostic]) -> String {
         .join("\n")
 }
 
-pub fn get_relative_path<'a>(root: &AbsPath, file: &'a VfsPath) -> &'a Path {
-    let file = file.as_path().unwrap();
+/// [`get_relative_abs_path`] for a file in the VFS.
+pub fn get_relative_path(root: &AbsPath, file: &VfsPath) -> PathBuf {
+    get_relative_abs_path(root, file.as_path().unwrap())
+}
+
+/// `file` relative to `root`, with `/` separators on every platform, or
+/// `file` itself when it is not under `root`.
+pub fn get_relative_abs_path(root: &AbsPath, file: &AbsPath) -> PathBuf {
     match file.strip_prefix(root) {
-        Some(relative) => relative.as_ref(),
-        None => file.as_ref(),
+        Some(relative) => PathBuf::from(slash_separated_path(relative)),
+        None => file.to_path_buf().into(),
     }
 }
 
