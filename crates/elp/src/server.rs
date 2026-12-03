@@ -2272,6 +2272,7 @@ fn report_db_write_stall(elapsed: Duration, started_at: SystemTime, num_changed_
 mod event_debug_tests {
     use elp_base_db::assert_eq_expected;
     use elp_project_model::otp::Otp;
+    use elp_project_model::test_fixture::fixture_abs_path;
 
     use super::*;
 
@@ -2279,7 +2280,7 @@ mod event_debug_tests {
     fn fetch_project_debug_omits_graph_but_keeps_spinner() {
         let payload = "project_payload".repeat(1_000);
         let project = Project::empty(Otp {
-            lib_dir: AbsPathBuf::try_from(format!("/{payload}").as_str()).unwrap(),
+            lib_dir: fixture_abs_path(&format!("/{payload}")),
         });
         let mut progress = ProgressManager::default();
         let spinner = progress.begin_spinner("Loading projects".to_string());

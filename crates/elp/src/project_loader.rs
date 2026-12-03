@@ -262,18 +262,14 @@ mod tests {
 
     use elp_ide::elp_ide_db::elp_base_db::AbsPathBuf;
     use elp_ide::elp_ide_db::elp_base_db::assert_eq_expected;
+    use elp_project_model::test_fixture::fixture_abs_path;
     use fxhash::FxHashMap;
     use fxhash::FxHashSet;
-    use paths::Utf8PathBuf;
 
     use super::BuckGenerated;
     use super::BuckQueryConfig;
     use super::ProjectLoader;
     use super::ReloadManager;
-
-    fn abs(path: &str) -> AbsPathBuf {
-        AbsPathBuf::assert(Utf8PathBuf::from(path))
-    }
 
     // Build a loader with an empty root map directly, so the tests don't depend on
     // `Otp::find_otp()` (which `ProjectLoader::new` calls and which is environment
@@ -287,19 +283,23 @@ mod tests {
     }
 
     fn path_set(items: &[&str]) -> FxHashSet<AbsPathBuf> {
-        items.iter().map(|p| abs(p)).collect()
+        items.iter().map(|p| fixture_abs_path(p)).collect()
     }
 
     #[test]
     fn clear_returns_false_for_unknown_paths() {
         let mut loader = empty_loader();
-        loader.project_roots.insert(abs("/tmp/elp/proj_a"), None);
+        loader
+            .project_roots
+            .insert(fixture_abs_path("/tmp/elp/proj_a"), None);
 
         let cleared = loader.clear(&path_set(&["/tmp/elp/proj_b"]));
 
         assert!(!cleared, "clear should return false when no root matches");
         assert!(
-            loader.project_roots.contains_key(&abs("/tmp/elp/proj_a")),
+            loader
+                .project_roots
+                .contains_key(&fixture_abs_path("/tmp/elp/proj_a")),
             "the unrelated root must remain"
         );
     }
@@ -307,7 +307,9 @@ mod tests {
     #[test]
     fn clear_removes_exact_root_and_reports_true() {
         let mut loader = empty_loader();
-        loader.project_roots.insert(abs("/tmp/elp/proj_a"), None);
+        loader
+            .project_roots
+            .insert(fixture_abs_path("/tmp/elp/proj_a"), None);
 
         let cleared = loader.clear(&path_set(&["/tmp/elp/proj_a"]));
 
@@ -316,7 +318,9 @@ mod tests {
             "clear should return true when the exact root is present"
         );
         assert!(
-            !loader.project_roots.contains_key(&abs("/tmp/elp/proj_a")),
+            !loader
+                .project_roots
+                .contains_key(&fixture_abs_path("/tmp/elp/proj_a")),
             "the matched root must be removed"
         );
     }
@@ -324,7 +328,9 @@ mod tests {
     #[test]
     fn clear_walks_up_to_ancestor_root() {
         let mut loader = empty_loader();
-        loader.project_roots.insert(abs("/tmp/elp/proj_a"), None);
+        loader
+            .project_roots
+            .insert(fixture_abs_path("/tmp/elp/proj_a"), None);
 
         // A file deep inside the project resolves to its ancestor root.
         let cleared = loader.clear(&path_set(&["/tmp/elp/proj_a/src/mod/foo.erl"]));
@@ -334,7 +340,9 @@ mod tests {
             "clear should walk parent dirs to find the ancestor root"
         );
         assert!(
-            !loader.project_roots.contains_key(&abs("/tmp/elp/proj_a")),
+            !loader
+                .project_roots
+                .contains_key(&fixture_abs_path("/tmp/elp/proj_a")),
             "the ancestor root must be removed via the parent walk"
         );
     }
@@ -342,12 +350,14 @@ mod tests {
     #[test]
     fn load_manifest_if_new_skips_known_root_and_children() {
         let mut loader = empty_loader();
-        loader.project_roots.insert(abs("/tmp/elp/proj_a"), None);
+        loader
+            .project_roots
+            .insert(fixture_abs_path("/tmp/elp/proj_a"), None);
 
         // The exact known root is skipped (no reload, no filesystem discovery)...
         assert!(
             loader
-                .load_manifest_if_new(abs("/tmp/elp/proj_a").as_ref())
+                .load_manifest_if_new(fixture_abs_path("/tmp/elp/proj_a").as_ref())
                 .is_none(),
             "a known root must not be reloaded"
         );
@@ -356,7 +366,7 @@ mod tests {
         // manifests under the lock before releasing it for the buck2 load.
         assert!(
             loader
-                .load_manifest_if_new(abs("/tmp/elp/proj_a/src/foo.erl").as_ref())
+                .load_manifest_if_new(fixture_abs_path("/tmp/elp/proj_a/src/foo.erl").as_ref())
                 .is_none(),
             "a child of a known root must not trigger a new load"
         );
@@ -398,7 +408,7 @@ mod tests {
 
         // Which is what keeps the guard alive: a queued config change must hold
         // off the workspace switch until the reload that it triggers is done.
-        manager.add(abs("/tmp/elp/proj_a/rebar.config"));
+        manager.add(fixture_abs_path("/tmp/elp/proj_a/rebar.config"));
         assert!(
             !manager.ok_to_switch_workspace(),
             "a queued changed file must block the switch"
@@ -447,7 +457,7 @@ mod tests {
 
         // A change that arrives while stage 1 is in flight invalidates it, so the
         // state must not advance and the next query is stage 1 again.
-        manager.add(abs("/tmp/elp/proj_a/BUCK"));
+        manager.add(fixture_abs_path("/tmp/elp/proj_a/BUCK"));
         manager.set_reload_done(path_set(&["/tmp/elp/proj_a/src"]));
 
         assert_eq_expected!(BuckGenerated::NoLoadDone, manager.buck_generated);
