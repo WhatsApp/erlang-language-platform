@@ -1319,11 +1319,14 @@ mod tests {
     use self::temp_dir::TempDir;
     use super::*;
     use crate::test_fixture::FixtureWithProjectMeta;
+    use crate::test_fixture::fixture_abs_path;
+    use crate::test_fixture::fixture_display_debug;
 
     fn debug_normalise_temp_dir(dir: TempDir, actual: &impl fmt::Debug) -> String {
         let dir_str = dir.path().as_os_str().to_string_lossy().to_string();
         let actual_debug = format!("{actual:#?}\n");
-        actual_debug.replace(dir_str.as_str(), "TMPDIR")
+        let dir_debug = dir_str.replace('\\', r"\\");
+        fixture_display_debug(&actual_debug.replace(dir_debug.as_str(), "TMPDIR"))
     }
 
     #[test]
@@ -1567,7 +1570,7 @@ mod tests {
         if let Ok((elp_config, ProjectManifest::Json(mut manifest))) =
             ProjectManifest::discover(&dir_path.join("build_info.json"))
         {
-            manifest.config_path = Some(AbsPathBuf::assert("/tmp/foo".into()));
+            manifest.config_path = Some(fixture_abs_path("/tmp/foo"));
             expect![[r#"
                 (
                     ElpConfig {
@@ -1656,7 +1659,10 @@ mod tests {
                     },
                 )
             "#]]
-            .assert_debug_eq(&(elp_config, manifest));
+            .assert_eq(&fixture_display_debug(&format!(
+                "{:#?}\n",
+                (elp_config, manifest)
+            )));
         } else {
             panic!("bad manifest");
         }
@@ -1963,9 +1969,10 @@ mod tests {
             &to_abs_path_buf(&dir.path().join("app_a/src/app.erl")).unwrap(),
         );
         if let Err(err) = manifest {
-            let res = normalise_temp_dir_in_err(dir, err);
+            let not_found = std::io::Error::from_raw_os_error(2).to_string();
+            let res = normalise_temp_dir_in_err(dir, err).replace(&not_found, "NOT_FOUND");
             expect![[r#"
-                "Reading build_info file TMPDIR//nonexistent_file, found in TMPDIR//.elp.toml: No such file or directory (os error 2)"
+                "Reading build_info file TMPDIR//nonexistent_file, found in TMPDIR//.elp.toml: NOT_FOUND"
             "#]]
             .assert_debug_eq(&res);
         } else {
@@ -1975,8 +1982,12 @@ mod tests {
 
     fn normalise_temp_dir_in_err(dir: TempDir, err: anyhow::Error) -> String {
         let dir_str = dir.path().as_os_str().to_string_lossy().to_string();
-        let err_str = format!("{err}");
-        err_str.replace(dir_str.as_str(), "TMPDIR/")
+        let err_str = format!("{err}").replace(dir_str.as_str(), "TMPDIR/");
+        if cfg!(windows) {
+            err_str.replace('\\', "/")
+        } else {
+            err_str
+        }
     }
 
     #[test]
@@ -2030,7 +2041,7 @@ mod tests {
         if let Ok((_elp_config, ProjectManifest::Json(mut json_config))) = ProjectManifest::discover(
             &to_abs_path_buf(&dir.path().join("app_a/src/app.erl")).unwrap(),
         ) {
-            json_config.config_path = Some(AbsPathBuf::assert("/tmp/dummy".into()));
+            json_config.config_path = Some(fixture_abs_path("/tmp/dummy"));
             expect![[r#"
                 JsonConfig {
                     apps: [
@@ -2054,7 +2065,7 @@ mod tests {
                     ),
                 }
             "#]]
-            .assert_debug_eq(&json_config);
+            .assert_eq(&fixture_display_debug(&format!("{json_config:#?}\n")));
         } else {
             panic!()
         }

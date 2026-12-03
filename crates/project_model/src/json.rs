@@ -262,9 +262,10 @@ mod tests {
 
     use super::*;
     use crate::temp_dir::TempDir;
+    use crate::test_fixture::fixture_abs_path;
 
     fn abs(p: &str) -> AbsPathBuf {
-        AbsPathBuf::assert(Utf8PathBuf::from(p))
+        fixture_abs_path(p)
     }
 
     /// `abs_path_buf_to_relative_string` must emit a real `../`-relative path

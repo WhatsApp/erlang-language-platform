@@ -144,6 +144,19 @@ pub fn fixture_display_path(path: impl fmt::Display) -> String {
     }
 }
 
+/// [`fixture_display_path`] for the fixture paths in the `{:#?}` output of a
+/// value.
+pub fn fixture_display_debug(debug: &str) -> String {
+    if !cfg!(windows) {
+        return debug.to_string();
+    }
+    // `{:?}` escapes the separators: the root starts `"C:\\` in the output.
+    let root = format!("{:?}", filesystem_root().as_str());
+    debug
+        .replace(root.trim_end_matches('"'), "\"/")
+        .replace(r"\\", "/")
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Fixture {
     pub path: String,
@@ -1501,6 +1514,7 @@ mod tests {
     use crate::test_fixture::extract_annotations;
     use crate::test_fixture::extract_tags;
     use crate::test_fixture::fixture_abs_path;
+    use crate::test_fixture::fixture_display_debug;
     use crate::test_fixture::remove_annotations;
     use crate::test_fixture::render_annotations;
 
@@ -1674,7 +1688,7 @@ bar() -> ok.
                 is_test_target: None,
                 is_buck_generated: None,
             }"#]]
-        .assert_eq(format!("{:#?}", meta0.app_data).as_str());
+        .assert_eq(&fixture_display_debug(&format!("{:#?}", meta0.app_data)));
     }
 
     #[test]
