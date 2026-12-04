@@ -56,6 +56,7 @@ pub use body::SsrPatternIds;
 pub use body::TypeBody;
 pub use def_map::DefMap;
 pub use def_map::FunctionDefId;
+pub use def_map::FunctionImports;
 pub use diagnostics::Diagnostic;
 pub use diagnostics::DiagnosticMessage;
 pub use expr::AnyExpr;

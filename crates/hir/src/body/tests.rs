@@ -6669,6 +6669,75 @@ fn call_target_no_auto_import_disables_bif_rewrite() {
 }
 
 #[test]
+fn call_target_no_auto_import_all_keeps_explicit_imports() {
+    let (db, file_ids, _) = TestDB::with_many_files(
+        r#"
+//- /src/main.erl
+-module(main).
+-include("imports.hrl").
+now() -> local_now.
+check_local() -> now().
+check_import() -> length([]).
+//- /src/imports.hrl
+-compile(no_auto_import).
+-import(other, [length/1]).
+"#,
+    );
+    let file_id = file_ids[0];
+    let length = crate::NameArity::new(crate::Name::from_erlang_service("length"), 1);
+    let def_map = db.def_map(file_id);
+    assert!(def_map.is_no_auto_import(&length));
+    assert_eq_expected!(
+        Some(crate::Name::from_erlang_service("other")),
+        def_map.get_imports().get(&length).copied()
+    );
+    assert!(matches!(
+        first_call_target(&db, file_id, "check_local", 0),
+        CallTarget::Local { .. }
+    ));
+    assert!(matches!(
+        first_call_target(&db, file_id, "check_import", 0),
+        CallTarget::Remote {
+            unqualified: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn call_target_no_auto_import_merges_per_arity_header_settings() {
+    let (db, file_ids, _) = TestDB::with_many_files(
+        r#"
+//- /src/main.erl
+-module(main).
+-include("imports.hrl").
+-compile({no_auto_import, [self/0]}).
+now() -> local_now.
+self() -> local_self.
+check_header() -> now().
+check_module() -> self().
+check_bif() -> length([]).
+//- /src/imports.hrl
+-compile({no_auto_import, [now/0]}).
+"#,
+    );
+    let file_id = file_ids[0];
+    for function in ["check_header", "check_module"] {
+        assert!(matches!(
+            first_call_target(&db, file_id, function, 0),
+            CallTarget::Local { .. }
+        ));
+    }
+    assert!(matches!(
+        first_call_target(&db, file_id, "check_bif", 0),
+        CallTarget::Remote {
+            unqualified: true,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn call_target_bif_rewrite_without_no_auto_import() {
     // Without `no_auto_import`, an unqualified call to an auto-imported BIF is
     // still rewritten to a remote `erlang:F/A` call even when the module
