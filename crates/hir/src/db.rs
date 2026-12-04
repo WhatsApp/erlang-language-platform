@@ -328,7 +328,7 @@ pub trait DefDatabase:
     fn def_map_local_interned(&self, fid: InternedFileId) -> Arc<DefMap>;
 
     /// Returns the macro names defined externally (e.g., via `-D` command line flags)
-    /// for a given file, based on its application's configuration.
+    /// for a given file, in sorted order, based on its application's configuration.
     fn file_external_defines(&self, file_id: FileId) -> Arc<Vec<Name>>;
 
     fn file_external_defines_interned(&self, fid: InternedFileId) -> Arc<Vec<Name>>;
@@ -1069,5 +1069,6 @@ fn file_external_defines_inner(db: &dyn DefDatabase, fid: InternedFileId) -> Arc
         }));
     }
 
+    names.sort_unstable();
     Arc::new(names)
 }

@@ -601,6 +601,7 @@ pub(super) fn expand_condition(
     form: InFile<FormId<ast::Form>>,
     expr: &ast::Expr,
     state: &PreprocessorState,
+    value_source: FileId,
 ) -> Result<ast::Expr, ExpansionError> {
     if !expr.syntax().descendants_with_tokens().any(|element| {
         element
@@ -624,39 +625,21 @@ pub(super) fn expand_condition(
         .tokens
         .partition_point(|token| token.range.start() < range.end());
 
+    let values = initial_macro_values(db, InternedFileId::new(db, value_source))?;
     let overrides = state.predefined_overrides();
-    let mut values = FxHashMap::default();
-    let mut hidden_written = FxHashSet::default();
-    for (builtin, value) in [
-        (
-            BuiltInMacro::MODULE,
-            overrides.module.map(BuiltInMacroValue::Atom),
-        ),
-        (
-            BuiltInMacro::MODULE_STRING,
-            overrides
-                .module_string
-                .map(|name| BuiltInMacroValue::String(name.as_str().to_owned())),
-        ),
-    ] {
-        let key = builtin.name();
-        if state.has_external_binding(&key)
-            && let Some(value) = value
-        {
-            hidden_written.insert(*key.name());
-            values.insert(
-                key,
-                DefinitionValue::Predefined {
-                    kind: BuiltInMacroKind::Fixed(builtin),
-                    value,
-                },
-            );
-        }
-    }
+    let hidden_written = [
+        overrides.file.is_some().then_some(*known::FILE),
+        overrides.module.map(|_| *known::MODULE),
+        overrides.module_string.map(|_| *known::MODULE_STRING),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let scope = DefinitionScope {
         written: state.define_attr_macros(),
         values: &values,
         hidden_written: &hidden_written,
+        conditional: Some(state),
     };
     let mut engine = Engine::new(db, scope, &input, form);
     let tokens = engine.expand(engine.direct_tokens(&input.tokens[first..last]), false)?;

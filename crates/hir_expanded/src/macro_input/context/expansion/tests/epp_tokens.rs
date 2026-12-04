@@ -344,6 +344,102 @@ fn live_epp_matches_written_conditions_at_the_include_site() {
 }
 
 #[test]
+fn live_epp_uses_configured_values_and_runtime_predefinitions_in_conditions() {
+    let native = compare_last_form(
+        r#"
+        //- /app/src/main.erl macros:[FLAG,{LEVEL,17},{MODE,fast}]
+        -module(main).
+        -if(?FLAG andalso ?LEVEL =:= 17 andalso ?MODE =:= fast andalso ?ELP_ERLANG_SERVICE).
+        -define(CONFIGURED, configured_values).
+        -endif.
+        -if(false).
+        -define(RUNTIME, wrong).
+        -elif(?OTP_RELEASE >= 27 andalso ?MACHINE =:= 'BEAM' andalso ?BEAM).
+        -define(RUNTIME, selected_vm).
+        -endif.
+        f() -> {?CONFIGURED, ?RUNTIME}.
+        "#,
+    );
+    for atom in ["configured_values", "selected_vm"] {
+        assert!(
+            native[0]
+                .iter()
+                .any(|token| { token.symbol == Some(EppTokenSymbol::Atom(atom.into())) })
+        );
+    }
+}
+
+#[test]
+fn live_epp_respects_redefine_and_undef_in_conditions() {
+    let native = compare_last_form(
+        r#"
+        //- /app/src/main.erl macros:[{OTP_RELEASE,99,redefine},{VALUE,17,redefine}]
+        -module(main).
+        -if(?OTP_RELEASE =:= 99 andalso ?VALUE =:= 17).
+        -define(BEFORE, configured_override).
+        -endif.
+        -undef(OTP_RELEASE).
+        -undef(VALUE).
+        -if(defined(OTP_RELEASE) orelse defined(VALUE)).
+        -define(AFTER, leaked).
+        -else.
+        -define(OTP_RELEASE, 42).
+        -define(VALUE, 2).
+        -if(?OTP_RELEASE =:= 42 andalso ?VALUE =:= 2).
+        -define(AFTER, written_after_undef).
+        -endif.
+        -endif.
+        f() -> {?BEFORE, ?AFTER}.
+        "#,
+    );
+    for atom in ["configured_override", "written_after_undef"] {
+        assert!(
+            native[0]
+                .iter()
+                .any(|token| { token.symbol == Some(EppTokenSymbol::Atom(atom.into())) })
+        );
+    }
+}
+
+#[test]
+fn live_epp_preserves_configured_bindings_across_includes() {
+    let native = compare_last_form(
+        r#"
+        //- /app/src/main.erl macros:[{VALUE,17}]
+        -module(main).
+        -include("condition.hrl").
+        -define(FIRST, 1).
+        -if(defined(VALUE)).
+        -define(REMOVED, leaked).
+        -else.
+        -define(REMOVED, removed_in_header).
+        -endif.
+        -define(VALUE, 5).
+        -include("condition.hrl").
+        f() -> {?FROM_CONFIG, ?FROM_WRITTEN, ?REMOVED}.
+        //- /app/src/condition.hrl
+        -if(?VALUE =:= 17).
+        -define(FROM_CONFIG, configured_in_header).
+        -elif(?VALUE =:= 5).
+        -define(FROM_WRITTEN, written_in_header).
+        -endif.
+        -undef(VALUE).
+        "#,
+    );
+    for atom in [
+        "configured_in_header",
+        "written_in_header",
+        "removed_in_header",
+    ] {
+        assert!(
+            native[0]
+                .iter()
+                .any(|token| { token.symbol == Some(EppTokenSymbol::Atom(atom.into())) })
+        );
+    }
+}
+
+#[test]
 fn invalid_written_conditions_do_not_select_a_branch() {
     for (definitions, condition) in [
         ("-define(LOOP, ?LOOP).", "?LOOP"),

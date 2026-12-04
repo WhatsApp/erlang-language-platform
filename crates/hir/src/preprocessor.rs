@@ -69,6 +69,7 @@ pub struct MacroEnvironment {
     inherited_external_bindings: Option<BTreeSet<MacroName>>,
     inherited_overrides: PredefinedOverrides,
     inherited_module_declared: bool,
+    expanded_value_source: Option<FileId>,
 }
 
 impl MacroEnvironment {
@@ -92,6 +93,17 @@ impl MacroEnvironment {
         self.inherited_overrides.module = module;
         self.inherited_overrides.module_string = module_string;
         self
+    }
+
+    /// Identify the file whose app and runtime supplied the initial values.
+    /// Included files keep this source but inherit a different binding set.
+    pub fn with_expanded_value_source(mut self, file_id: FileId) -> Self {
+        self.expanded_value_source = Some(file_id);
+        self
+    }
+
+    pub fn expanded_value_source(&self) -> Option<FileId> {
+        self.expanded_value_source
     }
 
     pub fn with_predefined_macros(mut self, macros: impl IntoIterator<Item = MacroName>) -> Self {
@@ -335,13 +347,15 @@ impl PreprocessorState {
     }
 
     pub fn is_defined(&self, name: &MacroName) -> bool {
-        if self.expanded_forms && is_source_predefined(*name.name()) {
-            return self
-                .defined_macros
-                .iter()
-                .any(|key| key.name() == name.name());
+        if self.expanded_forms {
+            let first = name.with_arity(None);
+            self.defined_macros
+                .range(first..)
+                .next()
+                .is_some_and(|key| key.name() == name.name())
+        } else {
+            self.defined_macros.contains(name) || BuiltInMacro::is_built_in_name(name.name())
         }
-        self.defined_macros.contains(name) || BuiltInMacro::is_built_in_name(name.name())
     }
 
     pub fn defined_macros(&self) -> &BTreeSet<MacroName> {
@@ -1255,6 +1269,7 @@ fn process_pp_directive(
                     include_env.externally_defined = state.defined_macros().clone();
                     if env.expanded_forms {
                         include_env.expanded_forms = true;
+                        include_env.expanded_value_source = env.expanded_value_source;
                         include_env.predefined_macros = env.predefined_macros.clone();
                         include_env.inherited_overrides = state.overrides.clone();
                         include_env.inherited_module_declared = state.module_declared;

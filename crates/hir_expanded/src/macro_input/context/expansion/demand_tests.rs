@@ -168,11 +168,13 @@ f() -> ok."#
 }
 
 #[test]
-fn equivalent_configuration_reexecution_preserves_projection() {
+fn equivalent_configuration_reuses_expansion_and_projection() {
     let (mut db, file, events) = observed_fixture_with_metadata(
         r#"//- /app/src/main.erl macros:[X,Y]
 -module(main).
-f() -> ok."#,
+-if(?X).
+f() -> ok.
+-endif."#,
     );
     let app = db.file_app(file).unwrap();
     let form = InFile::new(
@@ -180,7 +182,7 @@ f() -> ok."#,
         db.file_form_list_with_source(file)
             .1
             .forms()
-            .last()
+            .nth(2)
             .unwrap(),
     );
     let before = file_macro_availability_interned(&db, InternedFileId::new(&db, file)).unwrap();
@@ -195,13 +197,17 @@ f() -> ok."#,
         before, current,
         "configuration ordering has equal semantic availability"
     );
-    assert!(
-        events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|key| key.contains("file_macro_availability_interned"))
-    );
+    {
+        let events = events.lock().unwrap();
+        assert!(
+            !events.iter().any(|key| {
+                key.contains("file_macro_availability_interned")
+                    || key.contains("expanded_preprocessor_analysis")
+                    || key.contains("form_expansion")
+            }),
+            "equivalent macro values should reuse preprocessing and expansion: {events:?}"
+        );
+    }
     assert_eq!(
         before_text,
         after.text(),
@@ -220,7 +226,9 @@ f() -> ok."#,
         Some((
             Arc::from(
                 r#"-module(main).
-f() -> no."#,
+-if(?X).
+f() -> no.
+-endif."#,
             ),
             LineEndings::Unix,
         )),

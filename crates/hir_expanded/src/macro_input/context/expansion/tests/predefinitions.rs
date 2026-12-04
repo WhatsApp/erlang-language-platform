@@ -168,3 +168,17 @@ f() -> ?MACHINE."#,
         ))
     ));
 }
+
+#[test]
+fn predicates_use_the_legacy_otp_release() {
+    let release = BuiltInMacro::legacy_otp_release();
+    let source = format!(
+        "-if(?OTP_RELEASE =:= {release} andalso ?MACHINE =:= 'BEAM' andalso ?BEAM).\n-define(BRANCH, selected).\n-endif.\nf() -> ?BRANCH."
+    );
+    let (db, _, form) = setup(&source);
+    let expanded = form.expanded_form(&db).unwrap();
+    assert_eq_expected!(
+        vec!["f", "(", ")", "->", "selected", "."],
+        significant(&expanded)
+    );
+}
