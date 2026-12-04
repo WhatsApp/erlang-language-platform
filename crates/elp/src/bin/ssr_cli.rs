@@ -14,6 +14,7 @@ use std::str;
 use std::thread;
 
 use anyhow::Result;
+use anyhow::anyhow;
 use anyhow::bail;
 use clap::ValueHint;
 use clap_complete::engine::ArgValueCompleter;
@@ -26,6 +27,7 @@ use elp::convert;
 use elp::memory_usage::MemoryUsage;
 use elp::otp_file_to_ignore;
 use elp::sort_by_file_size_descending;
+use elp_ast_grep::AstGrepPattern;
 use elp_eqwalizer::Mode;
 use elp_ide::Analysis;
 use elp_ide::AnalysisHost;
@@ -99,6 +101,14 @@ pub struct Ssr {
     )]
     pub format: Format,
 
+    /// Search with ast-grep patterns (`$NAME`, `$$$NAME`) instead of SSR patterns.
+    /// They match the source as written: macros are not expanded.
+    #[arg(
+        long = "ast-grep",
+        conflicts_with_all = ["macro_strategy", "paren_strategy", "dump_config"]
+    )]
+    pub ast_grep: bool,
+
     /// Macro expansion strategy (default: expand)
     #[arg(long = "macros", value_name = "STRATEGY")]
     pub macro_strategy: Option<MacroStrategyArg>,
@@ -141,7 +151,7 @@ pub struct Ssr {
 
     /// SSR specs to use. Each accepts `PATTERN`, `ssr: PATTERN.`, or
     /// `LABEL:ssr: PATTERN.` forms; the LABEL surfaces as `patternLabel` in
-    /// JSON output.
+    /// JSON output. With `--ast-grep`, each is an ast-grep pattern.
     #[arg(value_name = "SSR_SPECS", required = true)]
     pub ssr_specs: Vec<String>,
 }
@@ -152,6 +162,14 @@ fn parse_macro_strategy(macro_strategy: Option<MacroStrategyArg>) -> MacroStrate
         Some(MacroStrategyArg::Expand) | None => MacroStrategy::Expand,
         Some(MacroStrategyArg::VisibleExpand) => MacroStrategy::ExpandButIncludeMacroCall,
     }
+}
+
+/// How each file is searched.
+#[derive(Clone)]
+enum Searcher {
+    /// The SSR patterns, as ad-hoc lints of this config.
+    Ssr(DiagnosticsConfig),
+    AstGrep(Vec<AstGrepPattern>),
 }
 
 impl Ssr {
@@ -210,6 +228,59 @@ pub fn run_ssr_command(
     let start_time = timer.start_time();
     let memory_start = MemoryUsage::now();
 
+    let searcher = if args.ast_grep {
+        let patterns = args
+            .ssr_specs
+            .iter()
+            .map(|pattern| {
+                AstGrepPattern::try_new(pattern)
+                    .map_err(|e| anyhow!("invalid ast-grep pattern '{pattern}': {e}"))
+            })
+            .collect::<Result<_>>()?;
+        Searcher::AstGrep(patterns)
+    } else {
+        let diagnostics_config = ssr_diagnostics_config(args)?;
+        if args.dump_config {
+            let result = toml::to_string::<LintsFromConfig>(
+                &diagnostics_config
+                    .ad_hoc_lints()
+                    .cloned()
+                    .unwrap_or_default(),
+            )?;
+            // This is a subsection of .elp_lint.toml, add subsection prefix
+            let result = result.replace("[[lints]]", "[[ad_hoc_lints.lints]]");
+            writeln!(cli, "\n# Add this to your .elp_lint.toml")?;
+            writeln!(cli, "{}", result)?;
+            return Ok(());
+        }
+        Searcher::Ssr(diagnostics_config)
+    };
+
+    // Load the project
+    let mut loaded = load_project(args, cli, query_config)?;
+    telemetry::report_elapsed_time("ssr operational", start_time);
+    #[cfg(buck_build)]
+    let operation = timer.start_operation();
+
+    let r = run_ssr(cli, &mut loaded, &searcher, args, use_color);
+
+    #[cfg(buck_build)]
+    timer.report_done("ssr done", Default::default(), Some(operation.finish()));
+
+    let memory_end = MemoryUsage::now();
+    let memory_used = memory_end - memory_start;
+
+    // Print memory usage at the end if requested and format is normal
+    if args.is_format_normal() && args.report_system_stats {
+        let (analysis_host, file_map) = loaded.into_parts();
+        print_memory_usage(analysis_host, file_map, cli)?;
+        writeln!(cli, "{}", memory_used)?;
+    }
+    r
+}
+
+/// Validates the SSR patterns and builds a config running them as ad-hoc lints.
+fn ssr_diagnostics_config(args: &Ssr) -> Result<DiagnosticsConfig> {
     // Validate all SSR patterns early
     let analysis_host = AnalysisHost::default();
     let analysis = analysis_host.analysis();
@@ -251,48 +322,13 @@ pub fn run_ssr_command(
         .set_include_generated(args.include_generated)
         .set_experimental(false)
         .set_use_cli_severity(false);
-
-    if args.dump_config {
-        let result = toml::to_string::<LintsFromConfig>(
-            &diagnostics_config
-                .ad_hoc_lints()
-                .cloned()
-                .unwrap_or_default(),
-        )?;
-        // This is a subsection of .elp_lint.toml, add subsection prefix
-        let result = result.replace("[[lints]]", "[[ad_hoc_lints.lints]]");
-        writeln!(cli, "\n# Add this to your .elp_lint.toml")?;
-        writeln!(cli, "{}", result)?;
-        return Ok(());
-    }
-
-    // Load the project
-    let mut loaded = load_project(args, cli, query_config)?;
-    telemetry::report_elapsed_time("ssr operational", start_time);
-    #[cfg(buck_build)]
-    let operation = timer.start_operation();
-
-    let r = run_ssr(cli, &mut loaded, &diagnostics_config, args, use_color);
-
-    #[cfg(buck_build)]
-    timer.report_done("ssr done", Default::default(), Some(operation.finish()));
-
-    let memory_end = MemoryUsage::now();
-    let memory_used = memory_end - memory_start;
-
-    // Print memory usage at the end if requested and format is normal
-    if args.is_format_normal() && args.report_system_stats {
-        let (analysis_host, file_map) = loaded.into_parts();
-        print_memory_usage(analysis_host, file_map, cli)?;
-        writeln!(cli, "{}", memory_used)?;
-    }
-    r
+    Ok(diagnostics_config)
 }
 
-pub fn run_ssr(
+fn run_ssr(
     cli: &mut dyn Cli,
     loaded: &mut LoadResult,
-    diagnostics_config: &DiagnosticsConfig,
+    searcher: &Searcher,
     args: &Ssr,
     use_color: bool,
 ) -> Result<()> {
@@ -335,7 +371,7 @@ pub fn run_ssr(
                 cli,
                 &analysis,
                 &project,
-                diagnostics_config,
+                searcher,
                 args,
                 use_color,
                 loaded,
@@ -349,7 +385,7 @@ pub fn run_ssr(
             {
                 panic!("Module {} does not belong to app {}", name.as_str(), app)
             }
-            if let Some(diag) = do_parse_one(&analysis, diagnostics_config, file_id, &name, args)? {
+            if let Some(diag) = do_parse_one(&analysis, searcher, file_id, &name, args)? {
                 match_count = 1;
                 print_single_result(cli, loaded, &diag, args, use_color)?;
             }
@@ -375,7 +411,7 @@ fn do_parse_all_streaming(
     cli: &mut dyn Cli,
     analysis: &Analysis,
     project: &Project,
-    config: &DiagnosticsConfig,
+    searcher: &Searcher,
     args: &Ssr,
     use_color: bool,
     loaded: &mut LoadResult,
@@ -389,7 +425,7 @@ fn do_parse_all_streaming(
 
     // Spawn a thread to process modules in parallel and send results
     let analysis_clone = analysis.clone();
-    let config_clone = config.clone();
+    let searcher_clone = searcher.clone();
     let args_clone = args.clone();
 
     // Collect modules into an owned vector
@@ -411,7 +447,7 @@ fn do_parse_all_streaming(
                     && (app_name.is_none()
                         || db.file_app_name(file_id).ok().as_ref() == Some(&app_name))
                     && let Ok(Some(result)) =
-                        do_parse_one(db, &config_clone, file_id, &module_name, &args_clone)
+                        do_parse_one(db, &searcher_clone, file_id, &module_name, &args_clone)
                 {
                     // Send result through channel
                     let _ = tx.send(result);
@@ -542,7 +578,7 @@ fn load_project(
 }
 fn do_parse_one(
     db: &Analysis,
-    config: &DiagnosticsConfig,
+    searcher: &Searcher,
     file_id: FileId,
     name: &str,
     args: &Ssr,
@@ -551,15 +587,20 @@ fn do_parse_one(
         return Ok(None);
     }
 
-    // Run only the SSR lint configured in the lint config's ad-hoc lints
-    let diagnostics = db.with_db(|database| {
-        let sema = Semantic::new(database);
-        let mut diags = Vec::new();
-        if let Some(lints) = config.ad_hoc_lints() {
-            lints.get_diagnostics(&mut diags, &sema, file_id, config);
+    let diagnostics = match searcher {
+        // Run only the SSR lint configured in the lint config's ad-hoc lints
+        Searcher::Ssr(config) => db.with_db(|database| {
+            let sema = Semantic::new(database);
+            let mut diags = Vec::new();
+            if let Some(lints) = config.ad_hoc_lints() {
+                lints.get_diagnostics(&mut diags, &sema, file_id, config);
+            }
+            diags
+        })?,
+        Searcher::AstGrep(patterns) => {
+            diagnostics::ast_grep_diagnostics(patterns, &db.file_text(file_id)?)
         }
-        diags
-    })?;
+    };
 
     if !diagnostics.is_empty() {
         let res = (name.to_string(), file_id, diagnostics);

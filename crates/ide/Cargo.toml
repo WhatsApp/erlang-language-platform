@@ -10,6 +10,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+elp_ast_grep.workspace = true
 elp_eqwalizer.workspace = true
 elp_erlang_service.workspace = true
 elp_hir_expanded.workspace = true

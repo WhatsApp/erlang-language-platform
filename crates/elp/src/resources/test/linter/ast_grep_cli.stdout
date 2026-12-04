@@ -1,0 +1,6 @@
+stdout | module specified: app_a
+stdout |   app_a: 2
+stdout |       16:13-16:18::[WeakWarning] [ad-hoc:ast-grep-match] ast-grep pattern matched: {$A, $B}
+stdout |       20:13-20:18::[WeakWarning] [ad-hoc:ast-grep-match] ast-grep pattern matched: {$A, $B}
+stdout |
+stdout | Matches found in 1 modules

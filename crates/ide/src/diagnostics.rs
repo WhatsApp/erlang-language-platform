@@ -104,6 +104,7 @@ use crate::codemod_helpers::UseRange;
 use crate::codemod_helpers::find_call_in_function_with_matchers;
 
 mod application_env;
+mod ast_grep_match;
 mod atoms_exhaustion;
 mod attribute_order;
 mod avoid_any_type;
@@ -207,6 +208,7 @@ mod unused_macro;
 mod unused_record_field;
 mod used_ignored_variable;
 
+pub use ast_grep_match::ast_grep_diagnostics;
 pub use discouraged_type::DiscouragedTypeConfig;
 pub use dynamic_calls::DynamicCallsConfig;
 pub use dynamic_calls::parse_dynamic_call_pattern;

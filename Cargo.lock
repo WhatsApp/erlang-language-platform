@@ -107,6 +107,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
+name = "ast-grep-core"
+version = "0.40.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd97b166e4a9b45b0337cad09f849607018c820489865488dd1cd0e7059c4f16"
+dependencies = [
+ "bit-set",
+ "regex",
+ "thiserror 2.0.21",
+ "tree-sitter",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -117,6 +129,21 @@ name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
+name = "bit-set"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "08807e080ed7f9d5433fa9b275196cfc35414f66a0c79d864dc51a0d825231a3"
+dependencies = [
+ "bit-vec",
+]
+
+[[package]]
+name = "bit-vec"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
 name = "bitflags"
@@ -501,6 +528,7 @@ dependencies = [
  "crossbeam-channel",
  "daemonize",
  "dunce",
+ "elp_ast_grep",
  "elp_base_db",
  "elp_eqwalizer",
  "elp_ide",
@@ -539,6 +567,17 @@ dependencies = [
  "tracing",
  "vfs",
  "vfs-notify",
+]
+
+[[package]]
+name = "elp_ast_grep"
+version = "1.1.0"
+dependencies = [
+ "ast-grep-core",
+ "elp_syntax",
+ "expect-test",
+ "thiserror 2.0.21",
+ "tree-sitter-erlang",
 ]
 
 [[package]]
@@ -634,6 +673,7 @@ name = "elp_ide"
 version = "1.1.0"
 dependencies = [
  "anyhow",
+ "elp_ast_grep",
  "elp_eqwalizer",
  "elp_erlang_service",
  "elp_hir_expanded",

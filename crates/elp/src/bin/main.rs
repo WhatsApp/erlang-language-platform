@@ -3073,6 +3073,60 @@ mod tests {
     }
 
     #[test]
+    fn search_ast_grep() {
+        simple_snapshot(
+            args_vec!["search", "--ast-grep", "--module", "app_a", "{$A, $B}"],
+            "linter",
+            resource_file("linter/ast_grep_cli.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_ast_grep_json() {
+        simple_snapshot_sorted(
+            args_vec!["search", "--ast-grep", "--format", "json", "{$A, $B}"],
+            "linter",
+            resource_file("linter/ast_grep_cli_json.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_ast_grep_with_context() {
+        simple_snapshot(
+            args_vec![
+                "--colour",
+                "never",
+                "search",
+                "--ast-grep",
+                "--module",
+                "app_a",
+                "--context",
+                "1",
+                "{$A, $B}",
+            ],
+            "linter",
+            resource_file("linter/ast_grep_context.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_ast_grep_invalid_pattern() {
+        simple_snapshot_expect_error(
+            args_vec!["search", "--ast-grep", "foo("],
+            "linter",
+            resource_file("linter/ast_grep_invalid_pattern.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
     fn lint_ssr_as_cli_arg_malformed() {
         simple_snapshot_expect_error(
             args_vec!["ssr", "ssr: {_@A, = _@B}.",],

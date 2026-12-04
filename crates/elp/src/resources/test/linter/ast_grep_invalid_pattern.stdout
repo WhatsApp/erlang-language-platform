@@ -1,0 +1,1 @@
+stderr | invalid ast-grep pattern 'foo(': the pattern is not valid Erlang syntax: `foo(`

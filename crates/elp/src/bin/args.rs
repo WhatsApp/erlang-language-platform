@@ -87,6 +87,11 @@ Examples:
 
 A bare PATTERN is shorthand for `ssr: PATTERN.`. Prefix with `LABEL:ssr: ` to tag matches.
 
+With --ast-grep, patterns use ast-grep syntax instead (https://ast-grep.github.io/guide/pattern-syntax.html):
+    $NAME    match any single node; reuse a name to require the two matches be equal
+    $$$NAME  match zero or more sibling nodes
+    elp search --ast-grep 'io:format($FMT, $$$ARGS)'
+
 Full syntax guide: https://whatsapp.github.io/erlang-language-platform/docs/structural-search";
 
 #[derive(Clone, Debug, AsRefStr, clap::Subcommand)]
