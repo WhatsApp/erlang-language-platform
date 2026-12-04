@@ -16,7 +16,7 @@ use elp_syntax::SyntaxNode;
 
 use super::*;
 
-/// The complete parse of one successful expansion, without its transient tokens.
+/// A complete, macro-free parse of one expanded form, without its transient tokens.
 #[derive(Clone, Debug)]
 pub struct ParsedExpandedForm<'db> {
     pub(super) db: &'db Database,
@@ -182,6 +182,10 @@ fn parse_expanded_form_interned(
     let mut source_indices = FxHashMap::default();
     let mut offset = TextSize::from(0);
     for token in &expanded.tokens {
+        // Macro calls and stringification start with a standalone `?` token.
+        if token.kind == SyntaxKind::ANON_QMARK {
+            return Err(ExpansionError::ExpandedSyntax);
+        }
         let next_origin = u32::try_from(data.origins.len()).expect("origin indices fit in u32");
         let origin = *origin_indices
             .entry(token.origin.clone())

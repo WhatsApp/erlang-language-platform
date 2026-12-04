@@ -46,6 +46,23 @@ fn significant<'form>(form: &'form ExpandedForm<'_>) -> Vec<&'form str> {
 }
 
 #[test]
+fn parsed_expansion_contains_no_macro_nodes() {
+    let (db, _, form) = setup(
+        r#"-module(main).
+-define(CALL(), erlang:garbage_collect()).
+-define(SPELL(X), ??X).
+f() -> {?CALL(), ?FUNCTION_NAME, ?FUNCTION_ARITY, ?SPELL(?NOT_EXPANDED), "?", '?', $?}."#,
+    );
+    let parsed = form.parsed_expanded_form(&db).unwrap();
+    let syntax = parsed.syntax();
+    assert!(!syntax.descendants().any(|node| {
+        ast::MacroCallExpr::can_cast(node.kind()) || ast::MacroString::can_cast(node.kind())
+    }));
+    let text = syntax.text().to_string();
+    assert!(text.contains(r#""? NOT_EXPANDED""#), "{text}");
+}
+
+#[test]
 fn rejects_expanding_a_definition_as_a_form() {
     let (db, _, form) = setup("-define(M, ok).");
     assert!(matches!(
