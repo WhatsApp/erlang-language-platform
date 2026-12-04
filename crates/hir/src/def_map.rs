@@ -72,7 +72,7 @@ pub struct DefMap {
     function_clauses: IndexMap<InFile<FunctionClauseId>, FunctionClauseDef, FxBuildHasher>,
     functions: FxHashMap<InFile<FunctionDefId>, FunctionDef>,
 
-    functions_by_fa: FxHashMap<NameArity, InFile<FunctionDefId>>,
+    functions_by_fa: FunctionIndex<InFile<FunctionDefId>>,
     function_by_function_id: FxHashMap<InFile<FunctionClauseId>, FunctionDefId>,
 
     /// Specs that aren't associated to any defined function
@@ -123,6 +123,53 @@ impl FunctionDefId {
     // #[cfg(test)]
     pub fn new(function_id: FunctionClauseId) -> FunctionDefId {
         FunctionDefId(function_id)
+    }
+}
+
+/// Index functions by name and arity using the backend's definition references.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FunctionIndex<Definition> {
+    definitions: FxHashMap<NameArity, Definition>,
+}
+
+impl<Definition> Default for FunctionIndex<Definition> {
+    fn default() -> Self {
+        Self {
+            definitions: FxHashMap::default(),
+        }
+    }
+}
+
+impl<Definition> FunctionIndex<Definition> {
+    fn insert(&mut self, name: NameArity, definition: Definition) {
+        self.definitions.insert(name, definition);
+    }
+
+    fn get(&self, name: &NameArity) -> Option<&Definition> {
+        self.definitions.get(name)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&NameArity, &Definition)> {
+        self.definitions.iter()
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &NameArity> {
+        self.definitions.keys()
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.definitions.shrink_to_fit();
+    }
+
+    fn merge(&mut self, other: &Self)
+    where
+        Definition: Clone,
+    {
+        self.definitions.extend(
+            other
+                .iter()
+                .map(|(&name, definition)| (name, definition.clone())),
+        );
     }
 }
 
@@ -810,12 +857,7 @@ impl DefMap {
                 .iter()
                 .map(|(name, def)| (*name, def.clone())),
         );
-        self.functions_by_fa.extend(
-            other
-                .functions_by_fa
-                .iter()
-                .map(|(name, def)| (name.clone(), *def)),
-        );
+        self.functions_by_fa.merge(&other.functions_by_fa);
         self.function_by_function_id.extend(
             other
                 .function_by_function_id
