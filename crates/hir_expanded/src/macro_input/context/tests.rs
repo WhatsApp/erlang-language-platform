@@ -67,6 +67,61 @@ fn replacement(
 }
 
 #[test]
+fn expanded_function_imports_follow_the_incoming_header_condition() {
+    use hir::NameArity;
+
+    let (db, file) = fixture(
+        r#"-module(main).
+-define(LEVEL, 1 + 2).
+-include("imports.hrl").
+check() -> garbage_collect().
+//- /app/src/imports.hrl
+-if(?LEVEL * 3 =:= 7).
+-import(erlang, [garbage_collect/0]).
+-compile({no_auto_import, [garbage_collect/1]}).
+-else.
+-import(other, [garbage_collect/0]).
+-endif.
+"#,
+    );
+    let imports = expanded_function_imports(&db, file).unwrap();
+    let name = Name::from_erlang_service("garbage_collect");
+    assert_eq_expected!(
+        Some(*known::erlang),
+        imports.module(NameArity::new(name, 0))
+    );
+    assert_eq_expected!(None, imports.module(NameArity::new(name, 1)));
+    assert_eq_expected!(
+        Some(*known::erlang),
+        imports.module(NameArity::new(name, 2))
+    );
+}
+
+#[test]
+fn guarded_self_include_can_add_imports_on_reentry() {
+    let (db, file) = fixture(
+        r#"-module(main).
+-include("imports.hrl").
+check() -> imported().
+//- /app/src/imports.hrl
+-ifndef(REENTERED).
+-define(REENTERED, true).
+-include("imports.hrl").
+-else.
+-import(other, [imported/0]).
+-endif.
+"#,
+    );
+    let imports = expanded_function_imports(&db, file).unwrap();
+    let name = Name::from_erlang_service("imported");
+    assert_eq_expected!(
+        Some(Name::from_erlang_service("other")),
+        imports.module(hir::NameArity::new(name, 0))
+    );
+    assert!(include_depth_errors(&db, file).unwrap().is_empty());
+}
+
+#[test]
 fn snapshots_before_forms_and_undef_removes_all_overloads() {
     let (db, file) = fixture(
         r#"-module(main).

@@ -356,6 +356,7 @@ fn fun_opens_block<T: MacroTokenLike>(tokens: &[T], index: usize) -> bool {
 mod context;
 pub use context::BuiltInMacroKind;
 pub use context::ExpandedForm;
+pub use context::ExpandedFunctionClause;
 pub use context::ExpandedProjection;
 pub use context::ExpandedTokenId;
 pub use context::ExpandedTokenOrigin;
@@ -368,7 +369,9 @@ pub use context::MacroBoundaryKind;
 pub use context::MacroContextError;
 pub use context::ParsedExpandedForm;
 pub use context::ParsedProjection;
+pub use context::include_depth_errors;
 pub use context::macro_directive_errors;
+pub use context::test_only_form_ranges;
 
 #[cfg(test)]
 mod tests;

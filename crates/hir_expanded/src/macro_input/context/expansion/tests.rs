@@ -63,6 +63,96 @@ f() -> {?CALL(), ?FUNCTION_NAME, ?FUNCTION_ARITY, ?SPELL(?NOT_EXPANDED), "?", '?
 }
 
 #[test]
+fn lowers_all_clauses_from_one_expanded_form_with_projected_ranges() {
+    let (db, file, form) = setup(
+        r#"-module(main).
+-define(CLAUSES, f(first) -> garbage_collect(); f(second) -> erlang:garbage_collect()).
+?CLAUSES."#,
+    );
+    let parsed = form.parsed_expanded_form(&db).unwrap();
+    let clauses: Vec<_> = parsed.function_clauses().unwrap().collect();
+    assert_eq_expected!(2, clauses.len());
+    let written = db.file(file).text(&db);
+    for (ordinal, clause) in clauses.iter().enumerate() {
+        let function = clause.body();
+        assert_eq_expected!(
+            hir::BodyOrigin::ExpandedClause {
+                form,
+                ordinal: hir::ExpandedClauseOrdinal::new(ordinal),
+            },
+            function.body.origin
+        );
+        let call = function.clause.exprs[0];
+        let hir::Expr::Call { target, .. } = &function.body[call] else {
+            panic!("expected a lowered HIR call");
+        };
+        assert_eq_expected!(
+            Some(SmolStr::new("erlang:garbage_collect/0")),
+            target.label(0, &function.body)
+        );
+        let display = clause
+            .project_expr(call, None, SourceRangePurpose::Display)
+            .unwrap()
+            .unwrap();
+        assert_eq_expected!(file, display.file_id);
+        assert_eq_expected!("?CLAUSES", &written[display.range]);
+        assert_eq_expected!(
+            None,
+            clause
+                .project_expr(call, None, SourceRangePurpose::Substitutable)
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn lowers_a_written_call_with_a_substitutable_projected_range() {
+    let (db, file, form) = setup("-module(main).\nf() -> erlang:garbage_collect().");
+    let parsed = form.parsed_expanded_form(&db).unwrap();
+    let clause = parsed.function_clauses().unwrap().next().unwrap();
+    let call = clause.body().clause.exprs[0];
+    let range = clause
+        .project_expr(call, None, SourceRangePurpose::Substitutable)
+        .unwrap()
+        .unwrap();
+    assert_eq_expected!(file, range.file_id);
+    assert_eq_expected!(
+        "erlang:garbage_collect()",
+        &db.file(file).text(&db)[range.range]
+    );
+}
+
+#[test]
+fn lowers_a_clause_after_a_cyclic_include() {
+    let (db, fixture) = Database::with_fixture(
+        r#"
+        //- /app/src/main.erl
+        -module(main).
+        -include("a.hrl").
+        f() -> ?CALL().
+        //- /app/src/a.hrl
+        -include("b.hrl").
+        -define(CALL(), imported()).
+        //- /app/src/b.hrl
+        -include("a.hrl").
+        -import(other, [imported/0]).
+        "#,
+    );
+    let parsed = last_form(&db, fixture.file_id())
+        .parsed_expanded_form(&db)
+        .unwrap();
+    let clause = parsed.function_clauses().unwrap().next().unwrap();
+    let function = clause.body();
+    let hir::Expr::Call { target, .. } = &function.body[function.clause.exprs[0]] else {
+        panic!("expected a lowered HIR call");
+    };
+    assert_eq_expected!(
+        Some(SmolStr::new("other:imported/0")),
+        target.label(0, &function.body)
+    );
+}
+
+#[test]
 fn rejects_expanding_a_definition_as_a_form() {
     let (db, _, form) = setup("-define(M, ok).");
     assert!(matches!(

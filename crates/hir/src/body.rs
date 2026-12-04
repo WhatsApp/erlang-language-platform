@@ -18,6 +18,7 @@ use elp_base_db::RootQueryDb;
 use elp_syntax::AstNode;
 use elp_syntax::AstPtr;
 use elp_syntax::SourceFile;
+use elp_syntax::TextRange;
 use elp_syntax::ast;
 use fxhash::FxHashMap;
 use la_arena::Arena;
@@ -39,10 +40,12 @@ use crate::DefineId;
 use crate::Expr;
 use crate::ExprId;
 use crate::FoldCtx;
+use crate::FormId;
 use crate::FormIdx;
 use crate::FormList;
 use crate::FunctionClause;
 use crate::FunctionClauseId;
+use crate::FunctionImports;
 use crate::InFile;
 use crate::IncludeAttributeId;
 use crate::Literal;
@@ -191,6 +194,16 @@ pub struct ConditionBody {
     pub expr: ExprId,
 }
 
+/// Zero-based position of a clause in the expansion of a physical form.
+#[derive(Debug, PartialEq, Eq, Copy, Clone, Hash)]
+pub struct ExpandedClauseOrdinal(usize);
+
+impl ExpandedClauseOrdinal {
+    pub fn new(ordinal: usize) -> Self {
+        Self(ordinal)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Copy, Clone, Hash)]
 pub enum BodyOrigin {
     Invalid(FileId),
@@ -201,6 +214,11 @@ pub enum BodyOrigin {
     Define {
         file_id: FileId,
         define_id: DefineId,
+    },
+    /// A clause ordinal in the expansion of a physical form, not a Legacy clause ID.
+    ExpandedClause {
+        form: InFile<FormId<ast::Form>>,
+        ordinal: ExpandedClauseOrdinal,
     },
     /// Origin for `-if`/`-elif` condition expressions
     Condition {
@@ -226,6 +244,7 @@ impl BodyOrigin {
     pub fn file_id(&self) -> FileId {
         match self {
             BodyOrigin::Invalid(file_id) => *file_id,
+            BodyOrigin::ExpandedClause { form, .. } => form.file_id,
             BodyOrigin::FormIdx {
                 file_id,
                 form_id: _,
@@ -244,6 +263,7 @@ impl BodyOrigin {
     pub fn is_valid(&self) -> bool {
         match self {
             BodyOrigin::FormIdx { .. } => true,
+            BodyOrigin::ExpandedClause { .. } => true,
             BodyOrigin::Define { .. } => true,
             BodyOrigin::Condition { .. } => true,
             BodyOrigin::Invalid(file_id) => file_id == &SSR_SOURCE_FILE_ID,
@@ -253,6 +273,7 @@ impl BodyOrigin {
     pub fn get_body(&self, sema: &Semantic) -> Option<Arc<Body>> {
         match self {
             BodyOrigin::Invalid(_) => None,
+            BodyOrigin::ExpandedClause { .. } => None,
             BodyOrigin::Condition { file_id, cond_id } => {
                 let (body, _body_map) = sema
                     .db
@@ -275,6 +296,7 @@ impl BodyOrigin {
     pub fn get_body_and_map(&self, sema: &Semantic) -> Option<(Arc<Body>, Arc<BodySourceMap>)> {
         match self {
             BodyOrigin::Invalid(_) => None,
+            BodyOrigin::ExpandedClause { .. } => None,
             BodyOrigin::Condition { file_id, cond_id } => {
                 let (body, body_map) = sema
                     .db
@@ -348,6 +370,7 @@ impl Body {
     pub fn get_body_map(&self, sema: &Semantic) -> Option<Arc<BodySourceMap>> {
         match self.origin {
             BodyOrigin::Invalid(_) => None,
+            BodyOrigin::ExpandedClause { .. } => None,
             BodyOrigin::Condition { file_id, cond_id } => {
                 let (_, body_map) = sema
                     .db
@@ -797,6 +820,21 @@ impl FunctionClauseBody {
         } else {
             empty(body_origin)
         }
+    }
+
+    /// Lower a clause after token expansion, without a database for written macros.
+    pub fn from_expanded_clause(
+        form: InFile<FormId<ast::Form>>,
+        ordinal: ExpandedClauseOrdinal,
+        clause: &ast::FunctionClause,
+        imports: &FunctionImports,
+    ) -> (Self, ExpandedBodySourceMap) {
+        let origin = BodyOrigin::ExpandedClause { form, ordinal };
+        let mut source_map = ExpandedBodySourceMap::default();
+        let mut ctx = lower::Ctx::new_for_expanded(origin, imports, &mut source_map);
+        ctx.set_function_info_from_ast(clause);
+        let (body, _) = ctx.lower_function_clause(clause, None);
+        (body, source_map)
     }
 
     pub(crate) fn lower_clause_body(
@@ -1586,6 +1624,39 @@ impl<T: AstNode> InFileAstPtr<T> {
             file_id: self.0.file_id,
             range: self.0.value.syntax_node_ptr().range(),
         }
+    }
+}
+
+/// A span in expanded syntax, not an offset in a physical file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExpandedTextRange(TextRange);
+
+impl ExpandedTextRange {
+    fn from_expanded_syntax(range: TextRange) -> Self {
+        Self(range)
+    }
+
+    /// Cover two spans from the same expanded parse.
+    pub fn cover(self, other: Self) -> Self {
+        Self(self.0.cover(other.0))
+    }
+
+    /// Recover the offset in the owning expanded parse for source projection.
+    pub fn into_text_range(self) -> TextRange {
+        self.0
+    }
+}
+
+/// Expression ranges in one expanded parse. These offsets are not file ranges.
+#[derive(Default, Debug, Eq, PartialEq)]
+pub struct ExpandedBodySourceMap {
+    pub(super) expr_ranges: ArenaMap<ExprId, ExpandedTextRange>,
+}
+
+impl ExpandedBodySourceMap {
+    /// Look up an expression in the same clause arena this map was lowered with.
+    pub fn expr_range(&self, expr: ExprId) -> Option<ExpandedTextRange> {
+        self.expr_ranges.get(expr).copied()
     }
 }
 

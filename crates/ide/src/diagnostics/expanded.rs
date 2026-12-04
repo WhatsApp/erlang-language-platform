@@ -20,6 +20,7 @@ use elp_hir_expanded::macro_input::ExpansionError;
 use elp_hir_expanded::macro_input::FormExpansion;
 use elp_hir_expanded::macro_input::MacroContextError;
 use elp_hir_expanded::macro_input::ParsedExpandedForm;
+use elp_hir_expanded::macro_input::include_depth_errors;
 use elp_hir_expanded::macro_input::macro_directive_errors;
 #[cfg(test)]
 use elp_ide_db::LineIndexDatabase;
@@ -158,6 +159,49 @@ impl<'db> ExpandedLinterContext<'db> {
             )
         }));
         diagnostics
+    }
+
+    fn include_depth_diagnostics(&self) -> Vec<Diagnostic> {
+        include_depth_errors(self.db, self.file_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|chain| {
+                let (first, rest) = chain.split_first()?;
+                let mut files = FxHashSet::default();
+                let cyclic = chain.iter().any(|step| !files.insert(step.file_id));
+                let reason = if cyclic {
+                    "A cycle in the include chain exceeded Erlang's include nesting limit."
+                } else {
+                    "The include chain exceeded Erlang's include nesting limit."
+                };
+                let skipped = if rest.is_empty() {
+                    "ELP skipped this include and continued analysis."
+                } else {
+                    "ELP skipped the last include in this chain and continued analysis."
+                };
+                let related = rest
+                    .iter()
+                    .enumerate()
+                    .map(|(index, step)| RelatedInformation {
+                        file_id: step.file_id,
+                        range: step.range,
+                        message: if index + 1 == rest.len() {
+                            "Include skipped at the nesting limit".to_owned()
+                        } else {
+                            "Next include in the chain".to_owned()
+                        },
+                    })
+                    .collect::<Vec<_>>();
+                Some(
+                    Diagnostic::error(
+                        DiagnosticCode::ExpandedErlangService("E1509".to_owned()),
+                        first.range,
+                        format!("{reason} {skipped}"),
+                    )
+                    .with_related((!related.is_empty()).then_some(related)),
+                )
+            })
+            .collect()
     }
 }
 
@@ -305,6 +349,7 @@ fn collect_native_diagnostics(
             res.extend(producer.diagnostics(&ctx, severity));
         }
         res.extend(ctx.macro_diagnostics());
+        res.extend(ctx.include_depth_diagnostics());
     }
     let labeled_syntax_errors = source.syntax_diagnostics();
     for diagnostic in &mut res {

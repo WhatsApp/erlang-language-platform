@@ -308,6 +308,61 @@ g() -> (.
 }
 
 #[test]
+fn cyclic_include_diagnostic_points_to_the_skipped_directive() {
+    use std::sync::Arc;
+
+    use elp_ide_db::elp_base_db::LineEndings;
+
+    let (mut db, fixture) = ExpandedDatabase::with_fixture(
+        r#"
+        //- /app/src/main.erl
+        -module(main).
+        -include("a.hrl").
+        f() -> 3 * ?EXPR.
+        //- /app/src/a.hrl
+        -include("b.hrl").
+        -define(EXPR, 1 + 2).
+        //- /app/src/b.hrl
+        -include("a.hrl").
+        "#,
+    );
+    let file = fixture.file_id();
+    let config = config(&["W0039"]);
+    let trigger = DiagnosticsTrigger::Change;
+    let result = native_diagnostics(&db, &config, &trigger, file).unwrap();
+    let code = DiagnosticCode::ExpandedErlangService("E1509".to_owned());
+    let diagnostic = result.normal.iter().find(|d| d.code == code).unwrap();
+    assert_eq_expected!(Severity::Error, diagnostic.severity);
+    assert!(diagnostic.message.contains("A cycle in the include chain"));
+    let text = db.file(file).text(&db);
+    assert_eq_expected!("\"a.hrl\"", &text[diagnostic.range]);
+    let related = diagnostic.related_info.as_ref().unwrap();
+    assert_eq_expected!(8, related.len());
+    let skipped = related.last().unwrap();
+    assert_eq_expected!(fixture.files[2], skipped.file_id);
+    assert_eq_expected!("Include skipped at the nesting limit", skipped.message);
+    assert!(
+        result
+            .normal
+            .iter()
+            .any(|d| d.code == DiagnosticCode::MacroPrecedenceEscape),
+        "Expanded lint still analyzes the clause after the include",
+    );
+
+    db.file(skipped.file_id)
+        .set_contents(&mut db, Some((Arc::from(""), LineEndings::Unix)));
+    let result = native_diagnostics(&db, &config, &trigger, file).unwrap();
+    assert_eq_expected!(
+        vec![DiagnosticCode::MacroPrecedenceEscape],
+        result
+            .normal
+            .into_iter()
+            .map(|d| d.code)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn ad_hoc_lints_are_an_explicit_unsupported_mode() {
     let (db, file) = fixture("-module(main).\n");
     let lint_config = LintConfig {

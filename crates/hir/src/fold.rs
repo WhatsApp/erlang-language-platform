@@ -356,7 +356,7 @@ impl AnyCallBackCtx<'_> {
         sema: &Semantic,
     ) -> Option<(Arc<Body>, Arc<BodySourceMap>, ExprSource)> {
         let (body, source) = match self.body_origin {
-            BodyOrigin::Invalid(_) => None,
+            BodyOrigin::Invalid(_) | BodyOrigin::ExpandedClause { .. } => None,
             BodyOrigin::Condition { file_id, cond_id } => {
                 let (cond_body, body_map) = sema
                     .db
@@ -382,7 +382,7 @@ impl AnyCallBackCtx<'_> {
 
     pub fn form_id(&self) -> Option<FormIdx> {
         match self.body_origin {
-            BodyOrigin::Invalid(_) => None,
+            BodyOrigin::Invalid(_) | BodyOrigin::ExpandedClause { .. } => None,
             BodyOrigin::Condition { cond_id, .. } => Some(FormIdx::PPCondition(cond_id)),
             BodyOrigin::FormIdx {
                 file_id: _,

@@ -30,6 +30,8 @@ use fxhash::FxHashMap;
 use fxhash::FxHashSet;
 
 use super::BodyOrigin;
+use super::ExpandedBodySourceMap;
+use super::ExpandedTextRange;
 use super::FunctionClauseBody;
 use super::InFileAstPtr;
 use super::SSR_SOURCE_FILE_ID;
@@ -56,6 +58,7 @@ use crate::ExprId;
 use crate::ExprSource;
 use crate::FunType;
 use crate::FunctionClauseId;
+use crate::FunctionImports;
 use crate::IfClause;
 use crate::InFile;
 use crate::ListType;
@@ -102,8 +105,16 @@ pub(crate) struct MacroStackEntry {
     parent_id: usize,
 }
 
+enum LoweringInput<'a> {
+    Written(&'a dyn DefDatabase),
+    Expanded {
+        imports: &'a FunctionImports,
+        source_map: &'a mut ExpandedBodySourceMap,
+    },
+}
+
 pub struct Ctx<'a> {
-    db: &'a dyn DefDatabase,
+    input: LoweringInput<'a>,
     macro_stack: Vec<MacroStackEntry>,
     macro_stack_id: usize,
     function_info: Option<(Atom, u32)>,
@@ -166,8 +177,26 @@ pub(crate) type MacroInformation = (
 
 impl<'a> Ctx<'a> {
     pub fn new(db: &'a dyn DefDatabase, origin: BodyOrigin) -> Self {
+        Self::with_input(LoweringInput::Written(db), origin)
+    }
+
+    pub(super) fn new_for_expanded(
+        origin: BodyOrigin,
+        imports: &'a FunctionImports,
+        source_map: &'a mut ExpandedBodySourceMap,
+    ) -> Self {
+        Self::with_input(
+            LoweringInput::Expanded {
+                imports,
+                source_map,
+            },
+            origin,
+        )
+    }
+
+    fn with_input(input: LoweringInput<'a>, origin: BodyOrigin) -> Self {
         Self {
-            db,
+            input,
             macro_stack: vec![MacroStackEntry {
                 name: MacroName::new(*crate::MISSING, None),
                 file_id: origin.file_id(),
@@ -192,6 +221,15 @@ impl<'a> Ctx<'a> {
             pending_macro_guards: Vec::new(),
             in_cr_clause_pattern: false,
             dyn_pattern_markers: FxHashSet::default(),
+        }
+    }
+
+    fn written_db(&self) -> &'a dyn DefDatabase {
+        match self.input {
+            LoweringInput::Written(db) => db,
+            LoweringInput::Expanded { .. } => {
+                unreachable!("expanded clauses do not lower written macros")
+            }
         }
     }
 
@@ -235,8 +273,8 @@ impl<'a> Ctx<'a> {
         file_id: FileId,
         env_id: ConditionEnvId,
     ) {
-        let env = self.db.project_macro_environment(file_id);
-        let macro_defs = self.db.file_macro_defs(file_id, env);
+        let env = self.written_db().project_macro_environment(file_id);
+        let macro_defs = self.written_db().file_macro_defs(file_id, env);
         if let Some(defs) = macro_defs.macro_defs_for_env(env_id) {
             self.local_macro_defs = Some(Arc::clone(defs));
         }
@@ -247,6 +285,9 @@ impl<'a> Ctx<'a> {
     }
 
     fn resolve_macro_name(&self, name: &MacroName) -> Option<ResolvedMacro> {
+        if matches!(self.input, LoweringInput::Expanded { .. }) {
+            return None;
+        }
         // Check local macro definitions first (set during body lowering)
         if let Some(ref local_defs) = self.local_macro_defs {
             if let Some(def_idx) = local_defs.get(name) {
@@ -264,7 +305,8 @@ impl<'a> Ctx<'a> {
         }
 
         // Fall back to database query (normal non-condition path)
-        self.db.resolve_macro(self.file_id(), name.clone())
+        self.written_db()
+            .resolve_macro(self.file_id(), name.clone())
     }
 
     fn get_macro_information(&self) -> MacroInformation {
@@ -489,7 +531,11 @@ impl<'a> Ctx<'a> {
             ast::FunctionOrMacroClause::FunctionClause(clause) => {
                 let macrostack = self.get_macro_information();
                 Either::Left(once(FunctionClauseBody::lower_clause_body(
-                    self.db, &clause, clause_id, macrostack, macro_def,
+                    self.written_db(),
+                    &clause,
+                    clause_id,
+                    macrostack,
+                    macro_def,
                 )))
             }
             ast::FunctionOrMacroClause::MacroCallExpr(call) => {
@@ -1500,6 +1546,13 @@ impl<'a> Ctx<'a> {
         let atom = self.body[name_expr_id].as_atom()?;
         let name = atom.as_name();
 
+        if let LoweringInput::Expanded { imports, .. } = self.input {
+            let function = NameArity::new(name, arity? as u32);
+            return imports
+                .module(function)
+                .map(|module| self.module_expr_id(&module));
+        }
+
         // Check that it's not imported, e.g. -import(lists, [length/1]).
         if let Some(import_module) = self.imported_module(name.clone(), arity) {
             Some(self.module_expr_id(&import_module))
@@ -1530,7 +1583,7 @@ impl<'a> Ctx<'a> {
             return false;
         };
         let name_arity = NameArity::new(name.clone(), arity as u32);
-        self.db
+        self.written_db()
             .def_map(self.file_id())
             .is_no_auto_import(&name_arity)
     }
@@ -1541,7 +1594,7 @@ impl<'a> Ctx<'a> {
         }
         if self.file_id() != SSR_SOURCE_FILE_ID {
             let name_arity = NameArity::new(name, arity? as u32);
-            self.db
+            self.written_db()
                 .def_map(self.file_id())
                 .get_imports()
                 .get(&name_arity)
@@ -3422,7 +3475,7 @@ impl<'a> Ctx<'a> {
                     ))));
                 }
                 // Fall back to current file
-                let form_list = self.db.file_form_list(self.file_id());
+                let form_list = self.written_db().file_form_list(self.file_id());
                 form_list.module_attribute().map(|attr| {
                     Literal::String(StringVariant::Normal(format!("{}.erl", attr.name)))
                 })
@@ -3438,7 +3491,7 @@ impl<'a> Ctx<'a> {
                 if let Some(ref name) = self.module_name_override {
                     return Some(Literal::Atom(Atom::new(name)));
                 }
-                let form_list = self.db.file_form_list(self.file_id());
+                let form_list = self.written_db().file_form_list(self.file_id());
                 form_list
                     .module_attribute()
                     .map(|attr| Literal::Atom(Atom::new(&attr.name)))
@@ -3448,7 +3501,7 @@ impl<'a> Ctx<'a> {
                 if let Some(ref name) = self.module_name_override {
                     return Some(Literal::String(StringVariant::Normal(name.to_string())));
                 }
-                let form_list = self.db.file_form_list(self.file_id());
+                let form_list = self.written_db().file_form_list(self.file_id());
                 form_list
                     .module_attribute()
                     .map(|attr| Literal::String(StringVariant::Normal(attr.name.to_string())))
@@ -3818,9 +3871,9 @@ impl<'a> Ctx<'a> {
         args: Option<ast::MacroCallArgs>,
         cb: impl FnOnce(&mut Self, ast::MacroDefReplacement) -> R,
     ) -> Option<R> {
-        let form_list = self.db.file_form_list(def_idx.file_id);
+        let form_list = self.written_db().file_form_list(def_idx.file_id);
         let define_form_id = form_list[def_idx.value].form_id;
-        let source = self.db.parse(def_idx.file_id);
+        let source = self.written_db().parse(def_idx.file_id);
         let define = define_form_id.get(&source.tree());
         let replacement = define.replacement()?;
 
@@ -4098,9 +4151,16 @@ impl<'a> Ctx<'a> {
     fn alloc_expr(&mut self, expr: Expr, source: Option<&ast::Expr>) -> ExprId {
         let expr_id = self.body.exprs.alloc(expr);
         if let Some(source) = source {
-            let ptr = AstPtr::new(source);
-            let source = InFileAstPtr::new(self.curr_file_id(), ptr);
-            self.record_expr_source(expr_id, source);
+            if let LoweringInput::Expanded { source_map, .. } = &mut self.input {
+                source_map.expr_ranges.insert(
+                    expr_id,
+                    ExpandedTextRange::from_expanded_syntax(source.syntax().text_range()),
+                );
+            } else {
+                let ptr = AstPtr::new(source);
+                let source = InFileAstPtr::new(self.curr_file_id(), ptr);
+                self.record_expr_source(expr_id, source);
+            }
         }
         expr_id
     }
@@ -4119,7 +4179,9 @@ impl<'a> Ctx<'a> {
 
     fn alloc_pat(&mut self, expr: Pat, source: Option<&ast::Expr>) -> PatId {
         let pat_id = self.body.pats.alloc(expr);
-        if let Some(source) = source {
+        if let Some(source) = source
+            && matches!(self.input, LoweringInput::Written(_))
+        {
             let ptr = AstPtr::new(source);
             let source = InFileAstPtr::new(self.curr_file_id(), ptr);
             self.record_pat_source(pat_id, source);
@@ -4134,7 +4196,9 @@ impl<'a> Ctx<'a> {
 
     fn alloc_type_expr(&mut self, type_expr: TypeExpr, source: Option<&ast::Expr>) -> TypeExprId {
         let type_expr_id = self.body.type_exprs.alloc(type_expr);
-        if let Some(source) = source {
+        if let Some(source) = source
+            && matches!(self.input, LoweringInput::Written(_))
+        {
             let ptr = AstPtr::new(source);
             let source = InFileAstPtr::new(self.curr_file_id(), ptr);
             self.record_type_source(type_expr_id, source);
@@ -4149,7 +4213,9 @@ impl<'a> Ctx<'a> {
 
     fn alloc_term(&mut self, term: Term, source: Option<&ast::Expr>) -> TermId {
         let term_id = self.body.terms.alloc(term);
-        if let Some(source) = source {
+        if let Some(source) = source
+            && matches!(self.input, LoweringInput::Written(_))
+        {
             let ptr = AstPtr::new(source);
             let source = InFileAstPtr::new(self.curr_file_id(), ptr);
             self.record_term_source(term_id, source);

@@ -41,6 +41,9 @@ pub use body::BodyDiagnostic;
 pub use body::BodyOrigin;
 pub use body::BodySourceMap;
 pub use body::DefineBody;
+pub use body::ExpandedBodySourceMap;
+pub use body::ExpandedClauseOrdinal;
+pub use body::ExpandedTextRange;
 pub use body::ExprSource;
 pub use body::FoldBody;
 pub use body::FunctionBody;
@@ -57,6 +60,7 @@ pub use body::TypeBody;
 pub use def_map::DefMap;
 pub use def_map::FunctionDefId;
 pub use def_map::FunctionImports;
+pub use def_map::def_map_includes;
 pub use diagnostics::Diagnostic;
 pub use diagnostics::DiagnosticMessage;
 pub use expr::AnyExpr;
@@ -341,6 +345,9 @@ impl HirIdx {
     pub fn tree_print(&self, sema: &Semantic) -> String {
         match self.body_origin {
             BodyOrigin::Invalid(_) => "BodyOrigin::Invalid".to_string(),
+            BodyOrigin::ExpandedClause { .. } => {
+                format!("{:?} (not in written HIR)", self.body_origin)
+            }
             BodyOrigin::Condition { file_id, cond_id } => {
                 if let Some((body, _)) = sema
                     .db

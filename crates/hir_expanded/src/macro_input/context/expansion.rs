@@ -1392,6 +1392,7 @@ mod function;
 mod stringification;
 
 mod parsed;
+pub use parsed::ExpandedFunctionClause;
 pub use parsed::MacroBoundary;
 pub use parsed::MacroBoundaryIndex;
 pub use parsed::MacroBoundaryKind;

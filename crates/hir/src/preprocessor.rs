@@ -63,6 +63,8 @@ pub struct MacroEnvironment {
     /// originating app's dependency graph instead of the current file's.
     pub orig_app: Option<App>,
     expanded_forms: bool,
+    // Remaining include capacity depends on depth even when macro bindings match.
+    include_depth: u8,
     predefined_macros: BTreeSet<MacroName>,
     undefined_predefined: BTreeSet<MacroName>,
     inherited_definitions: BTreeMap<MacroName, InFile<DefineId>>,
@@ -201,6 +203,7 @@ pub struct PreprocessorAnalysis {
     /// sequential processing. Allows callers to determine the exact
     /// macro state at each include point.
     include_envs: FxHashMap<IncludeAttributeId, Arc<MacroEnvironment>>,
+    include_depth_errors: Vec<Vec<InFile<IncludeAttributeId>>>,
     first_failure: Option<(FormId<ast::Form>, PreprocessorFailure)>,
     predefined_changes: Vec<(FormId<ast::Form>, PredefinedOverrides)>,
     directive_errors: Vec<(FormId<ast::Form>, DirectiveError)>,
@@ -607,6 +610,11 @@ impl PreprocessorAnalysis {
             .map(|(_, failure)| failure)
     }
 
+    /// First preprocessing failure anywhere in the file.
+    pub fn first_failure(&self) -> Option<PreprocessorFailure> {
+        self.first_failure.map(|(_, failure)| failure)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -624,6 +632,12 @@ impl PreprocessorAnalysis {
     /// Returns `None` if the include was not active or not found.
     pub fn include_env(&self, include_id: IncludeAttributeId) -> Option<&Arc<MacroEnvironment>> {
         self.include_envs.get(&include_id)
+    }
+
+    /// One chain per direct include that hit the depth limit, starting at the
+    /// skipped directive and ending at the directive in this file.
+    pub fn include_depth_errors(&self) -> &[Vec<InFile<IncludeAttributeId>>] {
+        &self.include_depth_errors
     }
 }
 
@@ -914,7 +928,7 @@ fn file_preprocessor_analysis_impl(
                     directive_id,
                     &mut state,
                     env,
-                    &mut analysis.include_envs,
+                    &mut analysis,
                     expansion,
                 );
                 record_predefined_change(&mut analysis, form, &previous, &state);
@@ -1222,6 +1236,9 @@ fn collect_defined_names(expr: &ConditionExpr, names: &mut BTreeSet<Name>) {
     }
 }
 
+// Match the nesting limit in elp_epp.erl.
+const MAX_INCLUDE_DEPTH: u8 = 8;
+
 /// Process a preprocessor directive (-define, -undef, -include, -include_lib).
 fn process_pp_directive(
     db: &dyn DefDatabase,
@@ -1230,7 +1247,7 @@ fn process_pp_directive(
     directive_id: crate::PPDirectiveId,
     state: &mut PreprocessorState,
     env: &MacroEnvironment,
-    include_envs: &mut FxHashMap<IncludeAttributeId, Arc<MacroEnvironment>>,
+    analysis: &mut PreprocessorAnalysis,
     expansion: Option<&dyn ConditionExpansion>,
 ) -> Option<PreprocessorFailure> {
     use crate::form_list::PPDirective;
@@ -1257,11 +1274,13 @@ fn process_pp_directive(
             state.undefine_macro(&macro_name);
         }
         PPDirective::Include(include_id) => {
+            let include = InFile::new(file_id, *include_id);
+            if env.expanded_forms && env.include_depth >= MAX_INCLUDE_DEPTH {
+                analysis.include_depth_errors.push(vec![include]);
+                return None;
+            }
             // Resolve the include and process it recursively
-            if let Some(included_file_id) =
-                db.resolve_include(env.orig_app, InFile::new(file_id, *include_id))
-            {
-                // Guard against cycles
+            if let Some(included_file_id) = db.resolve_include(env.orig_app, include) {
                 if included_file_id != file_id || env.expanded_forms {
                     // Create an environment for the included file that inherits
                     // the current module name context and originating app identity
@@ -1269,6 +1288,7 @@ fn process_pp_directive(
                     include_env.externally_defined = state.defined_macros().clone();
                     if env.expanded_forms {
                         include_env.expanded_forms = true;
+                        include_env.include_depth = env.include_depth + 1;
                         include_env.expanded_value_source = env.expanded_value_source;
                         include_env.predefined_macros = env.predefined_macros.clone();
                         include_env.inherited_overrides = state.overrides.clone();
@@ -1291,7 +1311,9 @@ fn process_pp_directive(
 
                     let include_env = Arc::new(include_env);
                     // Record the environment used for this include
-                    include_envs.insert(*include_id, Arc::clone(&include_env));
+                    analysis
+                        .include_envs
+                        .insert(*include_id, Arc::clone(&include_env));
 
                     // Recursively analyze the included file
                     let include_analysis = match expansion {
@@ -1301,6 +1323,11 @@ fn process_pp_directive(
 
                     // Merge the final state from the included file
                     if env.expanded_forms {
+                        if let Some(chain) = include_analysis.include_depth_errors.first() {
+                            let mut chain = chain.clone();
+                            chain.push(include);
+                            analysis.include_depth_errors.push(chain);
+                        }
                         if let Some((_, failure)) = include_analysis.first_failure {
                             return Some(failure);
                         }

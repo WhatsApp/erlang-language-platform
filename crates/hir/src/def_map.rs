@@ -60,6 +60,7 @@ use crate::module_data::SpecDef;
 use crate::name::AsName;
 use crate::name::erlang_funs;
 use crate::preprocessor::MacroEnvironment;
+use crate::preprocessor::PreprocessorAnalysis;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DefMap {
@@ -255,10 +256,34 @@ impl FunctionImports {
             .extend(other.no_auto_imports.fas.iter().copied());
     }
 
+    /// Resolve a bare function name against explicit imports, then enabled BIFs.
+    pub fn module(&self, function: NameArity) -> Option<Name> {
+        self.imported_functions.get(&function).copied().or_else(|| {
+            (erlang_funs().contains(&function)
+                && !self.no_auto_imports.is_no_auto_import(&function))
+            .then_some(*known::erlang)
+        })
+    }
+
     fn shrink_to_fit(&mut self) {
         self.imported_functions.shrink_to_fit();
         self.no_auto_imports.shrink_to_fit();
     }
+}
+
+/// Resolve the includes selected by a backend, with their incoming environments.
+pub fn def_map_includes<'a>(
+    db: &'a dyn DefDatabase,
+    file_id: FileId,
+    forms: &'a FormList,
+    env: &'a MacroEnvironment,
+    analysis: &'a PreprocessorAnalysis,
+) -> impl Iterator<Item = (FileId, Arc<MacroEnvironment>)> + 'a {
+    forms.includes().filter_map(move |(id, _)| {
+        let incoming = analysis.include_env(id)?;
+        let included = db.resolve_include(env.orig_app, InFile::new(file_id, id))?;
+        Some((included, incoming.clone()))
+    })
 }
 
 impl DefMap {
@@ -567,29 +592,8 @@ impl DefMap {
         let form_list = db.file_form_list(file_id);
         let analysis = db.file_preprocessor_analysis(file_id, Arc::clone(&env));
 
-        let active_includes: Vec<_> = form_list
-            .includes()
-            .filter(|(_id, include)| {
-                form_list.is_form_active_with_env(db, file_id, include.pp_ctx(), Arc::clone(&env))
-                    != PPConditionResult::Inactive
-            })
-            .map(|(id, _include)| id)
-            .collect();
-
         let mut remote = Self::default();
-
-        active_includes
-            .into_iter()
-            .filter_map(|idx| {
-                let included_file_id =
-                    db.resolve_include(env.orig_app, InFile::new(file_id, idx))?;
-                // Guard against naive cycles of headers including themselves
-                if included_file_id == file_id {
-                    return None;
-                }
-                let include_env = analysis.include_env(idx)?;
-                Some((included_file_id, Arc::clone(include_env)))
-            })
+        def_map_includes(db, file_id, &form_list, &env, &analysis)
             .map(|(id, ie)| (id, db.def_map_with_env(id, ie)))
             .for_each(|(file_id, def_map)| {
                 remote.included.insert(file_id);

@@ -12,19 +12,22 @@
 //! Lossless definition inputs are requested only when a binding is selected.
 
 use elp_base_db::App;
+use elp_base_db::FileRange;
 use elp_base_db::Project;
 use elp_base_db::eetf::Term;
 use fxhash::FxHashMap;
 use fxhash::FxHashSet;
 use hir::BuiltInMacro;
 use hir::FormList;
+use hir::FunctionImports;
 use hir::InFile;
 use hir::MacroName;
 use hir::condition_expr::ConditionDiagnostic;
 use hir::db::DefDatabase;
+use hir::def_map_includes;
 use hir::form_list::FormIdMap;
+use hir::form_list::FormIdx;
 use hir::form_list::PPConditionResult;
-#[cfg(test)]
 use hir::known;
 use hir::preprocessor::ConditionExpansion;
 use hir::preprocessor::DirectiveError;
@@ -272,6 +275,34 @@ pub fn macro_directive_errors(
         .directive_errors()
         .iter()
         .filter_map(|(form, error)| Some((context.form_id_map.range(*form)?, *error)))
+        .collect())
+}
+
+/// Include chains truncated by the preprocessor, ordered from the directive in
+/// this file to the skipped directive.
+pub fn include_depth_errors(
+    db: &dyn DefDatabase,
+    file_id: FileId,
+) -> Result<Vec<Vec<FileRange>>, MacroContextError> {
+    let context = file_macro_availability_interned(db, InternedFileId::new(db, file_id))?;
+    Ok(context
+        .analysis
+        .include_depth_errors()
+        .iter()
+        .map(|chain| {
+            chain
+                .iter()
+                .rev()
+                .map(|include| {
+                    let forms = db.file_form_list(include.file_id);
+                    let range = forms[include.value].file_range(db, include.file_id);
+                    FileRange {
+                        file_id: include.file_id,
+                        range,
+                    }
+                })
+                .collect()
+        })
         .collect())
 }
 
@@ -574,7 +605,7 @@ impl ConditionExpansion for ExpandedConditions<'_> {
     }
 }
 
-#[salsa::tracked(returns(clone), cycle_result = recover_preprocessor_cycle)]
+#[salsa::tracked(returns(clone))]
 fn expanded_preprocessor_analysis(
     db: &dyn DefDatabase,
     fid: InternedFileId,
@@ -583,16 +614,6 @@ fn expanded_preprocessor_analysis(
     let file_id = fid.file_id(db);
     let value_source = env.expanded_value_source().unwrap_or(file_id);
     analyze_with_condition_expansion(db, file_id, &env, &ExpandedConditions { db, value_source })
-}
-
-fn recover_preprocessor_cycle(
-    _db: &dyn DefDatabase,
-    _id: salsa::Id,
-    _fid: InternedFileId,
-    _env: Arc<MacroEnvironment>,
-) -> Arc<PreprocessorAnalysis> {
-    // No final state: the caller treats a cyclic include as unavailable.
-    Arc::new(PreprocessorAnalysis::new())
 }
 
 #[salsa::tracked(returns(clone))]
@@ -653,6 +674,115 @@ fn expanded_environment(
     )
 }
 
+/// Resolve function imports using Expanded branch and include selection.
+fn expanded_function_imports(
+    db: &dyn DefDatabase,
+    file_id: FileId,
+) -> Result<Arc<FunctionImports>, ExpansionError> {
+    let fid = InternedFileId::new(db, file_id);
+    let values = initial_macro_values(db, fid)?;
+    function_imports(db, fid, expanded_environment(db, file_id, &values))
+}
+
+#[salsa::tracked(returns(clone))]
+fn function_imports(
+    db: &dyn DefDatabase,
+    fid: InternedFileId,
+    env: Arc<MacroEnvironment>,
+) -> Result<Arc<FunctionImports>, ExpansionError> {
+    let file_id = fid.file_id(db);
+    let analysis = expanded_preprocessor_analysis(db, fid, env.clone());
+    if let Some(failure) = analysis.first_failure() {
+        return Err(match failure {
+            PreprocessorFailure::Include => MacroContextError::IncludeResolution,
+            PreprocessorFailure::Conditional => MacroContextError::ConditionalSelection,
+            PreprocessorFailure::RedefinedPredefined(name) => {
+                MacroContextError::RedefinedPredefined { name }
+            }
+        }
+        .into());
+    }
+    if analysis.final_state.is_none() {
+        return Err(MacroContextError::IncludeResolution.into());
+    }
+    let (forms, _) = crate::file_form_list_with_source(db, file_id);
+    let mut imports = FunctionImports::default();
+    for (included, incoming) in def_map_includes(db, file_id, &forms, &env, &analysis) {
+        let child = function_imports(db, InternedFileId::new(db, included), incoming)?;
+        imports.merge(&child);
+    }
+    let parse = db.parse(file_id);
+    let tree = parse.tree();
+    for &idx in forms.forms() {
+        if !matches!(idx, FormIdx::Import(_) | FormIdx::CompileOption(_)) {
+            continue;
+        }
+        let form = forms.get(idx);
+        if form
+            .pp_ctx(&forms)
+            .and_then(|pp| pp.condition)
+            .is_some_and(|condition| {
+                analysis.is_condition_active(condition) != PPConditionResult::Active
+            })
+        {
+            continue;
+        }
+        // FormList is the written view. Do not infer a target from an
+        // attribute that itself needs expansion.
+        let syntax = form.form_id(&forms).get(&tree);
+        if syntax
+            .syntax()
+            .descendants()
+            .any(|node| ast::MacroCallExpr::can_cast(node.kind()))
+        {
+            return Err(MacroContextError::InvalidDirective.into());
+        }
+        match idx {
+            FormIdx::Import(id) => imports.record_import(&forms, &forms[id]),
+            FormIdx::CompileOption(id) => {
+                if let Some(options) = forms[id].form_id.get(&tree).options() {
+                    for atom in options.syntax().descendants().filter_map(ast::Atom::cast) {
+                        imports.record_compile_atom(&atom);
+                    }
+                }
+            }
+            _ => unreachable!("only imports and compile options were selected"),
+        }
+    }
+    Ok(Arc::new(imports))
+}
+
+/// Find forms present only when the project defines `TEST`, using Expanded selection.
+pub fn test_only_form_ranges(
+    db: &crate::Database,
+    file_id: FileId,
+) -> Result<Vec<TextRange>, ExpansionError> {
+    let fid = InternedFileId::new(db, file_id);
+    let values = initial_macro_values(db, fid)?;
+    let env = expanded_environment(db, file_id, &values);
+    let mut without_test = (*env).clone();
+    if !without_test
+        .externally_defined
+        .remove(&MacroName::new(*known::TEST, None))
+    {
+        return Ok(Vec::new());
+    }
+    let configured = expanded_preprocessor_analysis(db, fid, env);
+    let without = expanded_preprocessor_analysis(db, fid, Arc::new(without_test));
+    let (forms, ids) = crate::file_form_list_with_source(db, file_id);
+    Ok(ids
+        .forms()
+        .filter_map(|id| {
+            let idx = ids.lowered_form(id)?;
+            let condition = forms.get(idx).pp_ctx(&forms)?.condition?;
+            (configured.is_condition_active(condition) == PPConditionResult::Active
+                && without.is_condition_active(condition) == PPConditionResult::Inactive)
+                .then(|| ids.range(id))
+                .flatten()
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod demand_tests;
 mod expansion;
@@ -660,6 +790,7 @@ mod expansion;
 mod module_overlay_tests;
 pub use expansion::BuiltInMacroKind;
 pub use expansion::ExpandedForm;
+pub use expansion::ExpandedFunctionClause;
 pub use expansion::ExpandedProjection;
 pub use expansion::ExpandedTokenId;
 pub use expansion::ExpandedTokenOrigin;
