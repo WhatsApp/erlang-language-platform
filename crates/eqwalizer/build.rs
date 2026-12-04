@@ -41,7 +41,15 @@ fn main() {
             java = if env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS set by Cargo")
                 == "linux"
             {
-                dunce::canonicalize(tools_dir.join("graalvm/bin/java"))
+                let graalvm_path = if env::var("CARGO_CFG_TARGET_ARCH")
+                    .expect("CARGO_CFG_TARGET_ARCH set by Cargo")
+                    == "aarch64"
+                {
+                    "graalvm-aarch64"
+                } else {
+                    "graalvm"
+                };
+                dunce::canonicalize(tools_dir.join(graalvm_path).join("bin/java"))
                     .expect("graalvm java path exists")
             } else {
                 "java".into()
