@@ -1988,6 +1988,49 @@ mod tests {
     }
 
     #[test]
+    fn expanded_lint_project_reports_registered_diagnostics() {
+        let project = project_path("expanded_lint/project.json");
+        let (stdout, stderr, code) = elp(args_vec![
+            "lint",
+            "--project",
+            &project,
+            "--no-connect",
+            "--no-stream",
+            "--format",
+            "json",
+            "--arc-patch",
+            "--hir-expanded",
+            "--module",
+            "expanded_lint",
+            "--diagnostic-filter",
+            "W0039",
+        ]);
+        assert_eq_expected!(101, code);
+        assert_eq_expected!("Errors found\n", stderr);
+        resource_file("expanded_lint/lint.jsonl").assert_eq(&stdout.replace(BASE_URL, ""));
+    }
+
+    #[test]
+    fn expanded_lint_project_reports_partial_output_as_failure() {
+        let project = project_path("expanded_lint/project.json");
+        let (stdout, stderr, code) = elp(args_vec![
+            "lint",
+            "--project",
+            &project,
+            "--no-connect",
+            "--no-stream",
+            "--format",
+            "json",
+            "--hir-expanded",
+            "--diagnostic-filter",
+            "W0039",
+        ]);
+        assert_eq_expected!(101, code);
+        resource_file("expanded_lint/partial.jsonl").assert_eq(&stdout.replace(BASE_URL, ""));
+        resource_file("expanded_lint/partial.stderr").assert_eq(&stderr);
+    }
+
+    #[test]
     fn lint_project_does_not_exist() {
         let tmp_dir = make_tmp_dir();
         let missing = tmp_dir.path().join("does_not_exist");

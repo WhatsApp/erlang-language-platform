@@ -1265,6 +1265,84 @@ later() -> {?MODULE, ?MODULE_STRING, 3 * ?ADD}.
     }
 
     #[test]
+    fn w0039_declarative_fixture_checks_both_fixes_on_both_backends() {
+        let source = r#"
+            -module(main).
+            -define(ADD(B, C), B + C).
+            -define(RATE(T, I), round(T * I)).
+            -define(SAFE, (1 + 2)).
+            call(A, B, C) -> A * ?ADD(B, C).
+            %%                   ^^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                            | 💡 Add parens to macro call
+            %%                            | 💡 <suppression>
+            argument() -> ?RATE(_T = 30, 60).
+            %%            ^^^^^^^^^^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                             | 💡 Add parens to macro argument
+            %%                             | 💡 <suppression>
+            safe(A) -> A * ?SAFE.
+        "#;
+        let (expanded_db, expanded_fixture, expanded) = check_fixture(source);
+        let (legacy_db, legacy_fixture) = RootDatabase::with_fixture(source);
+        let legacy = crate::diagnostics::native_diagnostics(
+            &legacy_db,
+            &w0039_config(),
+            &DiagnosticsTrigger::Cli,
+            &Vec::new(),
+            legacy_fixture.file_id(),
+        )
+        .normal;
+        let files = [FileAnnotations::new(
+            &legacy_fixture,
+            legacy_fixture.file_id(),
+            convert_diagnostics_to_annotations(legacy.clone()),
+        )];
+        assert_fixture_annotations(&legacy_db, source, legacy_fixture.files.len(), &files);
+
+        let expected = trim_indent(
+            r#"
+            -module(main).
+            -define(ADD(B, C), B + C).
+            -define(RATE(T, I), round(T * I)).
+            -define(SAFE, (1 + 2)).
+            call(A, B, C) -> A * (?ADD(B, C)).
+            argument() -> ?RATE((_T = 30), 60).
+            safe(A) -> A * ?SAFE.
+            "#,
+        );
+        for (file, mut text, mut diagnostics) in [
+            (
+                legacy_fixture.file_id(),
+                legacy_db
+                    .file(legacy_fixture.file_id())
+                    .text(&legacy_db)
+                    .to_string(),
+                legacy,
+            ),
+            (
+                expanded_fixture.file_id(),
+                expanded_db
+                    .file(expanded_fixture.file_id())
+                    .text(&expanded_db)
+                    .to_string(),
+                expanded,
+            ),
+        ] {
+            diagnostics.sort_by_key(|diagnostic| std::cmp::Reverse(diagnostic.range.start()));
+            for diagnostic in diagnostics {
+                let fix = diagnostic
+                    .fixes
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .find(|fix| fix.id.0 == "macro_precedence_add_parens")
+                    .unwrap();
+                fix.source_change.as_ref().unwrap().source_file_edits[&file].apply(&mut text);
+            }
+            assert_eq_expected!(expected, text);
+        }
+    }
+
+    #[test]
     fn expanded_w0039_same_base_legacy_metadata_and_fixes_agree() {
         use elp_ide_db::RootDatabase;
 
