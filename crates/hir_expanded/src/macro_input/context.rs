@@ -60,6 +60,8 @@ enum BuiltInMacroValue {
     String(String),
 }
 
+type MacroValues = FxHashMap<MacroName, Arc<DefinitionValue>>;
+
 impl DefinitionValue {
     fn is_predefined(&self) -> bool {
         matches!(
@@ -72,14 +74,14 @@ impl DefinitionValue {
 #[derive(Debug, PartialEq)]
 struct Definitions {
     written: Arc<FxHashMap<MacroName, InFile<DefineId>>>,
-    values: Arc<FxHashMap<MacroName, DefinitionValue>>,
+    values: Arc<MacroValues>,
     hidden_written: Arc<FxHashSet<Name>>,
 }
 
 #[derive(Clone, Copy)]
 struct DefinitionScope<'a> {
     written: &'a FxHashMap<MacroName, InFile<DefineId>>,
-    values: &'a FxHashMap<MacroName, DefinitionValue>,
+    values: &'a MacroValues,
     hidden_written: &'a FxHashSet<Name>,
     conditional: Option<&'a PreprocessorState>,
 }
@@ -113,6 +115,7 @@ impl DefinitionScope<'_> {
             return self
                 .values
                 .get(&key)
+                .map(Arc::as_ref)
                 .filter(|value| {
                     !matches!(
                         value,
@@ -124,7 +127,7 @@ impl DefinitionScope<'_> {
                 })
                 .cloned();
         }
-        self.values.get(&key).cloned()
+        self.values.get(&key).map(Arc::as_ref).cloned()
     }
 }
 
@@ -147,7 +150,7 @@ struct ContextData {
     form_id_map: Arc<FormIdMap>,
     analysis: Arc<PreprocessorAnalysis>,
     macro_defs: Arc<PreprocessorMacroDefs>,
-    values: Arc<FxHashMap<MacroName, DefinitionValue>>,
+    values: Arc<MacroValues>,
 }
 
 impl ContextData {
@@ -273,10 +276,10 @@ pub fn macro_directive_errors(
 }
 
 fn before_form_values(
-    base: &Arc<FxHashMap<MacroName, DefinitionValue>>,
+    base: &Arc<MacroValues>,
     external: Option<&std::collections::BTreeSet<MacroName>>,
     overrides: Option<&PredefinedOverrides>,
-) -> (Arc<FxHashMap<MacroName, DefinitionValue>>, FxHashSet<Name>) {
+) -> (Arc<MacroValues>, FxHashSet<Name>) {
     let mut values = match external {
         Some(external) if !base.keys().all(|name| external.contains(name)) => Arc::new(
             base.iter()
@@ -312,10 +315,10 @@ fn before_form_values(
                 hidden_written.insert(*key.name());
                 Arc::make_mut(&mut values).insert(
                     key,
-                    DefinitionValue::Predefined {
+                    Arc::new(DefinitionValue::Predefined {
                         kind: BuiltInMacroKind::Fixed(builtin),
                         value,
-                    },
+                    }),
                 );
             }
         }
@@ -397,7 +400,7 @@ fn file_macro_availability_interned(
 fn initial_macro_values(
     db: &dyn DefDatabase,
     fid: InternedFileId,
-) -> Result<Arc<FxHashMap<MacroName, DefinitionValue>>, MacroContextError> {
+) -> Result<Arc<MacroValues>, MacroContextError> {
     let file_id = fid.file_id(db);
     let app = db
         .file_app(file_id)
@@ -411,13 +414,40 @@ fn initial_macro_values(
         .name_and_extension()
         .ok_or(MacroContextError::UnavailableSourceName)?;
     let source_name = extension.map_or_else(|| stem.to_owned(), |ext| format!("{stem}.{ext}"));
+    let is_header = extension == Some("hrl");
+    let mut values = app_macro_values(db, app)?;
+    let file_values = Arc::make_mut(&mut values);
+    for (builtin, value) in [
+        (
+            BuiltInMacro::FILE,
+            Some(BuiltInMacroValue::String(source_name)),
+        ),
+        (
+            BuiltInMacro::MODULE,
+            is_header.then(|| BuiltInMacroValue::Atom(Name::from_erlang_service("ELP_HEADER"))),
+        ),
+        (
+            BuiltInMacro::MODULE_STRING,
+            is_header.then(|| BuiltInMacroValue::String("ELP_HEADER".to_owned())),
+        ),
+    ] {
+        if let Some(value) = value
+            && let Some(entry) = file_values.get_mut(&builtin.name())
+            && matches!(entry.as_ref(), DefinitionValue::UndefinedPredefined)
+        {
+            *entry = Arc::new(DefinitionValue::Predefined {
+                kind: BuiltInMacroKind::Fixed(builtin),
+                value,
+            });
+        }
+    }
+    Ok(values)
+}
+
+#[salsa::tracked(returns(clone))]
+fn app_macro_values(db: &dyn DefDatabase, app: App) -> Result<Arc<MacroValues>, MacroContextError> {
     let mut values = FxHashMap::default();
     for (name, kind, value) in [
-        (
-            BuiltInMacro::FILE.name(),
-            BuiltInMacroKind::Fixed(BuiltInMacro::FILE),
-            BuiltInMacroValue::String(source_name),
-        ),
         (
             BuiltInMacro::LINE.name(),
             BuiltInMacroKind::Fixed(BuiltInMacro::LINE),
@@ -439,36 +469,24 @@ fn initial_macro_values(
             BuiltInMacroValue::Integer(BuiltInMacro::legacy_otp_release()),
         ),
     ] {
-        values.insert(name, DefinitionValue::Predefined { kind, value });
+        values.insert(name, Arc::new(DefinitionValue::Predefined { kind, value }));
     }
+    // Reserve these names before reading explicit configuration overrides.
     for built_in in [
+        BuiltInMacro::FILE,
         BuiltInMacro::FUNCTION_NAME,
         BuiltInMacro::FUNCTION_ARITY,
         BuiltInMacro::MODULE,
         BuiltInMacro::MODULE_STRING,
     ] {
-        values.insert(built_in.name(), DefinitionValue::UndefinedPredefined);
+        values.insert(
+            built_in.name(),
+            Arc::new(DefinitionValue::UndefinedPredefined),
+        );
     }
-    if extension == Some("hrl") {
-        for (name, kind, value) in [
-            (
-                BuiltInMacro::MODULE.name(),
-                BuiltInMacroKind::Fixed(BuiltInMacro::MODULE),
-                BuiltInMacroValue::Atom(Name::from_erlang_service("ELP_HEADER")),
-            ),
-            (
-                BuiltInMacro::MODULE_STRING.name(),
-                BuiltInMacroKind::Fixed(BuiltInMacro::MODULE_STRING),
-                BuiltInMacroValue::String("ELP_HEADER".to_owned()),
-            ),
-        ] {
-            values.insert(name, DefinitionValue::Predefined { kind, value });
-        }
-    }
-    let mut values = Arc::new(values);
-    Arc::make_mut(&mut values).insert(
+    values.insert(
         MacroName::new(Name::from_erlang_service("ELP_ERLANG_SERVICE"), None),
-        DefinitionValue::Flag,
+        Arc::new(DefinitionValue::Flag),
     );
     for term in app.macros(db).iter() {
         let (name, value, redefine) = match term {
@@ -496,9 +514,9 @@ fn initial_macro_values(
                 MacroContextError::RedefinedConfigured { name: *key.name() }
             });
         }
-        Arc::make_mut(&mut values).insert(key, value);
+        values.insert(key, Arc::new(value));
     }
-    Ok(values)
+    Ok(Arc::new(values))
 }
 
 fn file_macro_contexts_impl(
@@ -591,16 +609,19 @@ fn expanded_macro_defs(
 fn expanded_environment(
     db: &dyn DefDatabase,
     file_id: FileId,
-    values: &FxHashMap<MacroName, DefinitionValue>,
+    values: &MacroValues,
 ) -> Arc<MacroEnvironment> {
-    let module = match values.get(&BuiltInMacro::MODULE.name()) {
+    let module = match values.get(&BuiltInMacro::MODULE.name()).map(Arc::as_ref) {
         Some(DefinitionValue::Predefined {
             value: BuiltInMacroValue::Atom(name),
             ..
         }) => Some(*name),
         _ => None,
     };
-    let module_string = match values.get(&BuiltInMacro::MODULE_STRING.name()) {
+    let module_string = match values
+        .get(&BuiltInMacro::MODULE_STRING.name())
+        .map(Arc::as_ref)
+    {
         Some(DefinitionValue::Predefined {
             value: BuiltInMacroValue::String(name),
             ..

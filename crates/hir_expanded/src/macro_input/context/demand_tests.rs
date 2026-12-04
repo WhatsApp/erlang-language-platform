@@ -13,7 +13,9 @@ use std::sync::Mutex;
 use elp_base_db::LineEndings;
 use elp_base_db::SourceDatabase;
 use elp_base_db::assert_eq_expected;
+use elp_base_db::eetf;
 use elp_base_db::fixture::Fixture;
+use salsa::Setter;
 
 use super::*;
 use crate::Database;
@@ -25,6 +27,11 @@ pub(super) fn observed_fixture(text: &str) -> (Database, FileId, Arc<Mutex<Vec<S
 pub(super) fn observed_fixture_with_metadata(
     fixture: &str,
 ) -> (Database, FileId, Arc<Mutex<Vec<String>>>) {
+    let (db, fixture, events) = observed_fixture_files(fixture);
+    (db, fixture.files[0], events)
+}
+
+fn observed_fixture_files(fixture: &str) -> (Database, Fixture, Arc<Mutex<Vec<String>>>) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let collected = events.clone();
     let mut db = Database::with_event_callback(move |event| {
@@ -33,7 +40,75 @@ pub(super) fn observed_fixture_with_metadata(
         }
     });
     let (fixture, _, _) = Fixture::load(&mut db, fixture);
-    (db, fixture.files[0], events)
+    (db, fixture, events)
+}
+
+#[test]
+fn files_in_one_app_share_macro_values_and_invalidation() {
+    let (mut db, fixture, events) = observed_fixture_files(
+        r#"
+        //- /app/src/first.erl macros:[{VALUE,initial},FLAG]
+        -module(first).
+        -if(?VALUE =:= initial orelse ?VALUE =:= updated).
+        f() -> {?VALUE, ?FILE}.
+        -endif.
+        //- /app/src/second.erl
+        -module(second).
+        -if(?VALUE =:= initial orelse ?VALUE =:= updated).
+        f() -> {?VALUE, ?FILE}.
+        -endif.
+        "#,
+    );
+    let app = db.file_app(fixture.files[0]).unwrap();
+    assert_eq_expected!(Some(app), db.file_app(fixture.files[1]));
+    events.lock().unwrap().clear();
+
+    let check_values = |db: &Database, value, expected_file_computations| {
+        for (&file, filename) in fixture.files.iter().zip(["first.erl", "second.erl"]) {
+            let form = db
+                .file_form_list_with_source(file)
+                .1
+                .forms()
+                .nth(2)
+                .unwrap();
+            let expanded = InFile::new(file, form).expanded_form(db).unwrap();
+            let filename = format!(r#""{filename}""#);
+            let expected = vec!["f", "(", ")", "->", "{", value, ",", &filename, "}", "."];
+            let actual: Vec<_> = expanded
+                .tokens()
+                .filter(|token| !token.kind().is_trivia())
+                .map(|token| token.text())
+                .collect();
+            assert_eq_expected!(expected, actual);
+        }
+        let mut events = events.lock().unwrap();
+        let app_computations = events
+            .iter()
+            .filter(|key| key.contains("app_macro_values"))
+            .count();
+        assert_eq_expected!(1, app_computations);
+        let file_computations = events
+            .iter()
+            .filter(|key| key.contains("initial_macro_values"))
+            .count();
+        assert_eq_expected!(expected_file_computations, file_computations);
+        events.clear();
+    };
+
+    check_values(&db, "initial", 2);
+    let mut reordered = app.macros(&db).to_vec();
+    reordered.reverse();
+    app.set_macros(&mut db).to(reordered.clone().into());
+    check_values(&db, "initial", 0);
+
+    reordered[1] = Term::Tuple(eetf::Tuple {
+        elements: vec![
+            eetf::Atom::from("VALUE").into(),
+            eetf::Atom::from("updated").into(),
+        ],
+    });
+    app.set_macros(&mut db).to(reordered.into());
+    check_values(&db, "updated", 2);
 }
 
 #[test]
