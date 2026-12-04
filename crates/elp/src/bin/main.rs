@@ -47,6 +47,7 @@ mod explain_cli;
 mod glean;
 mod lint_cli;
 mod lint_compare;
+mod lint_compare_exact;
 mod lint_list_cli;
 // @fb-only: #[cfg(buck_build)]
 // @fb-only: mod meta_only;
@@ -214,9 +215,8 @@ fn handle_res(
             // wrote; here we only translate the typed error into a
             // dedicated exit code so callers (CI workflows, scripts) can
             // distinguish "regression detected" from "elp itself failed".
-            let process_exit_code = if err
-                .downcast_ref::<lint_compare::LintCompareRegression>()
-                .is_some()
+            let process_exit_code = if err.is::<lint_compare::LintCompareRegression>()
+                || err.is::<lint_compare_exact::LintCompareExactDifference>()
             {
                 1
             } else if err.chain().any(|cause| cause.is::<elp::LintConfigError>()) {
@@ -445,6 +445,7 @@ fn try_main(cli: &mut dyn Cli, args: Args, stdout_is_tty: bool) -> Result<Comman
                 CommandOutcome::Lint(lint_cli::run_lint_command(args, cli, &query_config)?);
         }
         args::Command::LintCompare(args) => lint_compare::run_lint_compare_command(args, cli)?,
+        args::Command::LintCompareExact(args) => lint_compare_exact::run(args, cli)?,
         args::Command::Search(ssr_args) | args::Command::Ssr(ssr_args) => {
             ssr_cli::run_ssr_command(ssr_args, cli, &query_config, use_color)?
         }
@@ -3554,6 +3555,12 @@ mod tests {
     fn lint_compare_help() {
         let expected = resource_file("lint_compare_help.stdout");
         expected.assert_eq(&get_help_text(&["lint-compare", "--help"]));
+    }
+
+    #[test]
+    fn lint_compare_exact_help() {
+        let expected = resource_file("lint_compare_exact_help.stdout");
+        expected.assert_eq(&get_help_text(&["lint-compare-exact", "--help"]));
     }
 
     #[test]

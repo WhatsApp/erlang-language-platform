@@ -44,6 +44,7 @@ use crate::explain_cli::Explain;
 use crate::glean::Glean;
 use crate::lint_cli::Lint;
 use crate::lint_compare::LintCompare;
+use crate::lint_compare_exact::LintCompareExact;
 use crate::lint_list_cli::LintList;
 use crate::shell::Shell;
 use crate::ssr_cli::Ssr;
@@ -133,6 +134,9 @@ pub enum Command {
     /// Diff two `elp lint --format=json` JSONL artifacts.
     #[command(name = "lint-compare")]
     LintCompare(LintCompare),
+
+    #[command(name = "lint-compare-exact", hide = true)]
+    LintCompareExact(LintCompareExact),
     /// Search Erlang code structurally using SSR (Structural Search and Replace) patterns.
     #[command(name = "search", about = SSR_DESCR, after_help = SSR_FOOTER)]
     Search(Ssr),
