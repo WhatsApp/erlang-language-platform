@@ -92,6 +92,8 @@ With --ast-grep, patterns use ast-grep syntax instead (https://ast-grep.github.i
     $$$NAME  match zero or more sibling nodes
     elp search --ast-grep 'io:format($FMT, $$$ARGS)'
 
+With --ast-grep-rule FILE, search with ast-grep YAML rules (https://ast-grep.github.io/reference/yaml.html).
+
 Full syntax guide: https://whatsapp.github.io/erlang-language-platform/docs/structural-search";
 
 #[derive(Clone, Debug, AsRefStr, clap::Subcommand)]

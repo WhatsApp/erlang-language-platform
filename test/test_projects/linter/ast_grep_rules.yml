@@ -1,0 +1,18 @@
+id: tuple-in-function
+language: erlang
+severity: info
+message: "{$A, $B} is built in $F"
+rule:
+  pattern: "{$A, $B}"
+  inside:
+    kind: function_clause
+    stopBy: end
+    has:
+      field: name
+      pattern: $F
+---
+id: disabled-rule
+language: erlang
+severity: "off"
+rule:
+  pattern: "{$A, $B}"

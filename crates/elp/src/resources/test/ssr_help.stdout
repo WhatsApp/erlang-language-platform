@@ -1,9 +1,9 @@
 stdout | Alias for 'search': search Erlang code structurally using SSR patterns.
 stdout |
-stdout | Usage: elp ssr [OPTIONS] <SSR_SPECS>...
+stdout | Usage: elp ssr [OPTIONS] [SSR_SPECS]...
 stdout |
 stdout | Arguments:
-stdout |   <SSR_SPECS>...  SSR specs to use. Each accepts `PATTERN`, `ssr: PATTERN.`, or `LABEL:ssr:
+stdout |   [SSR_SPECS]...  SSR specs to use. Each accepts `PATTERN`, `ssr: PATTERN.`, or `LABEL:ssr:
 stdout |                   PATTERN.` forms; the LABEL surfaces as `patternLabel` in JSON output. With
 stdout |                   `--ast-grep`, each is an ast-grep pattern
 stdout |
@@ -21,6 +21,9 @@ stdout |       --format <FORMAT>        Customize the output format (defaults to
 stdout |                                values: json, github]
 stdout |       --ast-grep               Search with ast-grep patterns (`$NAME`, `$$$NAME`) instead of SSR
 stdout |                                patterns. They match the source as written: macros are not expanded
+stdout |       --ast-grep-rule <FILE>   Search with the ast-grep YAML rules in FILE
+stdout |                                (https://ast-grep.github.io/reference/yaml.html). Implies
+stdout |                                `--ast-grep`
 stdout |       --macros <STRATEGY>      Macro expansion strategy (default: expand) [possible values: expand,
 stdout |                                no-expand, visible-expand]
 stdout |       --parens                 Explicitly match parentheses. If omitted, they are ignored
@@ -64,5 +67,8 @@ stdout | (https://ast-grep.github.io/guide/pattern-syntax.html):
 stdout |     $NAME    match any single node; reuse a name to require the two matches be equal
 stdout |     $$$NAME  match zero or more sibling nodes
 stdout |     elp search --ast-grep 'io:format($FMT, $$$ARGS)'
+stdout |
+stdout | With --ast-grep-rule FILE, search with ast-grep YAML rules
+stdout | (https://ast-grep.github.io/reference/yaml.html).
 stdout |
 stdout | Full syntax guide: https://whatsapp.github.io/erlang-language-platform/docs/structural-search

@@ -11,8 +11,10 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::str;
+use std::sync::Arc;
 use std::thread;
 
+use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
@@ -28,10 +30,12 @@ use elp::memory_usage::MemoryUsage;
 use elp::otp_file_to_ignore;
 use elp::sort_by_file_size_descending;
 use elp_ast_grep::AstGrepPattern;
+use elp_ast_grep::AstGrepRule;
 use elp_eqwalizer::Mode;
 use elp_ide::Analysis;
 use elp_ide::AnalysisHost;
 use elp_ide::diagnostics;
+use elp_ide::diagnostics::AstGrepSearch;
 use elp_ide::diagnostics::DiagnosticsConfig;
 use elp_ide::diagnostics::LintConfig;
 use elp_ide::diagnostics::LintsFromConfig;
@@ -109,6 +113,16 @@ pub struct Ssr {
     )]
     pub ast_grep: bool,
 
+    /// Search with the ast-grep YAML rules in FILE
+    /// (https://ast-grep.github.io/reference/yaml.html). Implies `--ast-grep`.
+    #[arg(
+        long = "ast-grep-rule",
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath,
+        conflicts_with_all = ["macro_strategy", "paren_strategy", "dump_config"]
+    )]
+    pub ast_grep_rules: Vec<PathBuf>,
+
     /// Macro expansion strategy (default: expand)
     #[arg(long = "macros", value_name = "STRATEGY")]
     pub macro_strategy: Option<MacroStrategyArg>,
@@ -152,7 +166,7 @@ pub struct Ssr {
     /// SSR specs to use. Each accepts `PATTERN`, `ssr: PATTERN.`, or
     /// `LABEL:ssr: PATTERN.` forms; the LABEL surfaces as `patternLabel` in
     /// JSON output. With `--ast-grep`, each is an ast-grep pattern.
-    #[arg(value_name = "SSR_SPECS", required = true)]
+    #[arg(value_name = "SSR_SPECS", required_unless_present = "ast_grep_rules")]
     pub ssr_specs: Vec<String>,
 }
 
@@ -169,7 +183,7 @@ fn parse_macro_strategy(macro_strategy: Option<MacroStrategyArg>) -> MacroStrate
 enum Searcher {
     /// The SSR patterns, as ad-hoc lints of this config.
     Ssr(DiagnosticsConfig),
-    AstGrep(Vec<AstGrepPattern>),
+    AstGrep(Arc<AstGrepSearch>),
 }
 
 impl Ssr {
@@ -228,16 +242,8 @@ pub fn run_ssr_command(
     let start_time = timer.start_time();
     let memory_start = MemoryUsage::now();
 
-    let searcher = if args.ast_grep {
-        let patterns = args
-            .ssr_specs
-            .iter()
-            .map(|pattern| {
-                AstGrepPattern::try_new(pattern)
-                    .map_err(|e| anyhow!("invalid ast-grep pattern '{pattern}': {e}"))
-            })
-            .collect::<Result<_>>()?;
-        Searcher::AstGrep(patterns)
+    let searcher = if args.ast_grep || !args.ast_grep_rules.is_empty() {
+        Searcher::AstGrep(Arc::new(ast_grep_search(args)?))
     } else {
         let diagnostics_config = ssr_diagnostics_config(args)?;
         if args.dump_config {
@@ -277,6 +283,32 @@ pub fn run_ssr_command(
         writeln!(cli, "{}", memory_used)?;
     }
     r
+}
+
+/// Compiles the ast-grep patterns and loads the ast-grep rule files.
+fn ast_grep_search(args: &Ssr) -> Result<AstGrepSearch> {
+    let patterns = args
+        .ssr_specs
+        .iter()
+        .map(|pattern| {
+            AstGrepPattern::try_new(pattern)
+                .map_err(|e| anyhow!("invalid ast-grep pattern '{pattern}': {e}"))
+        })
+        .collect::<Result<_>>()?;
+    let rules = args
+        .ast_grep_rules
+        .iter()
+        .map(|path| {
+            let yaml = std::fs::read_to_string(path)
+                .with_context(|| format!("could not read '{}'", path.display()))?;
+            AstGrepRule::from_yaml(&yaml)
+                .with_context(|| format!("invalid ast-grep rule file '{}'", path.display()))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+    Ok(AstGrepSearch { patterns, rules })
 }
 
 /// Validates the SSR patterns and builds a config running them as ad-hoc lints.
@@ -597,8 +629,8 @@ fn do_parse_one(
             }
             diags
         })?,
-        Searcher::AstGrep(patterns) => {
-            diagnostics::ast_grep_diagnostics(patterns, &db.file_text(file_id)?)
+        Searcher::AstGrep(search) => {
+            diagnostics::ast_grep_diagnostics(search, &db.file_text(file_id)?)
         }
     };
 

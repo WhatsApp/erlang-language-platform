@@ -9,8 +9,10 @@ repository.workspace = true
 license.workspace = true
 
 [dependencies]
+ast-grep-config.workspace = true
 ast-grep-core.workspace = true
 elp_syntax.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tree-sitter-erlang.workspace = true
 

@@ -9,9 +9,13 @@
  */
 
 //! Reports the matches of ad-hoc ast-grep patterns under `ad-hoc:ast-grep-match`,
-//! the way `ad-hoc:ssr-match` reports those of SSR patterns.
+//! the way `ad-hoc:ssr-match` reports those of SSR patterns, and the matches of
+//! ast-grep YAML rules under `ad-hoc:<rule id>`.
 
+use elp_ast_grep::AstGrepMatch;
 use elp_ast_grep::AstGrepPattern;
+use elp_ast_grep::AstGrepRule;
+use elp_ast_grep::AstGrepSeverity;
 use elp_ide_db::DiagnosticCode;
 
 use crate::diagnostics::Diagnostic;
@@ -21,32 +25,68 @@ use crate::diagnostics::Severity;
 
 const AST_GREP_MATCH_CODE: &str = "ast-grep-match";
 
-/// One diagnostic per match of each pattern in `text`, with the metavariable
-/// bindings attached as placeholders.
-pub fn ast_grep_diagnostics(patterns: &[AstGrepPattern], text: &str) -> Vec<Diagnostic> {
-    let code = DiagnosticCode::AdHoc(AST_GREP_MATCH_CODE.to_string());
-    patterns
-        .iter()
-        .flat_map(|pattern| {
-            let message = format!("ast-grep pattern matched: {}", pattern.source());
-            let code = code.clone();
-            pattern.find_all(text).into_iter().map(move |matched| {
-                let placeholders = matched
-                    .bindings
-                    .into_iter()
-                    .map(|b| PlaceholderBinding {
-                        name: b.name,
-                        text: b.text,
-                        range: b.range,
-                    })
-                    .collect();
-                Diagnostic::new(code.clone(), message.clone(), matched.range)
-                    .with_severity(Severity::WeakWarning)
-                    .with_extra(DiagnosticExtra::Ssr {
-                        pattern_label: None,
-                        placeholders,
-                    })
-            })
+/// The ast-grep patterns and rules to search with.
+#[derive(Default)]
+pub struct AstGrepSearch {
+    pub patterns: Vec<AstGrepPattern>,
+    pub rules: Vec<AstGrepRule>,
+}
+
+/// One diagnostic per match of each pattern and rule in `text`, with the
+/// metavariable bindings attached as placeholders. Rules with severity `off`
+/// are skipped.
+pub fn ast_grep_diagnostics(search: &AstGrepSearch, text: &str) -> Vec<Diagnostic> {
+    let pattern_code = DiagnosticCode::AdHoc(AST_GREP_MATCH_CODE.to_string());
+    let pattern_diagnostics = search.patterns.iter().flat_map(|pattern| {
+        let message = format!("ast-grep pattern matched: {}", pattern.source());
+        let code = pattern_code.clone();
+        pattern.find_all(text).into_iter().map(move |matched| {
+            diagnostic(
+                code.clone(),
+                message.clone(),
+                Severity::WeakWarning,
+                matched,
+            )
         })
-        .collect()
+    });
+    let rule_diagnostics = search
+        .rules
+        .iter()
+        .filter_map(|rule| {
+            let severity = match rule.severity() {
+                AstGrepSeverity::Off => return None,
+                AstGrepSeverity::Hint => Severity::WeakWarning,
+                AstGrepSeverity::Info => Severity::Information,
+                AstGrepSeverity::Warning => Severity::Warning,
+                AstGrepSeverity::Error => Severity::Error,
+            };
+            let code = DiagnosticCode::AdHoc(rule.id().to_string());
+            let matches = rule.find_all(text).into_iter();
+            Some(matches.map(move |m| diagnostic(code.clone(), m.message, severity, m.matched)))
+        })
+        .flatten();
+    pattern_diagnostics.chain(rule_diagnostics).collect()
+}
+
+fn diagnostic(
+    code: DiagnosticCode,
+    message: String,
+    severity: Severity,
+    matched: AstGrepMatch,
+) -> Diagnostic {
+    let placeholders = matched
+        .bindings
+        .into_iter()
+        .map(|b| PlaceholderBinding {
+            name: b.name,
+            text: b.text,
+            range: b.range,
+        })
+        .collect();
+    Diagnostic::new(code, message, matched.range)
+        .with_severity(severity)
+        .with_extra(DiagnosticExtra::Ssr {
+            pattern_label: None,
+            placeholders,
+        })
 }

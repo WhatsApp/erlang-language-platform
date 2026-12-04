@@ -208,6 +208,7 @@ mod unused_macro;
 mod unused_record_field;
 mod used_ignored_variable;
 
+pub use ast_grep_match::AstGrepSearch;
 pub use ast_grep_match::ast_grep_diagnostics;
 pub use discouraged_type::DiscouragedTypeConfig;
 pub use dynamic_calls::DynamicCallsConfig;

@@ -22,12 +22,22 @@
 //! or a quoted atom is matched literally. A pattern is either a single form
 //! (`-behaviour($B).`) or a single expression without a trailing `.`
 //! (`io:format($FMT, $ARGS)`): a pattern with several is rejected.
+//!
+//! [`AstGrepRule`] loads ast-grep [YAML rules](https://ast-grep.github.io/reference/yaml.html),
+//! which combine patterns with node kinds, regular expressions and relations
+//! such as `inside` or `has`. Their `language` must be `erlang`, and their
+//! patterns are checked like any other pattern.
 
 use std::borrow::Cow;
 use std::iter;
 
+use ast_grep_config::GlobalRules;
+use ast_grep_config::RuleConfig;
+pub use ast_grep_config::RuleConfigError as AstGrepRuleError;
+pub use ast_grep_config::Severity as AstGrepSeverity;
 use ast_grep_core::Language;
 use ast_grep_core::Node;
+use ast_grep_core::NodeMatch;
 use ast_grep_core::Pattern;
 use ast_grep_core::PatternError;
 use ast_grep_core::matcher::PatternBuilder;
@@ -38,6 +48,7 @@ use ast_grep_core::tree_sitter::StrDoc;
 use ast_grep_core::tree_sitter::TSLanguage;
 use elp_syntax::TextRange;
 use elp_syntax::TextSize;
+use serde::Deserialize;
 use thiserror::Error;
 
 /// `$` starts a character literal in Erlang, so a pattern cannot be parsed with
@@ -47,8 +58,26 @@ use thiserror::Error;
 const EXPANDO_CHAR: char = 'Þ';
 
 /// Erlang, as an ast-grep language backed by ELP's tree-sitter grammar.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(try_from = "String")]
 pub struct Erlang;
+
+#[derive(Debug, Error)]
+#[error("unsupported language `{0}`, expected `erlang`")]
+pub struct UnsupportedLanguage(String);
+
+/// The `language` of a YAML rule.
+impl TryFrom<String> for Erlang {
+    type Error = UnsupportedLanguage;
+
+    fn try_from(language: String) -> Result<Self, Self::Error> {
+        if language.eq_ignore_ascii_case("erlang") {
+            Ok(Erlang)
+        } else {
+            Err(UnsupportedLanguage(language))
+        }
+    }
+}
 
 impl Language for Erlang {
     /// Rewrites metavariable sigils to [`EXPANDO_CHAR`], see [`rewrite_sigils`].
@@ -56,7 +85,7 @@ impl Language for Erlang {
         if !query.contains('$') {
             return Cow::Borrowed(query);
         }
-        Cow::Owned(rewrite_sigils(query).pattern)
+        Cow::Owned(rewrite_sigils(query))
     }
 
     fn expando_char(&self) -> char {
@@ -73,8 +102,13 @@ impl Language for Erlang {
             .map(|id| id.get())
     }
 
+    /// Also called for the patterns of YAML rules, which ast-grep would
+    /// otherwise accept with a syntax error or an invalid metavariable.
     fn build_pattern(&self, builder: &PatternBuilder) -> Result<Pattern, PatternError> {
-        builder.build(|src| StrDoc::try_new(src, *self))
+        builder.build(|src| {
+            check_pattern(src).map_err(|err| err.to_string())?;
+            StrDoc::try_new(src, *self)
+        })
     }
 }
 
@@ -84,22 +118,14 @@ impl LanguageExt for Erlang {
     }
 }
 
-/// A pattern with its metavariable sigils rewritten to [`EXPANDO_CHAR`].
-struct RewrittenPattern {
-    pattern: String,
-    /// Each metavariable as written, sigils included (`$X`, `$$$ARGS`).
-    metavariables: Vec<String>,
-}
-
 /// A `$` run is a sigil when it is `$$$`, or when it is followed by an
 /// uppercase letter or `_`; any other `$` is left alone, so character literals
 /// such as `$a` or `$\n` keep their meaning. `$A` is therefore a metavariable,
 /// never the character literal for `A`. Comments, strings and quoted atoms are
 /// copied as written: searched files are not rewritten, so a `$` inside them
 /// must stay a `$` to match.
-fn rewrite_sigils(query: &str) -> RewrittenPattern {
+fn rewrite_sigils(query: &str) -> String {
     let mut pattern = String::with_capacity(query.len());
-    let mut metavariables = Vec::new();
     let mut rest = query;
     while !rest.is_empty() {
         let after_dollars = rest.trim_start_matches('$');
@@ -113,7 +139,6 @@ fn rewrite_sigils(query: &str) -> RewrittenPattern {
                 .unwrap_or(after_dollars.len());
             pattern.extend(iter::repeat_n(EXPANDO_CHAR, dollars));
             pattern.push_str(&after_dollars[..name_len]);
-            metavariables.push(rest[..dollars + name_len].to_owned());
             rest = &after_dollars[name_len..];
             continue;
         }
@@ -128,10 +153,7 @@ fn rewrite_sigils(query: &str) -> RewrittenPattern {
         pattern.push_str(&rest[..len]);
         rest = &rest[len..];
     }
-    RewrittenPattern {
-        pattern,
-        metavariables,
-    }
+    pattern
 }
 
 /// The length of the character of a character literal, after its `$`.
@@ -276,6 +298,29 @@ pub enum AstGrepPatternError {
     MetaVariable(String),
 }
 
+/// Rejects a pattern, given with its sigils rewritten by [`rewrite_sigils`],
+/// that has an invalid metavariable or is not valid Erlang syntax: either
+/// would make it silently match nothing. A rewritten metavariable is an
+/// Erlang variable starting with [`EXPANDO_CHAR`].
+fn check_pattern(rewritten: &str) -> Result<(), AstGrepPatternError> {
+    let root = Erlang.ast_grep(rewritten);
+    let restore_sigils = |text: &str| text.replace(EXPANDO_CHAR, "$");
+    if let Some(invalid) = root.root().dfs().find(|node| {
+        let text = node.text();
+        node.kind() == "var"
+            && text.starts_with(EXPANDO_CHAR)
+            && Erlang.extract_meta_var(&text).is_none()
+    }) {
+        return Err(AstGrepPatternError::MetaVariable(restore_sigils(
+            &invalid.text(),
+        )));
+    }
+    if root.root().get_inner_node().has_error() {
+        return Err(AstGrepPatternError::Syntax(restore_sigils(rewritten)));
+    }
+    Ok(())
+}
+
 /// A compiled ast-grep pattern for Erlang.
 #[derive(Clone)]
 pub struct AstGrepPattern {
@@ -283,7 +328,8 @@ pub struct AstGrepPattern {
     pattern: Pattern,
 }
 
-/// A node matching an [`AstGrepPattern`], with the metavariables it bound.
+/// A node matching an [`AstGrepPattern`] or an [`AstGrepRule`], with the
+/// metavariables it bound.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AstGrepMatch {
     pub range: TextRange,
@@ -303,22 +349,7 @@ pub struct AstGrepBinding {
 
 impl AstGrepPattern {
     pub fn try_new(source: &str) -> Result<Self, AstGrepPatternError> {
-        let rewritten = rewrite_sigils(source);
-        if let Some(invalid) = rewritten.metavariables.into_iter().find(|metavariable| {
-            Erlang
-                .extract_meta_var(&metavariable.replace('$', &EXPANDO_CHAR.to_string()))
-                .is_none()
-        }) {
-            return Err(AstGrepPatternError::MetaVariable(invalid));
-        }
-        if Erlang
-            .ast_grep(&rewritten.pattern)
-            .root()
-            .get_inner_node()
-            .has_error()
-        {
-            return Err(AstGrepPatternError::Syntax(source.to_owned()));
-        }
+        check_pattern(&rewrite_sigils(source))?;
         // ast-grep reports errors with the rewritten pattern: name the
         // pattern as written instead.
         let pattern = Pattern::try_new(source, Erlang).map_err(|err| match err {
@@ -344,11 +375,54 @@ impl AstGrepPattern {
         let root = Erlang.ast_grep(text);
         root.root()
             .find_all(&self.pattern)
-            .map(|m| AstGrepMatch {
-                range: to_text_range(m.range()),
-                bindings: bindings(text, m.get_env()),
+            .map(|m| to_match(text, &m))
+            .collect()
+    }
+}
+
+/// A compiled ast-grep YAML rule for Erlang.
+pub struct AstGrepRule(RuleConfig<Erlang>);
+
+/// A node matching an [`AstGrepRule`], with the rule's message for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstGrepRuleMatch {
+    pub matched: AstGrepMatch,
+    /// The rule's `message`, with metavariables replaced by what they bound.
+    pub message: String,
+}
+
+impl AstGrepRule {
+    /// Every rule of a YAML document; rules are separated by `---`.
+    pub fn from_yaml(yaml: &str) -> Result<Vec<Self>, AstGrepRuleError> {
+        let rules = ast_grep_config::from_yaml_string::<Erlang>(yaml, &GlobalRules::default())?;
+        Ok(rules.into_iter().map(Self).collect())
+    }
+
+    pub fn id(&self) -> &str {
+        &self.0.id
+    }
+
+    pub fn severity(&self) -> &AstGrepSeverity {
+        &self.0.severity
+    }
+
+    /// Every node of `text` that matches, in pre-order.
+    pub fn find_all(&self, text: &str) -> Vec<AstGrepRuleMatch> {
+        let root = Erlang.ast_grep(text);
+        root.root()
+            .find_all(&self.0.matcher)
+            .map(|m| AstGrepRuleMatch {
+                matched: to_match(text, &m),
+                message: self.0.get_message(&m),
             })
             .collect()
+    }
+}
+
+fn to_match(text: &str, m: &NodeMatch<'_, StrDoc<Erlang>>) -> AstGrepMatch {
+    AstGrepMatch {
+        range: to_text_range(m.range()),
+        bindings: bindings(text, m.get_env()),
     }
 }
 
@@ -416,6 +490,17 @@ mod tests {
                     .collect::<String>();
                 format!("{}\n{bindings}", &text[m.range])
             })
+            .collect::<String>();
+        expected.assert_eq(&actual);
+    }
+
+    /// Renders every match of the first rule as its text and message.
+    fn check_rule(yaml: &str, text: &str, expected: Expect) {
+        let rules = AstGrepRule::from_yaml(yaml).expect("rule should compile");
+        let actual = rules[0]
+            .find_all(text)
+            .iter()
+            .map(|m| format!("{}\n  {}\n", &text[m.matched.range], m.message))
             .collect::<String>();
         expected.assert_eq(&actual);
     }
@@ -647,5 +732,134 @@ f(A) ->
             ]
         "#]]
         .assert_debug_eq(&errors);
+    }
+
+    #[test]
+    fn rule_inside() {
+        check_rule(
+            r#"
+id: io-format-in-handle-call
+language: erlang
+severity: warning
+message: io:format in handle_call, format string $FMT
+rule:
+  pattern: io:format($FMT, $$$)
+  inside:
+    kind: function_clause
+    has:
+      field: name
+      regex: ^handle_call$
+    stopBy: end
+"#,
+            r#"
+-module(m).
+handle_call(Req, _From, State) ->
+    io:format("call ~p", [Req]),
+    {reply, ok, State}.
+handle_cast(Req, State) ->
+    io:format("cast ~p", [Req]),
+    {noreply, State}.
+"#,
+            expect![[r#"
+                io:format("call ~p", [Req])
+                  io:format in handle_call, format string "call ~p"
+            "#]],
+        );
+    }
+
+    #[test]
+    fn rule_kind_and_not() {
+        check_rule(
+            r#"
+id: catch-all-clause
+language: erlang
+message: catch clause without an exception class
+rule:
+  kind: catch_clause
+  not:
+    has:
+      kind: try_class
+"#,
+            r#"
+-module(m).
+f() ->
+    try g()
+    catch
+        error:badarg -> badarg;
+        Reason -> Reason
+    end.
+"#,
+            expect![[r#"
+                Reason -> Reason
+                  catch clause without an exception class
+            "#]],
+        );
+    }
+
+    #[test]
+    fn rule_constraints() {
+        check_rule(
+            r#"
+id: deprecated-now
+language: Erlang
+message: $F is deprecated
+rule:
+  pattern: erlang:$F()
+constraints:
+  F:
+    regex: ^(now|get_stacktrace)$
+"#,
+            r#"
+-module(m).
+f() -> {erlang:now(), erlang:monotonic_time(), erlang:get_stacktrace()}.
+"#,
+            expect![[r#"
+                erlang:now()
+                  now is deprecated
+                erlang:get_stacktrace()
+                  get_stacktrace is deprecated
+            "#]],
+        );
+    }
+
+    #[test]
+    fn rule_wrong_language() {
+        let Err(err) = AstGrepRule::from_yaml(
+            r#"
+id: x
+language: elixir
+rule:
+  pattern: foo()
+"#,
+        ) else {
+            panic!("a rule for another language should be rejected");
+        };
+        let chain = std::iter::successors(Some(&err as &dyn std::error::Error), |e| e.source())
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(": ");
+        expect!["Fail to parse yaml as RuleConfig: unsupported language `elixir`, expected `erlang` at line 2 column 1"].assert_eq(&chain);
+    }
+
+    /// A rule pattern with a typo fails to load instead of matching nothing.
+    #[test]
+    fn rule_invalid_pattern() {
+        let errors = ["foo(", "io:format($Fmt)", "f($$$args)"].map(|pattern| {
+            let yaml = format!("id: x\nlanguage: erlang\nrule:\n  pattern: {pattern}\n");
+            let Err(err) = AstGrepRule::from_yaml(&yaml) else {
+                panic!("a rule with an invalid pattern should be rejected: {pattern}");
+            };
+            std::iter::successors(Some(&err as &dyn std::error::Error), |e| e.source())
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(": ")
+        });
+        expect![[r#"
+            [
+                "Fail to parse yaml as Rule.: `rule` is not configured correctly.: Rule contains invalid pattern matcher.: Fails to parse the pattern query: `the pattern is not valid Erlang syntax: `foo(``",
+                "Fail to parse yaml as Rule.: `rule` is not configured correctly.: Rule contains invalid pattern matcher.: Fails to parse the pattern query: ``$Fmt` is not a valid metavariable: after its `$` sigils, a metavariable name has only uppercase letters, digits and `_``",
+                "Fail to parse yaml as Rule.: `rule` is not configured correctly.: Rule contains invalid pattern matcher.: Fails to parse the pattern query: ``$$$args` is not a valid metavariable: after its `$` sigils, a metavariable name has only uppercase letters, digits and `_``",
+            ]
+        "#]].assert_debug_eq(&errors);
     }
 }

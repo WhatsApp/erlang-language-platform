@@ -3127,6 +3127,18 @@ mod tests {
     }
 
     #[test]
+    fn search_ast_grep_rule() {
+        let rule_file = project_path("linter/ast_grep_rules.yml");
+        simple_snapshot(
+            args_vec!["search", "--ast-grep-rule", &rule_file],
+            "linter",
+            resource_file("linter/ast_grep_rule.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
     fn lint_ssr_as_cli_arg_malformed() {
         simple_snapshot_expect_error(
             args_vec!["ssr", "ssr: {_@A, = _@B}.",],

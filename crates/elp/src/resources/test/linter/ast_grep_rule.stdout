@@ -1,0 +1,5 @@
+stdout |   app_a: 2
+stdout |       16:13-16:18::[Information] [ad-hoc:tuple-in-function] {A, B} is built in baz
+stdout |       20:13-20:18::[Information] [ad-hoc:tuple-in-function] {A, B} is built in bat
+stdout |
+stdout | Matches found in 1 modules

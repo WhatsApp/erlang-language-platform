@@ -31,6 +31,7 @@ repository = "https://github.com/WhatsApp/erlang-language-platform"
 [workspace.dependencies]
 always-assert = "0.2.0"
 anyhow = "1.0.104"
+ast-grep-config = "=0.40.1"
 ast-grep-core = "=0.40.1"
 buck-resources = "1"
 byteorder = "1.5"
