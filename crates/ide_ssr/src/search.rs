@@ -66,7 +66,8 @@ impl MatchFinder<'_> {
             &mut |_acc, ctx| {
                 // Reuse cached body if the body_origin hasn't changed
                 let body = match &cached {
-                    Some((origin, body)) if *origin == ctx.body_origin => Arc::clone(body),
+                    // Avoid panicking when expanded clauses do not resolve to a code body.
+            Some((origin, body)) if *origin == ctx.body_origin => Arc::clone(body),
                     _ => {
                         let body = ctx
                             .body_origin
