@@ -88,6 +88,29 @@ f() -> ?ID(?ID(ok))."#,
 }
 
 #[test]
+fn copied_arguments_that_recreate_the_invocation_are_circular() {
+    let (db, _, form) = setup(
+        r#"-define(V(X), X(X) + 1).
+f() -> ?V(?V)."#,
+    );
+    assert!(matches!(
+        form.expanded_form(&db),
+        Err(ExpansionError::CircularExpansion { .. })
+    ));
+}
+
+#[test]
+fn repeated_invocations_can_take_new_arguments_from_the_suffix() {
+    let (db, _, form) = setup(
+        r#"-define(ID(X), X).
+f() -> ?ID(?ID)(?ID)(ok)."#,
+    );
+    let expanded = form.expanded_form(&db).unwrap();
+    assert_eq_expected!(vec!["f", "(", ")", "->", "ok", "."], significant(&expanded));
+    assert_eq_expected!(3, expanded.expansions().count());
+}
+
+#[test]
 fn function_replacement_consumes_following_stream_but_object_replacement_is_isolated() {
     let (db, _, form) = setup(
         r#"-define(APPLY(), ?F).
@@ -165,15 +188,101 @@ f() -> ?F()."#,
 }
 
 #[test]
-fn total_expansion_limit_returns_no_partial_success() {
-    let calls = std::iter::repeat_n("?A", 129).collect::<Vec<_>>().join(",");
+fn expansion_work_budget_returns_no_partial_success() {
+    let definitions: String = (0..20)
+        .map(|n| format!("-define(M{n}, {{?M{next},?M{next}}}).\n", next = n + 1))
+        .collect();
+    let (db, _, form) = setup(&format!("{definitions}-define(M20, ok).\nf() -> ?M0."));
+    assert!(matches!(
+        form.expanded_form(&db),
+        Err(ExpansionError::ExpansionLimit)
+    ));
+}
+
+#[test]
+fn expands_many_mixed_shallow_macro_calls_in_one_form() {
+    let rows = 4096;
+    let calls = std::iter::repeat_n("?LINE,?VALUE,?APPLY()(item),?FUNCTION_NAME", rows)
+        .collect::<Vec<_>>()
+        .join(",");
     let (db, _, form) = setup(&format!(
-        r#"-define(A, ok).
-f() -> {calls}."#
+        "-define(VALUE, ok).\n-define(APPLY(), ?ID).\n-define(ID(X), X).\nf() -> [{calls}]."
+    ));
+    let expanded = form.expanded_form(&db).unwrap();
+    let values: Vec<_> = expanded
+        .tokens()
+        .filter(|token| matches!(token.kind(), SyntaxKind::ATOM | SyntaxKind::INTEGER))
+        .skip(1)
+        .map(ExpandedTokenId::text)
+        .collect();
+    let expected_values: Vec<_> = std::iter::repeat_n(["0", "ok", "item", "f"], rows)
+        .flatten()
+        .collect();
+    assert_eq_expected!(expected_values, values);
+    assert_eq_expected!(rows * 5, expanded.expansions().count());
+}
+
+#[test]
+fn expansion_byte_budget_counts_large_copies() {
+    let literal = "a".repeat(128 * 1024);
+    let calls = std::iter::repeat_n("?A", 129).collect::<Vec<_>>().join(",");
+    let (db, _, form) = setup(&format!("-define(A, \"{literal}\").\nf() -> [{calls}]."));
+    assert!(matches!(
+        form.expanded_form(&db),
+        Err(ExpansionError::ExpansionLimit)
+    ));
+}
+
+#[test]
+fn expansion_work_budget_covers_argument_copies() {
+    let literal = "a".repeat(128 * 1024);
+    let copies = std::iter::repeat_n("X", 129).collect::<Vec<_>>().join(",");
+    let (db, _, form) = setup(&format!(
+        "-define(A(X), [{copies}]).\nf() -> ?A(\"{literal}\")."
     ));
     assert!(matches!(
         form.expanded_form(&db),
         Err(ExpansionError::ExpansionLimit)
+    ));
+}
+
+#[test]
+fn expansion_work_budget_covers_growing_argument_memberships() {
+    let (db, _, form) = setup(
+        r#"-define(A(X, Y), Y(Y, X)).
+-define(B(X, Y), Y(Y, X)).
+f() -> ?A(?A, ?B)."#,
+    );
+    assert!(matches!(
+        form.expanded_form(&db),
+        Err(ExpansionError::ExpansionLimit)
+    ));
+}
+
+#[test]
+fn expansion_work_budget_covers_stringification() {
+    let literal = "a".repeat(128 * 1024);
+    let copies = std::iter::repeat_n("??X", 129)
+        .collect::<Vec<_>>()
+        .join(",");
+    let (db, _, form) = setup(&format!(
+        "-define(S(X), [{copies}]).\nf() -> ?S(\"{literal}\")."
+    ));
+    assert!(matches!(
+        form.expanded_form(&db),
+        Err(ExpansionError::ExpansionLimit)
+    ));
+}
+
+#[test]
+fn expansion_nesting_limit_is_independent_of_work_budget() {
+    let definitions: String = (0..128)
+        .map(|n| format!("-define(M{n}, ?M{}).\n", n + 1))
+        .collect();
+    let (db, _, form) = setup(&format!("{definitions}-define(M128, ok).\nf() -> ?M0."));
+    assert!(matches!(
+        form.expanded_form(&db),
+        Err(ExpansionError::ExpansionDepthLimit)
     ));
 }
 

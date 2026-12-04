@@ -11,6 +11,8 @@
 //! Canonical ordinary-macro expansion over the written-input and context stages.
 //! This is a token stream, not a semantic body or a successful parser outcome.
 
+use std::collections::VecDeque;
+
 use elp_base_db::FileRange;
 #[cfg(test)]
 use elp_base_db::SourceDatabase;
@@ -45,8 +47,10 @@ pub enum ExpansionError {
     MalformedCall,
     #[error("circular expansion of macro {name}")]
     CircularExpansion { name: Name },
-    #[error("the expansion limit was reached")]
+    #[error("the macro expansion exceeded its work budget")]
     ExpansionLimit,
+    #[error("the macro expansion nesting limit was reached")]
+    ExpansionDepthLimit,
     #[error("builtin {name} requires its contextual expansion capability")]
     UnsupportedBuiltin { name: Name },
     #[error("function builtin requires a complete expanded first function head")]
@@ -90,7 +94,7 @@ enum Origin {
     Stringified {
         expansion: ExpansionIndex,
         argument: usize,
-        segments: Vec<PhysicalSource>,
+        segments: Arc<[PhysicalSource]>,
     },
     Flag(ExpansionIndex),
     Configured(ExpansionIndex),
@@ -654,6 +658,13 @@ pub(super) fn expand_condition(
     parse_expanded_condition(&text).ok_or(ExpansionError::ExpandedSyntax)
 }
 
+// Estimate token handling, text growth, and provenance in a single per-form budget.
+const MAX_EXPANSION_WORK: usize = 16 * 1024 * 1024;
+const TOKEN_WORK: usize = 32;
+// Normalizing and escaping a token can make its spelling longer.
+const STRINGIFICATION_TEXT_WORK: usize = 4;
+const MAX_EXPANSION_DEPTH: usize = 128;
+
 struct Engine<'input> {
     db: &'input dyn DefDatabase,
     definitions: DefinitionScope<'input>,
@@ -661,6 +672,7 @@ struct Engine<'input> {
     root: InFile<FormId<ast::Form>>,
     selected_inputs: FxHashMap<InFile<FormId<ast::Form>>, Arc<MacroInputData>>,
     expansions: Vec<Expansion>,
+    remaining_work: usize,
     memberships: Vec<Arc<[(ExpansionIndex, usize)]>>,
     membership_ids: FxHashMap<Arc<[(ExpansionIndex, usize)]>, MembershipId>,
 }
@@ -679,6 +691,7 @@ impl<'input> Engine<'input> {
             root,
             selected_inputs: FxHashMap::default(),
             expansions: Vec::new(),
+            remaining_work: MAX_EXPANSION_WORK,
             memberships: vec![Arc::from([])],
             membership_ids: FxHashMap::default(),
         }
@@ -704,15 +717,23 @@ impl<'input> Engine<'input> {
     fn extend_membership(
         &mut self,
         id: MembershipId,
-        bindings: impl IntoIterator<Item = (ExpansionIndex, usize)>,
-    ) -> MembershipId {
-        let mut members = self.memberships[id.0 as usize].to_vec();
-        members.extend(bindings);
+        bindings: &[(ExpansionIndex, usize)],
+    ) -> Result<MembershipId, ExpansionError> {
+        if bindings.is_empty() {
+            return Ok(id);
+        }
+        let previous = self.memberships[id.0 as usize].clone();
+        let len = previous.len().saturating_add(bindings.len());
+        self.charge_membership_work(len)?;
+        let mut members = Vec::with_capacity(len);
+        members.extend_from_slice(&previous);
+        members.extend_from_slice(bindings);
+        Ok(self.intern_membership(members))
+    }
+
+    fn intern_membership(&mut self, mut members: Vec<(ExpansionIndex, usize)>) -> MembershipId {
         members.sort_unstable();
         members.dedup();
-        if members.is_empty() {
-            return MembershipId::default();
-        }
         if let Some(id) = self.membership_ids.get(members.as_slice()) {
             return *id;
         }
@@ -725,6 +746,41 @@ impl<'input> Engine<'input> {
         id
     }
 
+    fn begin_expansion(
+        &mut self,
+        mut ancestor: Option<ExpansionIndex>,
+        key: MacroName,
+    ) -> Result<(), ExpansionError> {
+        let mut depth = 0;
+        // Only replacement ancestry participates: unsubstituted argument
+        // tokens retain their previous recursion parent.
+        while let Some(index) = ancestor {
+            let expansion = &self.expansions[index.0];
+            if expansion.key == key {
+                return Err(ExpansionError::CircularExpansion { name: *key.name() });
+            }
+            depth += 1;
+            ancestor = expansion.recursion_parent;
+        }
+        if depth >= MAX_EXPANSION_DEPTH {
+            return Err(ExpansionError::ExpansionDepthLimit);
+        }
+        self.charge_work(1, size_of::<Expansion>())
+    }
+
+    fn charge_work(&mut self, tokens: usize, bytes: usize) -> Result<(), ExpansionError> {
+        let work = tokens.saturating_mul(TOKEN_WORK).saturating_add(bytes);
+        self.remaining_work = self
+            .remaining_work
+            .checked_sub(work)
+            .ok_or(ExpansionError::ExpansionLimit)?;
+        Ok(())
+    }
+
+    fn charge_membership_work(&mut self, len: usize) -> Result<(), ExpansionError> {
+        self.charge_work(0, len.saturating_mul(size_of::<(ExpansionIndex, usize)>()))
+    }
+
     fn expand_form(&mut self) -> Result<Vec<TokenData>, ExpansionError> {
         let direct = self.direct_tokens(&self.input.tokens);
         let expanded = self.expand(direct, false)?;
@@ -734,16 +790,34 @@ impl<'input> Engine<'input> {
 
     fn expand(
         &mut self,
-        mut tokens: Vec<TokenData>,
+        tokens: Vec<TokenData>,
         isolated: bool,
     ) -> Result<Vec<TokenData>, ExpansionError> {
-        let mut scan = 0;
-        while let Some((question, name_index)) = tokens
+        if !tokens
             .iter()
-            .enumerate()
-            .skip(scan)
-            .find_map(|(i, _)| macro_name_index(&tokens, i).map(|name| (i, name)))
+            .any(|token| token.kind == SyntaxKind::ANON_QMARK)
         {
+            return Ok(tokens);
+        }
+        let mut pending = VecDeque::from(tokens);
+        let mut expanded = Vec::new();
+        let mut after_question = false;
+        while !pending.is_empty() {
+            let call = if !after_question && pending[0].kind == SyntaxKind::ANON_QMARK {
+                let tokens = pending.make_contiguous();
+                macro_name_index(tokens, 0).map(|name_index| (tokens, name_index))
+            } else {
+                None
+            };
+            let Some((tokens, name_index)) = call else {
+                let token = pending.pop_front().expect("pending has a front token");
+                if !token.kind.is_trivia() {
+                    after_question = token.kind == SyntaxKind::ANON_QMARK;
+                }
+                expanded.push(token);
+                continue;
+            };
+            let question = &tokens[0];
             self.db.unwind_if_revision_cancelled();
             let name = Name::resolve(tokens[name_index].text());
             // Keep this dispatch in sync with expand_macros/2 in
@@ -752,42 +826,38 @@ impl<'input> Engine<'input> {
             // `atom` tokens for quoted names, so those use the macro dictionary.
             // See scan_variable/5 and scan_qatom/5 in erlang_service/src/elp_scan.erl.
             if function::kind(&tokens[name_index]).is_some() {
-                scan = name_index + 1;
+                expanded.extend(pending.drain(..name_index + 1));
                 continue;
             }
             if name == *known::LINE && tokens[name_index].kind == SyntaxKind::VAR {
-                if self.expansions.len() >= 128 {
-                    return Err(ExpansionError::ExpansionLimit);
-                }
-                let (source, arguments) = self.call_source(&tokens, question, None)?;
+                self.begin_expansion(question.recursion_parent, BuiltInMacro::LINE.name())?;
+                let (source, arguments) = self.call_source(tokens, 0, None)?;
                 let expansion = ExpansionIndex(self.expansions.len());
                 self.expansions.push(Expansion {
                     key: BuiltInMacro::LINE.name(),
                     source,
                     arguments,
-                    parent: tokens[question].origin.expansion(),
-                    recursion_parent: tokens[question].recursion_parent,
+                    parent: question.origin.expansion(),
+                    recursion_parent: question.recursion_parent,
                 });
-                tokens.splice(
-                    question..name_index + 1,
-                    [TokenData {
-                        kind: SyntaxKind::INTEGER,
-                        // The Erlang service's `elp_scan:line/1` returns zero.
-                        text: SmolStr::new_static("0"),
-                        source: None,
-                        origin: Origin::BuiltIn {
-                            expansion,
-                            kind: BuiltInMacroKind::Fixed(BuiltInMacro::LINE),
-                        },
-                        recursion_parent: Some(expansion),
-                        membership: tokens[question].membership,
-                    }],
-                );
+                expanded.push(TokenData {
+                    kind: SyntaxKind::INTEGER,
+                    // The Erlang service's `elp_scan:line/1` returns zero.
+                    text: SmolStr::new_static("0"),
+                    source: None,
+                    origin: Origin::BuiltIn {
+                        expansion,
+                        kind: BuiltInMacroKind::Fixed(BuiltInMacro::LINE),
+                    },
+                    recursion_parent: Some(expansion),
+                    membership: question.membership,
+                });
+                drop(pending.drain(..name_index + 1));
                 continue;
             }
-            let arguments = next_non_trivia_index(&tokens, name_index)
+            let arguments = next_non_trivia_index(tokens, name_index)
                 .filter(|&i| tokens[i].kind == SyntaxKind::ANON_LPAREN)
-                .map(|opening| scan_macro_arguments(&tokens, opening, tokens.len()));
+                .map(|opening| scan_macro_arguments(tokens, opening, tokens.len()));
             if arguments
                 .as_ref()
                 .is_some_and(|args| args.closing_index.is_none())
@@ -800,8 +870,8 @@ impl<'input> Engine<'input> {
             let written = MacroName::new(name, arity);
             let (value, consumes) = match resolve_definition(self.definitions, written) {
                 Err(MacroContextError::Unresolved { .. }) if is_source_predefined(name) => {
-                    let (mut source, _) = self.call_source(&tokens, question, None)?;
-                    let mut parent = tokens[question].origin.expansion();
+                    let (mut source, _) = self.call_source(tokens, 0, None)?;
+                    let mut parent = question.origin.expansion();
                     while source.form != self.root
                         && let Some(index) = parent
                     {
@@ -821,28 +891,8 @@ impl<'input> Engine<'input> {
             } else {
                 written.with_arity(None)
             };
-            let recursion_parent = tokens[question].recursion_parent;
-            let mut ancestor = recursion_parent;
-            while let Some(index) = ancestor {
-                let expansion = &self.expansions[index.0];
-                if expansion.key == key {
-                    return Err(ExpansionError::CircularExpansion { name: *key.name() });
-                }
-                ancestor = expansion.recursion_parent;
-            }
-            if self.expansions.len() >= 128 {
-                return Err(ExpansionError::ExpansionLimit);
-            }
-            let (source, written_arguments) =
-                self.call_source(&tokens, question, arguments.as_ref().filter(|_| consumes))?;
-            let expansion = ExpansionIndex(self.expansions.len());
-            self.expansions.push(Expansion {
-                key,
-                source,
-                arguments: written_arguments,
-                parent: tokens[question].origin.expansion(),
-                recursion_parent,
-            });
+            let recursion_parent = question.recursion_parent;
+
             let end = if consumes {
                 arguments
                     .as_ref()
@@ -851,6 +901,23 @@ impl<'input> Engine<'input> {
             } else {
                 name_index + 1
             };
+            self.begin_expansion(recursion_parent, key)?;
+            let arguments = arguments.as_ref().filter(|_| consumes);
+            let argument_count = arguments.map_or(0, |args| args.argument_ranges.len());
+            self.charge_work(
+                0,
+                argument_count.saturating_mul(size_of::<Option<PhysicalSource>>()),
+            )?;
+            let (source, written_arguments) = self.call_source(tokens, 0, arguments)?;
+            let expansion = ExpansionIndex(self.expansions.len());
+            self.expansions.push(Expansion {
+                key,
+                source,
+                arguments: written_arguments,
+                parent: question.origin.expansion(),
+                recursion_parent,
+            });
+            let written_replacement = matches!(&value, DefinitionValue::Written(_));
             let mut replacement = match value {
                 DefinitionValue::Flag => vec![TokenData {
                     kind: SyntaxKind::ATOM,
@@ -897,48 +964,51 @@ impl<'input> Engine<'input> {
                         .as_ref()
                         .expect("selected input is a definition");
                     let arguments: Vec<_> = arguments
-                        .as_ref()
                         .map(|args| {
                             args.argument_ranges
                                 .iter()
-                                .map(|range| tokens[range.clone()].to_vec())
+                                .map(|range| &tokens[range.clone()])
                                 .collect()
                         })
                         .unwrap_or_default();
                     self.replacement(&input, definition, form, expansion, &arguments)?
                 }
             };
-            let inherited = self.memberships[tokens[question].membership.0 as usize].clone();
-            for token in &mut replacement {
-                token.membership =
-                    self.extend_membership(token.membership, inherited.iter().copied());
+            if !written_replacement {
+                self.charge_work(0, replacement.iter().map(|token| token.text.len()).sum())?;
             }
-            let replacement = if !consumes && !isolated {
-                self.expand(replacement, true)?
+            // Compare before restoring the suffix, which may supply a new set of arguments.
+            if consumes && starts_with_invocation(&replacement, &tokens[..end]) {
+                return Err(ExpansionError::CircularExpansion { name });
+            }
+            let inherited = self.memberships[question.membership.0 as usize].clone();
+            for token in &mut replacement {
+                token.membership = self.extend_membership(token.membership, &inherited)?;
+            }
+            drop(pending.drain(..end));
+            if !consumes && !isolated {
+                // Object macros at form scope expand without seeing the written suffix.
+                expanded.extend(self.expand(replacement, true)?);
             } else {
-                replacement
-            };
-            let replacement_end = question + replacement.len();
-            tokens.splice(question..end, replacement);
-            scan = if !consumes && !isolated {
-                replacement_end
-            } else {
-                question
-            };
+                // A replacement can introduce a macro call that takes arguments from the suffix.
+                for token in replacement.into_iter().rev() {
+                    pending.push_front(token);
+                }
+            }
         }
-        if tokens.iter().enumerate().any(|(index, token)| {
+        if expanded.iter().enumerate().any(|(index, token)| {
             token.kind == SyntaxKind::ANON_QMARK
-                && !macro_name_index(&tokens, index)
-                    .is_some_and(|name| function::kind(&tokens[name]).is_some())
+                && !macro_name_index(&expanded, index)
+                    .is_some_and(|name| function::kind(&expanded[name]).is_some())
         }) {
             return Err(ExpansionError::UnsupportedStringification);
         }
-        Ok(tokens)
+        Ok(expanded)
     }
 
     fn expand_function_context(
         &mut self,
-        mut tokens: Vec<TokenData>,
+        tokens: Vec<TokenData>,
     ) -> Result<Vec<TokenData>, ExpansionError> {
         if !tokens.iter().enumerate().any(|(index, _)| {
             macro_name_index(&tokens, index)
@@ -948,17 +1018,21 @@ impl<'input> Engine<'input> {
         }
         let context =
             function::first_head(&tokens).ok_or(ExpansionError::UnavailableFunctionContext)?;
-        while let Some((question, name_index, kind)) =
-            tokens.iter().enumerate().find_map(|(index, _)| {
-                let name = macro_name_index(&tokens, index)?;
-                function::kind(&tokens[name]).map(|kind| (index, name, kind))
-            })
-        {
+        let mut pending = tokens.into_iter();
+        let mut expanded = Vec::new();
+        loop {
+            let tokens = pending.as_slice();
+            let Some((question, name_index, kind)) =
+                tokens.iter().enumerate().find_map(|(index, _)| {
+                    let name = macro_name_index(tokens, index)?;
+                    function::kind(&tokens[name]).map(|kind| (index, name, kind))
+                })
+            else {
+                break;
+            };
             self.db.unwind_if_revision_cancelled();
-            if self.expansions.len() >= 128 {
-                return Err(ExpansionError::ExpansionLimit);
-            }
-            let (source, arguments) = self.call_source(&tokens, question, None)?;
+            self.begin_expansion(tokens[question].recursion_parent, kind.name())?;
+            let (source, arguments) = self.call_source(tokens, question, None)?;
             let expansion = ExpansionIndex(self.expansions.len());
             self.expansions.push(Expansion {
                 key: kind.name(),
@@ -982,22 +1056,24 @@ impl<'input> Engine<'input> {
                     unreachable!("function pass selects only function builtins")
                 }
             };
-            tokens.splice(
-                question..name_index + 1,
-                [TokenData {
-                    kind: token_kind,
-                    text: SmolStr::new(text),
-                    source: None,
-                    origin: Origin::BuiltIn {
-                        expansion,
-                        kind: BuiltInMacroKind::Fixed(kind),
-                    },
-                    recursion_parent: Some(expansion),
-                    membership: tokens[question].membership,
-                }],
-            );
+            self.charge_work(0, text.len())?;
+            let membership = tokens[question].membership;
+            expanded.extend(pending.by_ref().take(question));
+            drop(pending.nth(name_index - question));
+            expanded.push(TokenData {
+                kind: token_kind,
+                text: SmolStr::new(text),
+                source: None,
+                origin: Origin::BuiltIn {
+                    expansion,
+                    kind: BuiltInMacroKind::Fixed(kind),
+                },
+                recursion_parent: Some(expansion),
+                membership,
+            });
         }
-        Ok(tokens)
+        expanded.extend(pending);
+        Ok(expanded)
     }
 
     fn call_source(
@@ -1017,10 +1093,14 @@ impl<'input> Engine<'input> {
                 .map(Arc::as_ref)
                 .ok_or(ExpansionError::MalformedCall)?
         };
+        let start = source.range.start();
+        let index = input
+            .calls
+            .partition_point(|call| call.range.start() < start);
         let call = input
             .calls
-            .iter()
-            .find(|call| call.range.start() == source.range.start())
+            .get(index)
+            .filter(|call| call.range.start() == start)
             .ok_or(ExpansionError::MalformedCall)?;
         let source = PhysicalSource {
             form: source.form,
@@ -1075,9 +1155,13 @@ impl<'input> Engine<'input> {
         definition: &DefinitionData,
         form: InFile<FormId<ast::Form>>,
         expansion: ExpansionIndex,
-        arguments: &[Vec<TokenData>],
+        arguments: &[&[TokenData]],
     ) -> Result<Vec<TokenData>, ExpansionError> {
         let replacement = &input.tokens[definition.replacement.tokens.clone()];
+        self.charge_work(
+            replacement.len(),
+            usize::from(definition.replacement.range.len()),
+        )?;
         let mut emitted = Vec::new();
         let mut index = 0;
         while index < replacement.len() {
@@ -1097,31 +1181,43 @@ impl<'input> Engine<'input> {
                         .position(|parameter| parameter == replacement[operand].text())
                 });
                 if let Some(argument) = parameter {
-                    let tokens = arguments
+                    let &tokens = arguments
                         .get(argument)
                         .ok_or(ExpansionError::MalformedCall)?;
-                    let bindings: Vec<_> = tokens
-                        .iter()
-                        .flat_map(|token| {
-                            self.memberships[token.membership.0 as usize]
-                                .iter()
-                                .copied()
-                        })
-                        .chain(std::iter::once((expansion, argument)))
-                        .collect();
-                    let membership = self.extend_membership(MembershipId::default(), bindings);
+                    self.charge_work(
+                        tokens.len(),
+                        token_text_bytes(tokens).saturating_mul(STRINGIFICATION_TEXT_WORK),
+                    )?;
+                    let mut binding_count = 1_usize;
+                    let mut segment_count = 0_usize;
+                    for token in tokens {
+                        binding_count = binding_count
+                            .saturating_add(self.memberships[token.membership.0 as usize].len());
+                        if !token.kind.is_trivia() {
+                            segment_count = segment_count.saturating_add(token.sources().len());
+                        }
+                    }
+                    self.charge_membership_work(binding_count)?;
+                    self.charge_work(0, segment_count.saturating_mul(size_of::<PhysicalSource>()))?;
+                    let text = stringification::stringify(tokens);
+                    let mut bindings = Vec::with_capacity(binding_count);
+                    let mut segments = Vec::with_capacity(segment_count);
+                    for token in tokens {
+                        bindings.extend_from_slice(&self.memberships[token.membership.0 as usize]);
+                        if !token.kind.is_trivia() {
+                            segments.extend_from_slice(token.sources());
+                        }
+                    }
+                    bindings.push((expansion, argument));
+                    let membership = self.intern_membership(bindings);
                     emitted.push(TokenData {
                         kind: SyntaxKind::STRING,
-                        text: SmolStr::new(stringification::stringify(tokens)),
+                        text: SmolStr::new(text),
                         source: None,
                         origin: Origin::Stringified {
                             expansion,
                             argument,
-                            segments: tokens
-                                .iter()
-                                .filter(|token| !token.kind.is_trivia())
-                                .flat_map(|token| token.sources().iter().copied())
-                                .collect(),
+                            segments: segments.into(),
                         },
                         recursion_parent: Some(expansion),
                         membership,
@@ -1153,13 +1249,16 @@ impl<'input> Engine<'input> {
                 })
                 .flatten();
             if let Some(parameter) = parameter {
-                let argument = arguments
-                    .get(parameter)
-                    .ok_or(ExpansionError::MalformedCall)?;
-                for token in trim_argument(argument) {
+                let argument = trim_argument(
+                    arguments
+                        .get(parameter)
+                        .ok_or(ExpansionError::MalformedCall)?,
+                );
+                self.charge_work(argument.len(), token_text_bytes(argument))?;
+                for token in argument {
                     let mut token = token.clone();
                     token.membership =
-                        self.extend_membership(token.membership, [(expansion, parameter)]);
+                        self.extend_membership(token.membership, &[(expansion, parameter)])?;
                     if token.source.is_some() {
                         token.origin = Origin::Argument {
                             expansion,
@@ -1185,6 +1284,24 @@ impl<'input> Engine<'input> {
         }
         Ok(emitted)
     }
+}
+
+fn starts_with_invocation(replacement: &[TokenData], invocation: &[TokenData]) -> bool {
+    replacement
+        .iter()
+        .skip_while(|token| token.kind.is_trivia())
+        .zip(invocation.iter())
+        .take_while(|(replacement, call)| {
+            replacement.kind == call.kind && replacement.text == call.text
+        })
+        .count()
+        == invocation.len()
+}
+
+fn token_text_bytes(tokens: &[TokenData]) -> usize {
+    tokens.iter().fold(0_usize, |bytes, token| {
+        bytes.saturating_add(token.text().len())
+    })
 }
 
 fn scanned_argument_source(tokens: &[TokenData], range: Range<usize>) -> Option<PhysicalSource> {

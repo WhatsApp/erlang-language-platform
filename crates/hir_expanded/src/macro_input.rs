@@ -77,6 +77,7 @@ pub(crate) struct MacroInputData {
     /// Identifies the defined macro by `DefineId` in the owning paired `FormList`;
     /// otherwise `None`.
     definition: Option<DefinitionData>,
+    /// Calls in source order, indexed by the offset of their question mark.
     calls: Vec<CallData>,
 }
 

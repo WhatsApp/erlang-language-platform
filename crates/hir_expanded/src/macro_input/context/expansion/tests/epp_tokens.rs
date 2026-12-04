@@ -154,6 +154,23 @@ fn compare_last_form(fixture: &str) -> Vec<Vec<EppToken>> {
 }
 
 #[test]
+fn live_epp_accepts_hundreds_of_shallow_expansions() {
+    let calls = std::iter::repeat_n("?VALUE", 512)
+        .collect::<Vec<_>>()
+        .join(",");
+    let native = compare_last_form(&format!(
+        "//- /app/src/main.erl\n-module(main).\n-define(VALUE, expanded_value).\nf() -> [{calls}]."
+    ));
+    assert_eq_expected!(
+        512,
+        native[0]
+            .iter()
+            .filter(|token| { token.symbol == Some(EppTokenSymbol::Atom("expanded_value".into())) })
+            .count()
+    );
+}
+
+#[test]
 fn live_epp_matches_nested_overloads_stringification_and_token_boundaries() {
     let native = compare_last_form(
         r#"
