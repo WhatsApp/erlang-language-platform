@@ -3453,7 +3453,7 @@ impl<'a> Ctx<'a> {
                     .module_attribute()
                     .map(|attr| Literal::String(StringVariant::Normal(attr.name.to_string())))
             }
-            BuiltInMacro::MACHINE => Some(Literal::Atom(Atom::new(&known::ELP))),
+            BuiltInMacro::MACHINE => Some(Literal::Atom(Atom::new(&known::BEAM))),
             BuiltInMacro::OTP_RELEASE => {
                 Some(Literal::Integer(BuiltInMacro::legacy_otp_release().into()))
             }

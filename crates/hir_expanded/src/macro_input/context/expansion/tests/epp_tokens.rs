@@ -245,6 +245,11 @@ fn live_epp_matches_standalone_header_module_conditions() {
 }
 
 #[test]
+fn live_epp_matches_default_machine() {
+    compare_last_form("//- /app/src/main.erl\n-module(main).\nf() -> ?MACHINE.\n");
+}
+
+#[test]
 fn live_epp_matches_line_and_explicit_predefinition_overrides() {
     for source in [
         "f() -> {?'LINE',?LINE}.",

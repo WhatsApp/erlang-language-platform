@@ -409,7 +409,7 @@ fn initial_macro_values(
         (
             BuiltInMacro::MACHINE.name(),
             BuiltInMacroKind::Fixed(BuiltInMacro::MACHINE),
-            BuiltInMacroValue::Atom(*hir::known::ELP),
+            BuiltInMacroValue::Atom(*hir::known::BEAM),
         ),
         (
             MacroName::new(*hir::known::BEAM, None),

@@ -4971,10 +4971,10 @@ fn expand_built_in_machine() {
 foo(?MACHINE) -> ?MACHINE.
 "#,
         expect![[r#"
-            -type foo() :: 'ELP'.
+            -type foo() :: 'BEAM'.
 
-            foo('ELP') ->
-                'ELP'.
+            foo('BEAM') ->
+                'BEAM'.
         "#]],
     );
 }

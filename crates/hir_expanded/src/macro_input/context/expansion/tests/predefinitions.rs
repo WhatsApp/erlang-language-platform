@@ -21,7 +21,7 @@ fn predefinitions_emit_legacy_values_in_generated_non_editable_tokens() {
     assert_eq_expected!(3, values.len());
     let expected_otp_release = BuiltInMacro::legacy_otp_release().to_string();
     assert_eq_expected!(expected_otp_release, values[0].text());
-    assert_eq_expected!("'ELP'", values[1].text());
+    assert_eq_expected!("'BEAM'", values[1].text());
     assert_eq_expected!("1", values[2].text());
     let projection = expanded.projection();
     for token in values {
@@ -119,7 +119,7 @@ fn predefinitions_preserve_object_like_suffixes() {
     let (db, file, form) = setup("f() -> ?MACHINE().");
     let expanded = form.expanded_form(&db).unwrap();
     assert_eq_expected!(
-        vec!["f", "(", ")", "->", "'ELP'", "(", ")", "."],
+        vec!["f", "(", ")", "->", "'BEAM'", "(", ")", "."],
         significant(&expanded)
     );
     let builtin = expanded
