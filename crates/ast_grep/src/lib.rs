@@ -27,8 +27,13 @@
 //! which combine patterns with node kinds, regular expressions and relations
 //! such as `inside` or `has`. Their `language` must be `erlang`, and their
 //! patterns are checked like any other pattern.
+//!
+//! A pattern given a rewrite template, or a rule with a `fix`, also reports
+//! the replacement of each match: metavariables in the template stand for
+//! what they matched (`maps:find($K, $M)`).
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::iter;
 
 use ast_grep_config::GlobalRules;
@@ -36,6 +41,7 @@ use ast_grep_config::RuleConfig;
 pub use ast_grep_config::RuleConfigError as AstGrepRuleError;
 pub use ast_grep_config::Severity as AstGrepSeverity;
 use ast_grep_core::Language;
+use ast_grep_core::Matcher;
 use ast_grep_core::Node;
 use ast_grep_core::NodeMatch;
 use ast_grep_core::Pattern;
@@ -43,6 +49,7 @@ use ast_grep_core::PatternError;
 use ast_grep_core::matcher::PatternBuilder;
 use ast_grep_core::meta_var::MetaVarEnv;
 use ast_grep_core::meta_var::MetaVariable;
+use ast_grep_core::replacer::Replacer;
 use ast_grep_core::tree_sitter::LanguageExt;
 use ast_grep_core::tree_sitter::StrDoc;
 use ast_grep_core::tree_sitter::TSLanguage;
@@ -296,6 +303,10 @@ pub enum AstGrepPatternError {
         "`{0}` is not a valid metavariable: after its `$` sigils, a metavariable name has only uppercase letters, digits and `_`"
     )]
     MetaVariable(String),
+    #[error("the rewrite uses `${0}`, which the pattern does not bind")]
+    UndefinedRewriteVariable(String),
+    #[error("the rewrite uses `{used}`, but the pattern binds `{bound}`")]
+    RewriteVariableKind { used: String, bound: String },
 }
 
 /// Rejects a pattern, given with its sigils rewritten by [`rewrite_sigils`],
@@ -326,6 +337,7 @@ fn check_pattern(rewritten: &str) -> Result<(), AstGrepPatternError> {
 pub struct AstGrepPattern {
     source: String,
     pattern: Pattern,
+    rewrite: Option<String>,
 }
 
 /// A node matching an [`AstGrepPattern`] or an [`AstGrepRule`], with the
@@ -335,6 +347,15 @@ pub struct AstGrepMatch {
     pub range: TextRange,
     /// Sorted by name, then by position.
     pub bindings: Vec<AstGrepBinding>,
+    pub rewrite: Option<AstGrepRewrite>,
+}
+
+/// What a match is rewritten to, and the range it replaces: the match itself,
+/// unless a rule's `fix` expands it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstGrepRewrite {
+    pub range: TextRange,
+    pub replacement: String,
 }
 
 /// The text a metavariable bound to. A `$$$NAME` sequence binds the text
@@ -361,6 +382,32 @@ impl AstGrepPattern {
         Ok(Self {
             source: source.to_owned(),
             pattern,
+            rewrite: None,
+        })
+    }
+
+    /// Rewrites each match with `template`, in which metavariables stand for
+    /// what they matched. Every metavariable of `template` must be bound by
+    /// the pattern, and as the same kind: an unbound one, or a `$NAME` for a
+    /// `$$$NAME` sequence (or the reverse), would be replaced by nothing.
+    pub fn try_with_rewrite(self, template: &str) -> Result<Self, AstGrepPatternError> {
+        let bound = pattern_captures(&self.source);
+        if let Some(used) = template_captures(template)
+            .into_iter()
+            .filter(|used| !bound.contains(used))
+            .min()
+        {
+            return Err(match bound.iter().find(|b| b.name == used.name) {
+                Some(other_kind) => AstGrepPatternError::RewriteVariableKind {
+                    used: used.written(),
+                    bound: other_kind.written(),
+                },
+                None => AstGrepPatternError::UndefinedRewriteVariable(used.name),
+            });
+        }
+        Ok(Self {
+            rewrite: Some(template.to_owned()),
+            ..self
         })
     }
 
@@ -375,9 +422,78 @@ impl AstGrepPattern {
         let root = Erlang.ast_grep(text);
         root.root()
             .find_all(&self.pattern)
-            .map(|m| to_match(text, &m))
+            .map(|m| {
+                let rewrite = self
+                    .rewrite
+                    .as_deref()
+                    .map(|template| rewrite(&m, &self.pattern, template));
+                to_match(text, &m, rewrite)
+            })
             .collect()
     }
+}
+
+/// A capturing metavariable: `$NAME` binds a single node, `$$$NAME` a
+/// sequence. ast-grep looks a template's metavariable up among the bindings
+/// of its own kind only.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Capture {
+    name: String,
+    sequence: bool,
+}
+
+impl Capture {
+    fn written(&self) -> String {
+        let sigils = if self.sequence { "$$$" } else { "$" };
+        format!("{sigils}{}", self.name)
+    }
+}
+
+/// The metavariables a pattern binds.
+fn pattern_captures(source: &str) -> BTreeSet<Capture> {
+    let root = Erlang.ast_grep(rewrite_sigils(source));
+    root.root()
+        .dfs()
+        .filter(|node| node.kind() == "var")
+        .filter_map(|node| match Erlang.extract_meta_var(&node.text())? {
+            MetaVariable::Capture(name, _) => Some(Capture {
+                name,
+                sequence: false,
+            }),
+            MetaVariable::MultiCapture(name) => Some(Capture {
+                name,
+                sequence: true,
+            }),
+            MetaVariable::Dropped(_) | MetaVariable::Multiple => None,
+        })
+        .collect()
+}
+
+/// The metavariables a rewrite template uses, read as ast-grep reads them:
+/// a run of `$` (three make a sequence, the rest of a longer run is text)
+/// followed by a name of uppercase letters, digits and `_`.
+fn template_captures(template: &str) -> Vec<Capture> {
+    let mut captures = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('$') {
+        let from_sigil = &rest[start..];
+        let dollars = from_sigil.len() - from_sigil.trim_start_matches('$').len();
+        let sigils = dollars.min(3);
+        let after_sigils = &from_sigil[sigils..];
+        let name_len = after_sigils
+            .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+            .unwrap_or(after_sigils.len());
+        if name_len == 0 {
+            rest = &from_sigil[1..];
+            continue;
+        }
+        captures.push(Capture {
+            name: after_sigils[..name_len].to_owned(),
+            sequence: sigils == 3,
+        });
+        rest = &after_sigils[name_len..];
+    }
+    captures
 }
 
 /// A compiled ast-grep YAML rule for Erlang.
@@ -406,23 +522,51 @@ impl AstGrepRule {
         &self.0.severity
     }
 
-    /// Every node of `text` that matches, in pre-order.
+    /// Whether the rule has a `fix` to rewrite its matches with.
+    pub fn has_fix(&self) -> bool {
+        !self.0.matcher.fixer.is_empty()
+    }
+
+    /// Every node of `text` that matches, in pre-order. With several fixes,
+    /// the rule's first one rewrites.
     pub fn find_all(&self, text: &str) -> Vec<AstGrepRuleMatch> {
         let root = Erlang.ast_grep(text);
+        let matcher = &self.0.matcher;
         root.root()
-            .find_all(&self.0.matcher)
-            .map(|m| AstGrepRuleMatch {
-                matched: to_match(text, &m),
-                message: self.0.get_message(&m),
+            .find_all(matcher)
+            .map(|m| {
+                let rewrite = matcher.fixer.first().map(|fix| rewrite(&m, matcher, fix));
+                AstGrepRuleMatch {
+                    matched: to_match(text, &m, rewrite),
+                    message: self.0.get_message(&m),
+                }
             })
             .collect()
     }
 }
 
-fn to_match(text: &str, m: &NodeMatch<'_, StrDoc<Erlang>>) -> AstGrepMatch {
+fn to_match(
+    text: &str,
+    m: &NodeMatch<'_, StrDoc<Erlang>>,
+    rewrite: Option<AstGrepRewrite>,
+) -> AstGrepMatch {
     AstGrepMatch {
         range: to_text_range(m.range()),
         bindings: bindings(text, m.get_env()),
+        rewrite,
+    }
+}
+
+fn rewrite(
+    m: &NodeMatch<'_, StrDoc<Erlang>>,
+    matcher: impl Matcher,
+    replacer: &(impl Replacer<StrDoc<Erlang>> + ?Sized),
+) -> AstGrepRewrite {
+    let range = replacer.get_replaced_range(m, matcher);
+    let replacement = replacer.generate_replacement(m);
+    AstGrepRewrite {
+        range: to_text_range(range),
+        replacement: String::from_utf8_lossy(&replacement).into_owned(),
     }
 }
 
@@ -501,6 +645,23 @@ mod tests {
             .find_all(text)
             .iter()
             .map(|m| format!("{}\n  {}\n", &text[m.matched.range], m.message))
+            .collect::<String>();
+        expected.assert_eq(&actual);
+    }
+
+    /// Renders every match as its text and what it is rewritten to.
+    fn check_rewrite(pattern: &str, template: &str, text: &str, expected: Expect) {
+        let pattern = AstGrepPattern::try_new(pattern)
+            .expect("pattern should compile")
+            .try_with_rewrite(template)
+            .expect("rewrite should only use bound metavariables");
+        let actual = pattern
+            .find_all(text)
+            .iter()
+            .map(|m| {
+                let rewrite = m.rewrite.as_ref().expect("match should have a rewrite");
+                format!("{}\n  => {}\n", &text[rewrite.range], rewrite.replacement)
+            })
             .collect::<String>();
         expected.assert_eq(&actual);
     }
@@ -861,5 +1022,120 @@ rule:
                 "Fail to parse yaml as Rule.: `rule` is not configured correctly.: Rule contains invalid pattern matcher.: Fails to parse the pattern query: ``$$$args` is not a valid metavariable: after its `$` sigils, a metavariable name has only uppercase letters, digits and `_``",
             ]
         "#]].assert_debug_eq(&errors);
+    }
+
+    #[test]
+    fn rewrite_pattern() {
+        check_rewrite(
+            "maps:get($K, $M, undefined)",
+            "maps:get($K, $M, none)",
+            r#"
+-module(m).
+f(M) -> {maps:get(a, M, undefined), maps:get(b, M)}.
+"#,
+            expect![[r#"
+                maps:get(a, M, undefined)
+                  => maps:get(a, M, none)
+            "#]],
+        );
+    }
+
+    #[test]
+    fn rewrite_sequence() {
+        check_rewrite(
+            "io:format($$$ARGS)",
+            "io:fwrite($$$ARGS)",
+            r#"
+-module(m).
+f(X) -> io:format("~p~n", [X]).
+"#,
+            expect![[r#"
+                io:format("~p~n", [X])
+                  => io:fwrite("~p~n", [X])
+            "#]],
+        );
+    }
+
+    #[test]
+    fn rewrite_undefined_variable() {
+        let pattern =
+            AstGrepPattern::try_new("lists:append($A, $B)").expect("pattern should compile");
+        let error = pattern
+            .try_with_rewrite("$A ++ $C")
+            .err()
+            .expect("`$C` is not bound by the pattern");
+        expect!["the rewrite uses `$C`, which the pattern does not bind"]
+            .assert_eq(&error.to_string());
+    }
+
+    #[test]
+    fn rewrite_single_for_sequence() {
+        let pattern =
+            AstGrepPattern::try_new("io:format($$$ARGS)").expect("pattern should compile");
+        let error = pattern
+            .try_with_rewrite("io:fwrite($ARGS)")
+            .err()
+            .expect("`$ARGS` is not bound: the pattern binds the sequence `$$$ARGS`");
+        expect!["the rewrite uses `$ARGS`, but the pattern binds `$$$ARGS`"]
+            .assert_eq(&error.to_string());
+    }
+
+    #[test]
+    fn rewrite_sequence_for_single() {
+        let pattern = AstGrepPattern::try_new("f($A)").expect("pattern should compile");
+        let error = pattern
+            .try_with_rewrite("g($$$A)")
+            .err()
+            .expect("`$$$A` is not bound: the pattern binds the single node `$A`");
+        expect!["the rewrite uses `$$$A`, but the pattern binds `$A`"]
+            .assert_eq(&error.to_string());
+    }
+
+    #[test]
+    fn rewrite_dollar_runs() {
+        let actual = template_captures("f($$A, $$$$B, $$$, $a, $1) ++ $")
+            .iter()
+            .map(Capture::written)
+            .collect::<Vec<_>>();
+        expect![[r#"
+            [
+                "$A",
+                "$$$B",
+                "$1",
+            ]
+        "#]]
+        .assert_debug_eq(&actual);
+    }
+
+    #[test]
+    fn rule_fix() {
+        let rules = AstGrepRule::from_yaml(
+            r#"
+id: use-erlang-system-time
+language: erlang
+message: erlang:now/0 is deprecated
+rule:
+  pattern: erlang:now()
+fix: erlang:system_time(microsecond)
+"#,
+        )
+        .expect("rule should compile");
+        let text = "-module(m).\nf() -> erlang:now().\n";
+        let actual = rules[0]
+            .find_all(text)
+            .into_iter()
+            .map(|m| {
+                m.matched
+                    .rewrite
+                    .expect("match should have a rewrite")
+                    .replacement
+            })
+            .collect::<Vec<_>>();
+        expect![[r#"
+            [
+                "erlang:system_time(microsecond)",
+            ]
+        "#]]
+        .assert_debug_eq(&actual);
     }
 }

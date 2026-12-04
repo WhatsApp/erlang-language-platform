@@ -154,6 +154,13 @@ impl Diagnostic {
         self
     }
 
+    /// Attach a rewrite of the diagnostic, keeping its reported range.
+    pub fn with_replacement(mut self, original: String, replacement: String) -> Self {
+        self.original = Some(original);
+        self.replacement = Some(replacement);
+        self
+    }
+
     pub fn with_fix(
         mut self,
         line: u32,

@@ -1,0 +1,19 @@
+stdout | module specified: app_a
+stdout |   app_a: 2
+stdout |       16:13-16:18::[WeakWarning] [ad-hoc:ast-grep-match] ast-grep pattern matched: {$A, $B}
+stdout |       20:13-20:18::[WeakWarning] [ad-hoc:ast-grep-match] ast-grep pattern matched: {$A, $B}
+stdout | @@ -13,10 +13,10 @@
+stdout |      app_a:baz(b, a),
+stdout |      app_b:application_env_error().
+stdout |  
+stdout | -baz(A,B) -> {A,B}.
+stdout | +baz(A,B) -> [A, B].
+stdout |  
+stdout |  % Some more context, see if it renders
+stdout |  
+stdout | -bat(A,B) -> {A,B}.
+stdout | +bat(A,B) -> [A, B].
+stdout |  
+stdout |  % And some more context, see if it renders
+stdout |
+stdout | Matches found in 1 modules

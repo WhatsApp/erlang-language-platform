@@ -25,6 +25,10 @@ stdout |                                patterns. They match the source as writt
 stdout |       --ast-grep-rule <FILE>   Search with the ast-grep YAML rules in FILE
 stdout |                                (https://ast-grep.github.io/reference/yaml.html). Implies
 stdout |                                `--ast-grep`
+stdout |       --rewrite <TEMPLATE>     Rewrite each match of the ast-grep patterns with TEMPLATE, in which
+stdout |                                metavariables stand for what they matched. Rules rewrite with their
+stdout |                                `fix`. Rewrites are shown as a diff unless `--apply` is given
+stdout |       --apply                  Write the rewrites to the files instead of showing them
 stdout |       --macros <STRATEGY>      Macro expansion strategy (default: expand) [possible values: expand,
 stdout |                                no-expand, visible-expand]
 stdout |       --parens                 Explicitly match parentheses. If omitted, they are ignored
@@ -71,5 +75,8 @@ stdout |     elp search --ast-grep 'io:format($FMT, $$$ARGS)'
 stdout |
 stdout | With --ast-grep-rule FILE, search with ast-grep YAML rules
 stdout | (https://ast-grep.github.io/reference/yaml.html).
+stdout |
+stdout | Rewrite matches with --rewrite TEMPLATE (or a rule's `fix`); --apply writes them to the files:
+stdout |     elp search --ast-grep 'lists:append($A, $B)' --rewrite '$A ++ $B' --apply
 stdout |
 stdout | Full syntax guide: https://whatsapp.github.io/erlang-language-platform/docs/structural-search

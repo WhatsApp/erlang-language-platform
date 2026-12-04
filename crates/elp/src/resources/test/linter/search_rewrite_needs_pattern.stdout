@@ -1,0 +1,1 @@
+stderr | --rewrite needs an ast-grep pattern to rewrite: rules rewrite with their `fix`

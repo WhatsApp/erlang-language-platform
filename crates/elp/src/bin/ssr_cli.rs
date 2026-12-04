@@ -34,6 +34,8 @@ use elp_ast_grep::AstGrepRule;
 use elp_eqwalizer::Mode;
 use elp_ide::Analysis;
 use elp_ide::AnalysisHost;
+use elp_ide::TextRange;
+use elp_ide::TextSize;
 use elp_ide::diagnostics;
 use elp_ide::diagnostics::AstGrepSearch;
 use elp_ide::diagnostics::DiagnosticsConfig;
@@ -41,6 +43,7 @@ use elp_ide::diagnostics::LintConfig;
 use elp_ide::diagnostics::LintsFromConfig;
 use elp_ide::diagnostics::MatchSsr;
 use elp_ide::diagnostics::SsrPattern;
+use elp_ide::diff::diff_from_textedit;
 use elp_ide::elp_ide_db::DiagnosticCode;
 use elp_ide::elp_ide_db::LineCol;
 use elp_ide::elp_ide_db::elp_base_db::AbsPath;
@@ -122,6 +125,16 @@ pub struct Ssr {
         conflicts_with_all = ["macro_strategy", "paren_strategy", "dump_config"]
     )]
     pub ast_grep_rules: Vec<PathBuf>,
+
+    /// Rewrite each match of the ast-grep patterns with TEMPLATE, in which
+    /// metavariables stand for what they matched. Rules rewrite with their
+    /// `fix`. Rewrites are shown as a diff unless `--apply` is given.
+    #[arg(long, value_name = "TEMPLATE")]
+    pub rewrite: Option<String>,
+
+    /// Write the rewrites to the files instead of showing them.
+    #[arg(long)]
+    pub apply: bool,
 
     /// Macro expansion strategy (default: expand)
     #[arg(long = "macros", value_name = "STRATEGY")]
@@ -242,7 +255,17 @@ pub fn run_ssr_command(
     let start_time = timer.start_time();
     let memory_start = MemoryUsage::now();
 
-    let searcher = if args.ast_grep || !args.ast_grep_rules.is_empty() {
+    let is_ast_grep = args.ast_grep || !args.ast_grep_rules.is_empty();
+    if args.rewrite.is_some() && !is_ast_grep {
+        bail!("--rewrite needs --ast-grep or --ast-grep-rule: SSR patterns have no rewrites");
+    }
+    if args.rewrite.is_some() && args.ssr_specs.is_empty() {
+        bail!("--rewrite needs an ast-grep pattern to rewrite: rules rewrite with their `fix`");
+    }
+    if args.apply && !is_ast_grep {
+        bail!("--apply needs --ast-grep or --ast-grep-rule: SSR patterns have no rewrites");
+    }
+    let searcher = if is_ast_grep {
         Searcher::AstGrep(Arc::new(ast_grep_search(args)?))
     } else {
         let diagnostics_config = ssr_diagnostics_config(args)?;
@@ -291,8 +314,14 @@ fn ast_grep_search(args: &Ssr) -> Result<AstGrepSearch> {
         .ssr_specs
         .iter()
         .map(|pattern| {
-            AstGrepPattern::try_new(pattern)
-                .map_err(|e| anyhow!("invalid ast-grep pattern '{pattern}': {e}"))
+            let pattern = AstGrepPattern::try_new(pattern)
+                .map_err(|e| anyhow!("invalid ast-grep pattern '{pattern}': {e}"))?;
+            match &args.rewrite {
+                Some(template) => pattern
+                    .try_with_rewrite(template)
+                    .map_err(|e| anyhow!("invalid rewrite '{template}': {e}")),
+                None => Ok(pattern),
+            }
         })
         .collect::<Result<_>>()?;
     let rules = args
@@ -307,7 +336,12 @@ fn ast_grep_search(args: &Ssr) -> Result<AstGrepSearch> {
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .flatten()
-        .collect();
+        .collect::<Vec<_>>();
+    if args.apply && args.rewrite.is_none() && !rules.iter().any(AstGrepRule::has_fix) {
+        bail!(
+            "--apply needs --rewrite TEMPLATE or a rule with a `fix`: there is nothing to rewrite"
+        );
+    }
     Ok(AstGrepSearch { patterns, rules })
 }
 
@@ -591,7 +625,89 @@ fn print_single_result(
             }
         }
     }
+
+    let text = loaded.analysis().file_text(*file_id)?;
+    if let Some(Rewritten {
+        text: rewritten,
+        skipped,
+    }) = rewrite_text(&text, *file_id, diags)
+    {
+        let skipped_note = match skipped {
+            0 => None,
+            1 => Some("1 overlapping rewrite skipped".to_string()),
+            n => Some(format!("{n} overlapping rewrites skipped")),
+        };
+        if args.apply {
+            let vfs_path = loaded.file_path(*file_id);
+            let path = vfs_path
+                .as_path()
+                .with_context(|| format!("cannot rewrite '{vfs_path}': not a file on disk"))?;
+            std::fs::write(path, rewritten)
+                .with_context(|| format!("could not write '{vfs_path}'"))?;
+            if args.is_format_normal() {
+                match &skipped_note {
+                    Some(note) => writeln!(cli, "    rewritten, {note}")?,
+                    None => writeln!(cli, "    rewritten")?,
+                }
+            } else if let Some(note) = &skipped_note {
+                writeln!(cli.err(), "{vfs_path}: {note}")?;
+            }
+        } else if args.is_format_normal() {
+            if let (_, Some(unified)) = diff_from_textedit(&text, &rewritten) {
+                write!(cli, "{unified}")?;
+            }
+            if let Some(note) = &skipped_note {
+                writeln!(cli, "    {note}")?;
+            }
+        }
+    }
     Ok(())
+}
+
+/// A file's text with the rewrites of its matches applied.
+struct Rewritten {
+    text: String,
+    /// Rewrites left out because they overlap an earlier one.
+    skipped: usize,
+}
+
+/// `text` with the rewrites of `diags` applied, or `None` without any. A
+/// rewrite overlapping an earlier one (a match nested in another match) is
+/// skipped and counted.
+fn rewrite_text(
+    text: &str,
+    file_id: FileId,
+    diags: &[diagnostics::Diagnostic],
+) -> Option<Rewritten> {
+    let mut indels: Vec<_> = diags
+        .iter()
+        .filter_map(|diag| {
+            let fix = diag.fixes.as_ref()?.first()?;
+            fix.source_change.as_ref()?.source_file_edits.get(&file_id)
+        })
+        .flat_map(|edit| edit.iter())
+        .collect();
+    if indels.is_empty() {
+        return None;
+    }
+    indels.sort_by_key(|indel| indel.delete.start());
+    let mut rewritten = String::with_capacity(text.len());
+    let mut cursor = TextSize::from(0);
+    let mut skipped = 0;
+    for indel in indels {
+        if indel.delete.start() < cursor {
+            skipped += 1;
+            continue;
+        }
+        rewritten.push_str(&text[TextRange::new(cursor, indel.delete.start())]);
+        rewritten.push_str(&indel.insert);
+        cursor = indel.delete.end();
+    }
+    rewritten.push_str(&text[TextRange::new(cursor, TextSize::of(text))]);
+    Some(Rewritten {
+        text: rewritten,
+        skipped,
+    })
 }
 
 fn load_project(
@@ -630,7 +746,7 @@ fn do_parse_one(
             diags
         })?,
         Searcher::AstGrep(search) => {
-            diagnostics::ast_grep_diagnostics(search, &db.file_text(file_id)?)
+            diagnostics::ast_grep_diagnostics(search, file_id, &db.file_text(file_id)?)
         }
     };
 
@@ -670,8 +786,16 @@ fn print_diagnostic_line(
     cli: &mut dyn Cli,
 ) -> Result<(), anyhow::Error> {
     let line_index = analysis.line_index(file_id)?;
-    let converted_diagnostic =
+    let mut converted_diagnostic =
         convert::ide_to_arc_diagnostic(&line_index, path, diagnostic, use_cli_severity);
+    if let Some(fix) = convert::extract_arc_fix(
+        diagnostic,
+        &line_index,
+        file_id,
+        &analysis.file_text(file_id)?,
+    ) {
+        converted_diagnostic = converted_diagnostic.with_replacement(fix.original, fix.replacement);
+    }
     let line = match format {
         Format::Github => converted_diagnostic.to_github_workflow_command(),
         Format::Human | Format::Json | Format::ImplicitJson => {

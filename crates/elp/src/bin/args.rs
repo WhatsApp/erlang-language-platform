@@ -94,6 +94,9 @@ With --ast-grep, patterns use ast-grep syntax instead (https://ast-grep.github.i
 
 With --ast-grep-rule FILE, search with ast-grep YAML rules (https://ast-grep.github.io/reference/yaml.html).
 
+Rewrite matches with --rewrite TEMPLATE (or a rule's `fix`); --apply writes them to the files:
+    elp search --ast-grep 'lists:append($A, $B)' --rewrite '$A ++ $B' --apply
+
 Full syntax guide: https://whatsapp.github.io/erlang-language-platform/docs/structural-search";
 
 #[derive(Clone, Debug, AsRefStr, clap::Subcommand)]

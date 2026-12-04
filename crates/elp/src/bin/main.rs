@@ -3139,6 +3139,148 @@ mod tests {
     }
 
     #[test]
+    fn search_ast_grep_rewrite() {
+        simple_snapshot(
+            args_vec![
+                "search",
+                "--ast-grep",
+                "--module",
+                "app_a",
+                "--rewrite",
+                "[$A, $B]",
+                "{$A, $B}",
+            ],
+            "linter",
+            resource_file("linter/ast_grep_rewrite.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_ast_grep_rewrite_json() {
+        simple_snapshot(
+            args_vec![
+                "search",
+                "--ast-grep",
+                "--format",
+                "json",
+                "--module",
+                "app_a",
+                "--rewrite",
+                "[$A, $B]",
+                "{$A, $B}",
+            ],
+            "linter",
+            resource_file("linter/ast_grep_rewrite_json.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_apply_needs_ast_grep() {
+        simple_snapshot_expect_error(
+            args_vec!["search", "--apply", "{_@A, _@B}"],
+            "linter",
+            resource_file("linter/search_apply_needs_ast_grep.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_rewrite_needs_ast_grep() {
+        simple_snapshot_expect_error(
+            args_vec!["search", "--rewrite", "[_@A, _@B]", "{_@A, _@B}"],
+            "linter",
+            resource_file("linter/search_rewrite_needs_ast_grep.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_rewrite_needs_pattern() {
+        let rule_file = project_path("linter/ast_grep_rules.yml");
+        simple_snapshot_expect_error(
+            args_vec![
+                "search",
+                "--ast-grep-rule",
+                &rule_file,
+                "--rewrite",
+                "app_a:baz($B, $A)",
+            ],
+            "linter",
+            resource_file("linter/search_rewrite_needs_pattern.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_ast_grep_rule_rewrite() {
+        let rule_file = project_path("linter/ast_grep_rules.yml");
+        simple_snapshot(
+            args_vec![
+                "search",
+                "--ast-grep-rule",
+                &rule_file,
+                "--module",
+                "app_a",
+                "--rewrite",
+                "app_a:baz($B, $A)",
+                "app_a:baz($A, $B)",
+            ],
+            "linter",
+            resource_file("linter/ast_grep_rule_rewrite.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_ast_grep_rewrite_overlap() {
+        simple_snapshot(
+            args_vec![
+                "search",
+                "--ast-grep",
+                "--module",
+                "app_a_ssr",
+                "--rewrite",
+                "$A",
+                "($A)",
+            ],
+            "linter",
+            resource_file("linter/ast_grep_rewrite_overlap.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_apply_needs_rewrite() {
+        simple_snapshot_expect_error(
+            args_vec!["search", "--ast-grep", "--apply", "{$A, $B}"],
+            "linter",
+            resource_file("linter/search_apply_needs_rewrite.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_rewrite_undefined_variable() {
+        simple_snapshot_expect_error(
+            args_vec!["search", "--ast-grep", "--rewrite", "[$A, $C]", "{$A, $B}"],
+            "linter",
+            resource_file("linter/search_rewrite_undefined_variable.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
     fn lint_ssr_as_cli_arg_malformed() {
         simple_snapshot_expect_error(
             args_vec!["ssr", "ssr: {_@A, = _@B}.",],

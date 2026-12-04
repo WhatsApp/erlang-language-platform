@@ -1,0 +1,1 @@
+stderr | --apply needs --ast-grep or --ast-grep-rule: SSR patterns have no rewrites

@@ -1,0 +1,22 @@
+stdout | module specified: app_a_ssr
+stdout |   app_a_ssr: 3
+stdout |       7:10-7:15::[WeakWarning] [ad-hoc:ast-grep-match] ast-grep pattern matched: ($A)
+stdout |       7:11-7:14::[WeakWarning] [ad-hoc:ast-grep-match] ast-grep pattern matched: ($A)
+stdout |       8:10-8:13::[WeakWarning] [ad-hoc:ast-grep-match] ast-grep pattern matched: ($A)
+stdout | @@ -1,11 +1,11 @@
+stdout |  -module(app_a_ssr).
+stdout |  
+stdout |  -export([bar/1, bar2/0]).
+stdout |  
+stdout |  %% Used for testing visible parens matching
+stdout |  bar(X) ->
+stdout | -     X = ((3)),
+stdout | -     X = (4).
+stdout | +     X = (3),
+stdout | +     X = 4.
+stdout |  
+stdout |  -define(BAR(X), {X}).
+stdout |  bar2() -> ?BAR(4).
+stdout |     1 overlapping rewrite skipped
+stdout |
+stdout | Matches found in 1 modules
