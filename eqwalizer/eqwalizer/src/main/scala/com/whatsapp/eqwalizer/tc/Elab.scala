@@ -50,7 +50,6 @@ final class Elab(pipelineContext: PipelineContext) {
           Set.empty,
           resTy,
           checkCoverage = true,
-          fullCoverage = true,
         )
       )
   }
@@ -79,7 +78,6 @@ final class Elab(pipelineContext: PipelineContext) {
       expected: Type = AnyType,
       checkReachability: Boolean = false,
       checkCoverage: Boolean = false,
-      fullCoverage: Boolean = false,
   ): (Type, Env) = {
     val patVars = Vars.clausePatVars(clause)
     val env1 = util.enterScope(env0, patVars)
@@ -94,7 +92,7 @@ final class Elab(pipelineContext: PipelineContext) {
     val env5 = util.exitScope(env0, env4, exportedVars)
     if (subtype.gradualSubType(eType, NoneType)) (NoneType, env5.map { case (name, _) => name -> NoneType })
     else {
-      if (hasEmptyType && checkCoverage && (fullCoverage || !occurrence.clauseCovered(clause, argTys)))
+      if (hasEmptyType && checkCoverage)
         diagnosticsInfo.add(ClauseNotCovered(clause.pos))
       (eType, env5)
     }
