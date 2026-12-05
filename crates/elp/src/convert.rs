@@ -44,9 +44,6 @@ pub fn abs_path(uri: &lsp_types::Uri) -> Result<AbsPathBuf> {
         .to_file_path()
         .map_err(|()| anyhow!("URI '{uri}' is not a file"))?;
 
-    #[cfg(windows)]
-    let path = dunce::canonicalize(&path).unwrap_or(path);
-
     Ok(AbsPathBuf::assert_utf8(path))
 }
 
@@ -396,31 +393,4 @@ pub fn extract_arc_fix(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-
-    #[test]
-    fn abs_path_handles_case_mismatch_on_case_insensitive_filesystem() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let actual_dir = temp_dir.path().join("ElpCaseSegmentXYZ");
-        fs::create_dir(&actual_dir).unwrap();
-        let lowercase_dir = temp_dir.path().join("elpcasesegmentxyz");
-        if !lowercase_dir.exists() {
-            return;
-        }
-
-        let actual_file = actual_dir.join("test.erl");
-        fs::write(&actual_file, "").unwrap();
-
-        let actual_file = dunce::canonicalize(&actual_file).unwrap();
-        let abs = AbsPathBuf::assert_utf8(actual_file);
-
-        let uri = uri_from_abs_path(&abs);
-        let mismatched_uri = Uri::from_str(
-            &uri.to_string()
-                .replace("ElpCaseSegmentXYZ", "elpcasesegmentxyz"),
-        )
-        .unwrap();
-
-        assert_eq!(abs_path(&mismatched_uri).unwrap(), abs);
-    }
 }

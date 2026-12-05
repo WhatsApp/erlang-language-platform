@@ -548,6 +548,7 @@ dependencies = [
  "anyhow",
  "dashmap",
  "dissimilar",
+ "dunce",
  "eetf",
  "elp_project_model",
  "elp_syntax",
@@ -560,6 +561,7 @@ dependencies = [
  "salsa",
  "smallvec",
  "stdx",
+ "tempfile",
  "url",
  "vfs",
 ]
