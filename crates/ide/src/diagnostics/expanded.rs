@@ -406,6 +406,7 @@ mod macro_precedence_surprise;
 const EXPANDED_LINTERS: &[&dyn ExpandedLinter] = &[
     &super::macro_precedence_surprise::LINTER,
     &ExpandedFunctionCalls::static_rule(&super::no_garbage_collect::LINTER),
+    &ExpandedFunctionCalls::static_rule(&super::no_size::LINTER),
     &ExpandedFunctionCalls::static_rule(&super::no_error_logger::LINTER),
 ];
 

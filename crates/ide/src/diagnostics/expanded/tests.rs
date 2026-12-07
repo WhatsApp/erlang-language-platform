@@ -598,6 +598,67 @@ fn check_w0053_parity(config: &DiagnosticsConfig, source: &str) {
 }
 
 #[test]
+fn w0050_legacy_and_expanded_agree_on_size_calls() {
+    // The shared matcher also matches a local `size/1` today, even with
+    // auto-import disabled. Keep that Legacy behavior in this port.
+    let source = r#"
+//- /app/src/main.erl
+-module(main).
+-export([f/0]).
+-define(SIZE(X), erlang:size(X)).
+f() ->
+    erlang:size({}),
+%%  ^^^^^^^^^^^ warning: W0050: Avoid using the `size/1` BIF.
+    size(<<>>),
+%%  ^^^^ warning: W0050: Avoid using the `size/1` BIF.
+    ?SIZE({}),
+%%  ^^^^^^^^^ warning: W0050: Avoid using the `size/1` BIF.
+    other:size({}),
+    % elp:ignore W0050
+    erlang:size({}).
+//- /app/src/local_size.erl
+-module(local_size).
+-compile({no_auto_import, [size/1]}).
+-export([f/0]).
+f() -> {size({}), size({}, {})}.
+%%      ^^^^ warning: W0050: Avoid using the `size/1` BIF.
+size(_) -> ok.
+size(_, _) -> ok.
+//- /opt/lib/stdlib-3.17/src/erlang.erl otp_app:/opt/lib/stdlib-3.17
+-module(erlang).
+-export([size/1]).
+size(_) -> 42.
+"#;
+    let config = config(&["W0050"]).set_include_fixes(false);
+    let (legacy, fixture) = RootDatabase::with_fixture(source);
+    let (expanded, _) = ExpandedDatabase::with_fixture(source);
+    let files = fixture
+        .files
+        .iter()
+        .take(2)
+        .map(|&file| {
+            let legacy = super::super::native_diagnostics(
+                &legacy,
+                &config,
+                &DiagnosticsTrigger::Cli,
+                &Vec::new(),
+                file,
+            );
+            let expanded = native_diagnostics(&expanded, &config, &DiagnosticsTrigger::Cli, file)
+                .expect("W0050 must run on Expanded");
+            let legacy = convert_diagnostics_to_annotations(legacy.iter().cloned().collect());
+            let expanded = convert_diagnostics_to_annotations(expanded.iter().cloned().collect());
+            assert_eq!(
+                legacy, expanded,
+                "both backends must report the same findings"
+            );
+            FileAnnotations::new(&fixture, file, legacy)
+        })
+        .collect::<Vec<_>>();
+    assert_fixture_annotations(&legacy, source, fixture.files.len(), &files);
+}
+
+#[test]
 fn w0053_legacy_and_expanded_agree_on_static_targets_and_suppression() {
     check_w0053_parity(
         &config(&["W0053"]),
