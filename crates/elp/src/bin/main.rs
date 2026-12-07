@@ -2004,6 +2004,8 @@ mod tests {
             "expanded_lint",
             "--diagnostic-filter",
             "W0039",
+            "--diagnostic-filter",
+            "W0047",
         ]);
         assert_eq_expected!(101, code);
         assert_eq_expected!("Errors found\n", stderr);

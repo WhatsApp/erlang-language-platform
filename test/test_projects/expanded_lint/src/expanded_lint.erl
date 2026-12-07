@@ -1,5 +1,5 @@
 -module(expanded_lint).
--export([check/3, argument/0]).
+-export([check/3, argument/0, collect/0]).
 -define(LEVEL, 1 + 2).
 -define(ADD(B, C), B + C).
 -define(RATE(T, I), round(T * I)).
@@ -12,3 +12,5 @@ check(A, B, C) -> {A, B, C}.
 -endif.
 
 argument() -> ?RATE(_T = 30, 60).
+
+collect() -> erlang:garbage_collect().

@@ -12,6 +12,9 @@ use elp_ide_db::elp_base_db::assert_eq_expected;
 use elp_ide_db::elp_base_db::fixture::WithFixture;
 
 use super::*;
+use crate::tests::FileAnnotations;
+use crate::tests::assert_fixture_annotations;
+use crate::tests::convert_diagnostics_to_annotations;
 
 struct FixedProducer;
 
@@ -34,6 +37,10 @@ impl Linter for FixedProducer {
 }
 
 impl ExpandedLinter for FixedProducer {
+    fn as_linter(&self) -> &dyn Linter {
+        self
+    }
+
     fn diagnostics(
         &self,
         ctx: &ExpandedLinterContext<'_>,
@@ -360,6 +367,193 @@ fn cyclic_include_diagnostic_points_to_the_skipped_directive() {
             .map(|d| d.code)
             .collect::<Vec<_>>()
     );
+}
+
+#[track_caller]
+fn check_expanded_diagnostics(config: &DiagnosticsConfig, source: &str) {
+    let (db, fixture) = ExpandedDatabase::with_fixture(source);
+    let file = fixture.file_id();
+    let diagnostics = native_diagnostics(&db, config, &DiagnosticsTrigger::Cli, file)
+        .expect("the expanded diagnostic fixture must complete");
+    let actual = convert_diagnostics_to_annotations(diagnostics.iter().cloned().collect());
+    let files = [FileAnnotations::new(&fixture, file, actual)];
+    assert_fixture_annotations(&db, source, fixture.files.len(), &files);
+}
+
+#[test]
+fn w0047_legacy_and_expanded_agree_on_static_targets() {
+    let source = r#"
+//- /app/src/main.erl
+-module(main).
+-export([check/1]).
+-include("call_imports.hrl").
+-define(COLLECT(), erlang:garbage_collect()).
+check(Module) ->
+    erlang:garbage_collect(),
+%%  ^^^^^^^^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+    garbage_collect(),
+%%  ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+    garbage_collect(self()),
+    garbage_collect(self(), []),
+%%  ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+    garbage_collect(a, b, c),
+    other:garbage_collect(),
+    Module:garbage_collect(),
+    ?COLLECT(),
+%%  ^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+    {fun erlang:garbage_collect/0,
+%%       ^^^^^^^^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+     fun garbage_collect/0}.
+%%       ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+garbage_collect(_) -> ok.
+garbage_collect(_, _, _) -> ok.
+//- /app/src/call_imports.hrl
+-compile({no_auto_import, [garbage_collect/1]}).
+-ifdef(NEVER_DEFINED).
+-import(other, [garbage_collect/0]).
+-else.
+-import(erlang, [garbage_collect/0]).
+-endif.
+"#;
+    let config = config(&["W0047"]).set_include_fixes(false);
+    let (db, fixture) = RootDatabase::with_fixture(source);
+    let file = fixture.file_id();
+    let diagnostics =
+        super::super::native_diagnostics(&db, &config, &DiagnosticsTrigger::Cli, &Vec::new(), file);
+    let actual = convert_diagnostics_to_annotations(diagnostics.iter().cloned().collect());
+    let files = [FileAnnotations::new(&fixture, file, actual)];
+    assert_fixture_annotations(&db, source, fixture.files.len(), &files);
+    check_expanded_diagnostics(&config, source);
+}
+
+#[test]
+fn w0047_deduplicates_generated_calls_at_the_written_location() {
+    check_expanded_diagnostics(
+        &config(&["W0047"]).set_include_fixes(false),
+        r#"
+-module(main).
+-export([f/1, direct/0]).
+-define(CLAUSES, f(first) -> garbage_collect(); f(second) -> fun erlang:garbage_collect/0).
+    ?CLAUSES.
+%%  ^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+direct() -> garbage_collect().
+%%          ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+"#,
+    );
+}
+
+#[test]
+fn w0047_scans_only_active_local_function_definitions() {
+    check_expanded_diagnostics(
+        &config(&["W0047"]).set_include_fixes(false),
+        r#"
+//- /app/src/main.erl
+-module(main).
+-include("functions.hrl").
+-ifdef(NEVER_DEFINED).
+inactive() -> garbage_collect().
+-else.
+active() -> garbage_collect().
+%%          ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+-endif.
+//- /app/src/functions.hrl
+from_header() -> garbage_collect().
+"#,
+    );
+}
+
+#[test]
+fn w0047_returns_partial_findings_with_an_expansion_failure() {
+    let source = r#"
+-module(main).
+-export([f/0, g/0]).
+f() -> garbage_collect().
+%%     ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+g() -> ?MISSING.
+"#;
+    let (db, fixture) = ExpandedDatabase::with_fixture(source);
+    let file = fixture.file_id();
+    let config = config(&["W0047"]).set_include_fixes(false);
+    let (diagnostics, failure) =
+        native_diagnostics_with_unavailable(&db, &config, &DiagnosticsTrigger::Cli, file).unwrap();
+    assert!(matches!(
+        failure,
+        Some(ExpandedLintError::UnavailableForm {
+            file_id,
+            error: ExpansionError::Context(MacroContextError::Unresolved { name }),
+        }) if file_id == file && name.as_str() == "MISSING"
+    ));
+    let actual = convert_diagnostics_to_annotations(diagnostics.iter().cloned().collect());
+    let files = [FileAnnotations::new(&fixture, file, actual)];
+    assert_fixture_annotations(&db, source, fixture.files.len(), &files);
+}
+
+#[test]
+fn w0047_uses_configured_call_patterns_on_expanded_hir() {
+    let (db, file) = fixture(
+        "-module(main).\nf(Module) -> {erlang:garbage_collect(), other:garbage_collect(), Module:garbage_collect()}.\n",
+    );
+    let mut lint = LintConfig::default();
+    lint.linters.insert(
+        DiagnosticCode::NoGarbageCollect,
+        LinterConfig {
+            severity: Some(Severity::Error),
+            config: Some(LinterTraitConfig::FunctionCallLinterConfig(
+                FunctionCallLinterConfig {
+                    include: Some(vec![FunctionMatch::mfa("other", "garbage_collect", 0)]),
+                    exclude: Some(vec![FunctionMatch::mfa("erlang", "garbage_collect", 0)]),
+                },
+            )),
+            ..LinterConfig::default()
+        },
+    );
+    let config = DiagnosticsConfig::default()
+        .configure_diagnostics(&lint, &["W0047".to_owned()], &[])
+        .unwrap();
+    let result = native_diagnostics(&db, &config, &DiagnosticsTrigger::Cli, file).unwrap();
+    let [diagnostic] = result.normal.as_slice() else {
+        panic!("expected one configured match, got {:?}", result.normal);
+    };
+    assert_eq_expected!(Severity::Error, diagnostic.severity(false));
+    assert_eq_expected!(
+        "other:garbage_collect",
+        &db.file(file).text(&db)[diagnostic.range]
+    );
+}
+
+#[test]
+fn w0047_typed_patterns_fail_explicitly_for_inclusion_and_exclusion() {
+    let (db, file) = fixture("-module(main).\nf() -> erlang:garbage_collect().\n");
+    let code = DiagnosticCode::NoGarbageCollect;
+    let typed = FunctionMatch::typed_mfa("erlang", "garbage_collect", vec![]);
+    for call_config in [
+        FunctionCallLinterConfig {
+            include: Some(vec![typed.clone()]),
+            exclude: None,
+        },
+        FunctionCallLinterConfig {
+            include: None,
+            exclude: Some(vec![typed]),
+        },
+    ] {
+        let mut lint = LintConfig::default();
+        lint.linters.insert(
+            code.clone(),
+            LinterConfig {
+                config: Some(LinterTraitConfig::FunctionCallLinterConfig(call_config)),
+                ..LinterConfig::default()
+            },
+        );
+        let config = DiagnosticsConfig::default()
+            .configure_diagnostics(&lint, &["W0047".to_owned()], &[])
+            .unwrap();
+        assert_eq_expected!(
+            Err(ExpandedLintError::UnsupportedMode(
+                "typed function-call lint patterns"
+            )),
+            native_diagnostics(&db, &config, &DiagnosticsTrigger::Cli, file).map(|_| ())
+        );
+    }
 }
 
 #[test]

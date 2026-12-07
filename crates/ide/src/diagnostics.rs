@@ -1004,6 +1004,44 @@ pub(crate) trait FunctionCallLinter: Linter {
     }
 }
 
+fn call_diagnostic<T: FunctionCallLinter>(
+    linter: &T,
+    context: &T::Context,
+    range: TextRange,
+    severity: LintSeverity,
+) -> Diagnostic {
+    Diagnostic::new(linter.id(), linter.match_description(context), range)
+        .with_lint_severity(severity)
+        .with_tag(linter.diagnostic_tag(context))
+}
+
+struct FunctionCallPatterns {
+    include: Vec<FunctionMatch>,
+    exclude: Vec<FunctionMatch>,
+}
+
+impl FunctionCallPatterns {
+    fn new(linter: &impl FunctionCallLinter, config: &FunctionCallLinterConfig) -> Self {
+        let mut include = linter.matches_functions();
+        include.extend(config.include.iter().flatten().cloned());
+        let mut exclude = linter.excludes_functions();
+        exclude.extend(config.exclude.iter().flatten().cloned());
+        Self { include, exclude }
+    }
+
+    fn with_matchers<T>(
+        &self,
+        f: impl FnOnce(&FunctionMatcher<'_, ()>, &FunctionMatcher<'_, ()>) -> T,
+    ) -> T {
+        let include: Vec<_> = self.include.iter().map(|m| (m, ())).collect();
+        let exclude: Vec<_> = self.exclude.iter().map(|m| (m, ())).collect();
+        f(
+            &FunctionMatcher::new(&include),
+            &FunctionMatcher::new(&exclude),
+        )
+    }
+}
+
 // Instances of the FunctionCallLinter trait can specify a custom `Context` type,
 // which is passed around in callbacks.
 // To be able to keep a registry of all linters we define a blanket implementation for all the methods using the `Context`,
@@ -1027,63 +1065,46 @@ impl<T: FunctionCallLinter> FunctionCallDiagnostics for T {
         include_fixes: bool,
     ) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
-        let matches = self.matches_functions();
-        let included_matches_from_config = &config.include.clone().unwrap_or_default();
-        let excluded_matches = self.excludes_functions();
-        let excluded_matches_from_config = &config.exclude.clone().unwrap_or_default();
-        let mfas: Vec<(&FunctionMatch, ())> = matches
-            .iter()
-            .chain(included_matches_from_config)
-            .map(|m| (m, ()))
-            .collect();
-        let excluded_mfas: Vec<(&FunctionMatch, ())> = excluded_matches
-            .iter()
-            .chain(excluded_matches_from_config)
-            .map(|m| (m, ()))
-            .collect();
-        let matcher = FunctionMatcher::new(&mfas);
-        let excluded_matcher = FunctionMatcher::new(&excluded_mfas);
-        let defaults = LintSeverity::from_linter_context(self, ctx.sema, ctx.file_id);
-        ctx.sema
-            .def_map_local(ctx.file_id)
-            .get_functions()
-            .for_each(|(_, def)| {
-                find_call_in_function_with_matchers(
-                    &mut diagnostics,
-                    ctx.sema,
-                    def,
-                    &matcher,
-                    &excluded_matcher,
-                    &move |check_ctx| self.check_match(&check_ctx),
-                    &move |match_ctx @ MatchCtx {
-                               sema,
-                               def_fb,
-                               extra,
-                               ..
-                           }| {
-                        let range = self.match_range(&match_ctx);
-                        if range.file_id == def.file.file_id {
-                            let fixes =
-                                include_fixes.then(|| self.fixes(&match_ctx, ctx)).flatten();
-                            let description = self.match_description(extra);
-                            let severity = severity
-                                .for_function_call(defaults, || self.match_severity(extra, ctx));
-                            let mut diag = Diagnostic::new(self.id(), description, range.range)
-                                .with_fixes(fixes)
-                                .with_lint_severity(severity);
-                            if let Some(tag) = self.diagnostic_tag(extra) {
-                                diag.tag = Some(tag);
+        FunctionCallPatterns::new(self, config).with_matchers(|matcher, excluded_matcher| {
+            let defaults = LintSeverity::from_linter_context(self, ctx.sema, ctx.file_id);
+            ctx.sema
+                .def_map_local(ctx.file_id)
+                .get_functions()
+                .for_each(|(_, def)| {
+                    find_call_in_function_with_matchers(
+                        &mut diagnostics,
+                        ctx.sema,
+                        def,
+                        matcher,
+                        excluded_matcher,
+                        &move |check_ctx| self.check_match(&check_ctx),
+                        &move |match_ctx @ MatchCtx {
+                                   sema,
+                                   def_fb,
+                                   extra,
+                                   ..
+                               }| {
+                            let range = self.match_range(&match_ctx);
+                            if range.file_id == def.file.file_id {
+                                let fixes =
+                                    include_fixes.then(|| self.fixes(&match_ctx, ctx)).flatten();
+                                let severity = severity.for_function_call(defaults, || {
+                                    self.match_severity(extra, ctx)
+                                });
+                                let mut diag = call_diagnostic(self, extra, range.range, severity)
+                                    .with_fixes(fixes);
+                                if include_fixes && self.can_be_suppressed() {
+                                    diag =
+                                        diag.with_default_suppression_fixes(sema, def_fb.file_id());
+                                };
+                                Some(diag)
+                            } else {
+                                None
                             }
-                            if include_fixes && self.can_be_suppressed() {
-                                diag = diag.with_default_suppression_fixes(sema, def_fb.file_id());
-                            };
-                            Some(diag)
-                        } else {
-                            None
-                        }
-                    },
-                );
-            });
+                        },
+                    );
+                });
+        });
         diagnostics
     }
 }

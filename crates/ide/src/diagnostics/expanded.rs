@@ -16,22 +16,29 @@
 use std::cell::RefCell;
 
 use elp_hir_expanded::Database as ExpandedDatabase;
+use elp_hir_expanded::macro_input::ExpandedFunctionClause;
 use elp_hir_expanded::macro_input::ExpansionError;
 use elp_hir_expanded::macro_input::FormExpansion;
 use elp_hir_expanded::macro_input::MacroContextError;
 use elp_hir_expanded::macro_input::ParsedExpandedForm;
 use elp_hir_expanded::macro_input::include_depth_errors;
 use elp_hir_expanded::macro_input::macro_directive_errors;
+use elp_hir_expanded::macro_input::test_only_form_ranges;
+use elp_hir_expanded::source::SourceRangePurpose;
 #[cfg(test)]
 use elp_ide_db::LineIndexDatabase;
 #[cfg(test)]
 use elp_ide_db::elp_base_db::File;
 use elp_ide_db::metadata::elp_metadata;
+use hir::AnyExprId;
+use hir::CallTarget;
+use hir::ExprId;
 use hir::form_list::FormIdMap;
 use hir::preprocessor::DirectiveError;
 use thiserror::Error;
 
 use super::*;
+use crate::codemod_helpers::match_function_call;
 
 /// Lint work the Expanded backend cannot answer yet; never an empty success.
 #[derive(Clone, Debug, PartialEq, Error)]
@@ -49,7 +56,8 @@ pub enum ExpandedLintError {
 
 /// One diagnostic implemented on Expanded semantics, sharing its Legacy
 /// identity and eligibility metadata.
-trait ExpandedLinter: Linter {
+trait ExpandedLinter: Sync {
+    fn as_linter(&self) -> &dyn Linter;
     fn diagnostics(
         &self,
         ctx: &ExpandedLinterContext<'_>,
@@ -63,6 +71,8 @@ struct ExpandedLinterContext<'db> {
     form_ids: OnceCell<Arc<FormIdMap>>,
     unavailable: OnceCell<ExpansionError>,
     undefined_macro_uses: RefCell<FxHashSet<(hir::Name, TextRange)>>,
+    unsupported_mode: OnceCell<&'static str>,
+    lint_config: Option<(&'db DiagnosticsConfig, bool)>,
 }
 
 impl<'db> ExpandedLinterContext<'db> {
@@ -73,6 +83,8 @@ impl<'db> ExpandedLinterContext<'db> {
             form_ids: OnceCell::new(),
             unavailable: OnceCell::new(),
             undefined_macro_uses: RefCell::default(),
+            unsupported_mode: OnceCell::new(),
+            lint_config: None,
         }
     }
 
@@ -224,6 +236,10 @@ trait ExpandedGenericLinter: Linter {
 }
 
 impl<T: ExpandedGenericLinter> ExpandedLinter for T {
+    fn as_linter(&self) -> &dyn Linter {
+        self
+    }
+
     fn diagnostics(
         &self,
         ctx: &ExpandedLinterContext<'_>,
@@ -243,19 +259,164 @@ impl<T: ExpandedGenericLinter> ExpandedLinter for T {
     }
 }
 
+type BodyCallCheck<C> = fn(&hir::Body, &crate::codemod_helpers::Args) -> Option<C>;
+
+struct ExpandedFunctionCalls<T: FunctionCallLinter + 'static> {
+    linter: &'static T,
+    check_match: BodyCallCheck<T::Context>,
+}
+
+impl<T: FunctionCallLinter<Context = ()> + 'static> ExpandedFunctionCalls<T> {
+    /// Opt in only if the rule uses standard match, range, severity and fix hooks.
+    const fn static_rule(linter: &'static T) -> Self {
+        Self {
+            linter,
+            check_match: |_, _| Some(()),
+        }
+    }
+}
+
+impl<T: FunctionCallLinter<Context = ()> + 'static> ExpandedLinter for ExpandedFunctionCalls<T> {
+    fn as_linter(&self) -> &dyn Linter {
+        self.linter
+    }
+
+    fn diagnostics(
+        &self,
+        ctx: &ExpandedLinterContext<'_>,
+        severity: LintSeverity,
+    ) -> Vec<Diagnostic> {
+        let linter = self.linter;
+        let (config, is_test) = ctx
+            .lint_config
+            .expect("native lint supplies the configuration");
+        let configured = config
+            .lint_config
+            .as_ref()
+            .and_then(|config| config.get_function_call_linter_config(&linter.id()))
+            .unwrap_or_default();
+        FunctionCallPatterns::new(linter, &configured).with_matchers(|matcher, excluded| {
+            if matcher.requires_types() || excluded.requires_types() {
+                let _ = ctx
+                    .unsupported_mode
+                    .set("typed function-call lint patterns");
+                return Vec::new();
+            }
+            let test_ranges = if !is_test && !include_tests(linter, config) {
+                let Some(ranges) = ctx.form_result(test_only_form_ranges(ctx.db, ctx.file_id))
+                else {
+                    return Vec::new();
+                };
+                ranges
+            } else {
+                Vec::new()
+            };
+            let sema = Semantic { db: ctx.db };
+            let defaults = LintSeverity::from_linter_context(linter, &sema, ctx.file_id);
+            let severity = severity.for_function_call(defaults, || defaults.regular);
+            let mut diagnostics = Vec::new();
+            // This adapter emits the same rule metadata and severity for every
+            // match. Distinct expanded calls can project to one written range.
+            let mut reported_ranges = FxHashSet::default();
+            let Some(definitions) = ctx.form_result(ctx.db.def_map_local(ctx.file_id)) else {
+                return diagnostics;
+            };
+            for form in definitions.function_forms() {
+                let Some(parsed) = ctx.form_result(form.parsed_expanded_form(ctx.db)) else {
+                    continue;
+                };
+                let Some(clauses) = ctx.form_result(parsed.function_clauses()) else {
+                    continue;
+                };
+                for clause in clauses {
+                    let body = clause.body();
+                    body.fold(
+                        Strategy {
+                            macros: MacroStrategy::ExpandButIncludeMacroCall,
+                            parens: ParenStrategy::InvisibleParens,
+                        },
+                        (),
+                        &mut |(), item| {
+                            let AnyExprId::Expr(expr) = item.item_id else {
+                                return;
+                            };
+                            let Some((target, args, _, _)) =
+                                match_function_call(item, &body.body, matcher, excluded, |_| None)
+                            else {
+                                return;
+                            };
+                            let Some(Some(range)) =
+                                ctx.form_result(call_display_range(&clause, expr, target))
+                            else {
+                                return;
+                            };
+                            if range.file_id == ctx.file_id
+                                && !test_ranges
+                                    .iter()
+                                    .any(|test| test.contains_range(range.range))
+                                && let Some(context) = (self.check_match)(&body.body, &args)
+                                && reported_ranges.insert(range.range)
+                            {
+                                diagnostics.push(call_diagnostic(
+                                    linter,
+                                    &context,
+                                    range.range,
+                                    severity,
+                                ));
+                            }
+                        },
+                    );
+                }
+            }
+            diagnostics
+        })
+    }
+}
+
+fn call_display_range(
+    clause: &ExpandedFunctionClause<'_, '_>,
+    expr: ExprId,
+    target: CallTarget<ExprId>,
+) -> Result<Option<FileRange>, ExpansionError> {
+    let name_range = match target {
+        CallTarget::Local { name }
+        | CallTarget::Remote {
+            name,
+            unqualified: true,
+            ..
+        } => clause.project_expr(name, None, SourceRangePurpose::Display)?,
+        CallTarget::Remote { module, name, .. } => {
+            clause.project_expr(module, Some(name), SourceRangePurpose::Display)?
+        }
+    };
+    if name_range.is_some() {
+        Ok(name_range)
+    } else {
+        clause.project_expr(expr, None, SourceRangePurpose::Display)
+    }
+}
+
 mod macro_precedence_surprise;
 
-const EXPANDED_LINTERS: &[&dyn ExpandedLinter] = &[&super::macro_precedence_surprise::LINTER];
+const EXPANDED_LINTERS: &[&dyn ExpandedLinter] = &[
+    &super::macro_precedence_surprise::LINTER,
+    &ExpandedFunctionCalls::static_rule(&super::no_garbage_collect::LINTER),
+];
 
 pub(super) fn lint_codes() -> impl Iterator<Item = DiagnosticCode> {
-    EXPANDED_LINTERS.iter().map(|linter| linter.id())
+    EXPANDED_LINTERS
+        .iter()
+        .map(|linter| linter.as_linter().id())
 }
 
 fn expanded_linter(
     linters: &[&'static dyn ExpandedLinter],
     code: &DiagnosticCode,
 ) -> Option<&'static dyn ExpandedLinter> {
-    linters.iter().copied().find(|linter| linter.id() == *code)
+    linters
+        .iter()
+        .copied()
+        .find(|linter| linter.as_linter().id() == *code)
 }
 
 #[cfg(test)]
@@ -325,7 +486,7 @@ fn collect_native_diagnostics(
                 unsupported.push(code);
                 continue;
             };
-            if producer.should_process_file_id(&sema, file_id) {
+            if producer.as_linter().should_process_file_id(&sema, file_id) {
                 selected_producers.push(producer);
             }
         }
@@ -336,13 +497,15 @@ fn collect_native_diagnostics(
         return Err(ExpandedLintError::UnsupportedDiagnostics { codes: unsupported });
     }
     let mut res = Vec::new();
-    let ctx = ExpandedLinterContext::new(db, file_id);
+    let mut ctx = ExpandedLinterContext::new(db, file_id);
+    ctx.lint_config = Some((config, source.is_test));
     if source.reports_diagnostics() {
         let _guard = in_flight::begin("native:linters");
         for producer in selected_producers {
+            let linter = producer.as_linter();
             let severity = LintSeverity::resolve(
-                configured_severity_override(config, &producer.id()),
-                producer,
+                configured_severity_override(config, &linter.id()),
+                linter,
                 &sema,
                 file_id,
             );
@@ -351,12 +514,15 @@ fn collect_native_diagnostics(
         res.extend(ctx.macro_diagnostics());
         res.extend(ctx.include_depth_diagnostics());
     }
+    if let Some(mode) = ctx.unsupported_mode.into_inner() {
+        return Err(ExpandedLintError::UnsupportedMode(mode));
+    }
     let labeled_syntax_errors = source.syntax_diagnostics();
     for diagnostic in &mut res {
         if !config.include_fixes {
             diagnostic.fixes = None;
         } else if expanded_linter(producers, &diagnostic.code)
-            .is_some_and(Linter::can_be_suppressed)
+            .is_some_and(|producer| producer.as_linter().can_be_suppressed())
         {
             let location = SuppressionFixLocation::at_offset(
                 source.parse.tree().syntax(),
@@ -406,6 +572,10 @@ fn only_a_registered_producer_can_skip_a_file() {
     }
 
     impl ExpandedLinter for SkipsFile {
+        fn as_linter(&self) -> &dyn Linter {
+            self
+        }
+
         fn diagnostics(
             &self,
             _ctx: &ExpandedLinterContext<'_>,
