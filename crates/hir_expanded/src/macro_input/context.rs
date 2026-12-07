@@ -168,13 +168,7 @@ impl ContextData {
     fn before_form(&self, id: FormId<ast::Form>) -> Option<Result<Definitions, MacroContextError>> {
         self.form_id_map.range(id)?;
         if let Some(failure) = self.analysis.failure_before(id) {
-            return Some(Err(match failure {
-                PreprocessorFailure::Include => MacroContextError::IncludeResolution,
-                PreprocessorFailure::Conditional => MacroContextError::ConditionalSelection,
-                PreprocessorFailure::RedefinedPredefined(name) => {
-                    MacroContextError::RedefinedPredefined { name }
-                }
-            }));
+            return Some(Err(failure.into()));
         }
         if let Some(error) = self.directive_error(id) {
             return Some(Err((*error).into()));
@@ -260,6 +254,16 @@ impl From<DirectiveError> for MacroContextError {
             DirectiveError::RedefinedPredefined(name) => Self::RedefinedPredefined { name },
             DirectiveError::NonLiteralModule => Self::NonLiteralModule,
             DirectiveError::DuplicateModule => Self::DuplicateModule,
+        }
+    }
+}
+
+impl From<PreprocessorFailure> for MacroContextError {
+    fn from(failure: PreprocessorFailure) -> Self {
+        match failure {
+            PreprocessorFailure::Include => Self::IncludeResolution,
+            PreprocessorFailure::Conditional => Self::ConditionalSelection,
+            PreprocessorFailure::RedefinedPredefined(name) => Self::RedefinedPredefined { name },
         }
     }
 }
@@ -693,14 +697,7 @@ fn function_imports(
     let file_id = fid.file_id(db);
     let analysis = expanded_preprocessor_analysis(db, fid, env.clone());
     if let Some(failure) = analysis.first_failure() {
-        return Err(match failure {
-            PreprocessorFailure::Include => MacroContextError::IncludeResolution,
-            PreprocessorFailure::Conditional => MacroContextError::ConditionalSelection,
-            PreprocessorFailure::RedefinedPredefined(name) => {
-                MacroContextError::RedefinedPredefined { name }
-            }
-        }
-        .into());
+        return Err(MacroContextError::from(failure).into());
     }
     if analysis.final_state.is_none() {
         return Err(MacroContextError::IncludeResolution.into());
@@ -786,6 +783,7 @@ pub fn test_only_form_ranges(
 #[cfg(test)]
 mod demand_tests;
 mod expansion;
+mod function_heads;
 #[cfg(test)]
 mod module_overlay_tests;
 pub use expansion::BuiltInMacroKind;
@@ -802,6 +800,8 @@ pub use expansion::MacroBoundaryIndex;
 pub use expansion::MacroBoundaryKind;
 pub use expansion::ParsedExpandedForm;
 pub use expansion::ParsedProjection;
+pub use function_heads::LocalFunctionDefinitions;
+pub(crate) use function_heads::local_function_definitions;
 
 #[cfg(test)]
 mod tests;

@@ -449,6 +449,14 @@ impl ExpandedProjection<'_> {
     }
 }
 
+pub(super) fn root_expanded_form_tree(
+    db: &dyn DefDatabase,
+    file_id: FileId,
+    form_id: FormId<ast::Form>,
+) -> Result<ast::SourceFile, ExpansionError> {
+    Ok(parsed::parse_expanded_form(db, file_id, form_id)?.tree())
+}
+
 /// Macro expansion for a shared physical form in the current database borrow.
 pub trait FormExpansion {
     fn expanded_form<'db>(&self, db: &'db Database) -> Result<ExpandedForm<'db>, ExpansionError>;

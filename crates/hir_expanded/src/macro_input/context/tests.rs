@@ -67,6 +67,140 @@ fn replacement(
 }
 
 #[test]
+fn local_function_definitions_index_active_heads_without_lowering_bodies() {
+    use hir::ExpandedClauseOrdinal;
+    use hir::NameArity;
+
+    let (db, file) = fixture(
+        r#"-module(main).
+-define(CLAUSES, generated(a) -> ok; generated(b) -> ok).
+-ifdef(NEVER_DEFINED).
+inactive() -> ok.
+-else.
+?CLAUSES.
+-endif.
+ordinary() -> ?UNRESOLVED."#,
+    );
+    let definitions = local_function_definitions(&db, file).unwrap();
+    let forms: Vec<_> = definitions.function_forms().collect();
+    let [generated, ordinary] = forms.as_slice() else {
+        panic!("expected two active physical forms, got {forms:?}");
+    };
+    let functions: FxHashMap<_, _> = definitions.functions().collect();
+    let name = |name, arity| NameArity::new(Name::from_erlang_service(name), arity);
+    let expected_generated = [
+        (*generated, ExpandedClauseOrdinal::new(0)),
+        (*generated, ExpandedClauseOrdinal::new(1)),
+    ];
+    let expected_ordinary = [(*ordinary, ExpandedClauseOrdinal::new(0))];
+    assert_eq_expected!(
+        expected_generated.as_slice(),
+        functions[&name("generated", 1)]
+    );
+    assert_eq_expected!(
+        expected_ordinary.as_slice(),
+        functions[&name("ordinary", 0)]
+    );
+    assert_eq_expected!(2, functions.len());
+}
+
+#[test]
+fn local_function_definitions_index_clauses_generated_by_a_body_macro() {
+    use hir::ExpandedClauseOrdinal;
+    use hir::NameArity;
+
+    use crate::macro_input::FormExpansion;
+
+    let (db, file) = Database::with_single_file(
+        r#"//- expect_parse_errors
+//- /app/src/main.erl
+-module(main).
+-define(TAIL, ok; f(b) -> ok).
+f(a) -> ?TAIL."#,
+    );
+    let definitions = db.def_map_local(file).unwrap();
+    let form = definitions.function_forms().next().unwrap();
+    let parsed = form.parsed_expanded_form(&db).unwrap();
+    assert_eq_expected!(2, parsed.function_clauses().unwrap().count());
+    let functions: FxHashMap<_, _> = definitions.functions().collect();
+    let expected_clauses = [
+        (form, ExpandedClauseOrdinal::new(0)),
+        (form, ExpandedClauseOrdinal::new(1)),
+    ];
+    assert_eq_expected!(
+        expected_clauses.as_slice(),
+        functions[&NameArity::new(Name::from_erlang_service("f"), 1)]
+    );
+    assert_eq_expected!(None, definitions.head_error);
+}
+
+#[test]
+fn local_function_definitions_keep_written_heads_when_body_expansion_fails() {
+    use hir::ExpandedClauseOrdinal;
+    use hir::NameArity;
+
+    use crate::macro_input::FormExpansion;
+
+    let (db, file) = fixture(
+        r#"-module(main).
+ordinary() -> ?UNRESOLVED."#,
+    );
+    let definitions = db.def_map_local(file).unwrap();
+    let form = definitions.function_forms().next().unwrap();
+    let functions: FxHashMap<_, _> = definitions.functions().collect();
+    let expected_clauses = [(form, ExpandedClauseOrdinal::new(0))];
+    assert_eq_expected!(
+        expected_clauses.as_slice(),
+        functions[&NameArity::new(Name::from_erlang_service("ordinary"), 0)]
+    );
+    assert_eq_expected!(None, definitions.head_error);
+    assert!(matches!(
+        form.parsed_expanded_form(&db),
+        Err(ExpansionError::Context(MacroContextError::Unresolved { name }))
+            if name.as_str() == "UNRESOLVED"
+    ));
+}
+
+#[test]
+fn local_function_definitions_stop_indexing_after_preprocessor_failure() {
+    use hir::NameArity;
+
+    use crate::macro_input::FormExpansion;
+
+    for (directive, expected_error) in [
+        (
+            r#"-include("missing.hrl")."#,
+            MacroContextError::IncludeResolution,
+        ),
+        (
+            "-if(unknown()).\n-endif.",
+            MacroContextError::ConditionalSelection,
+        ),
+    ] {
+        let (db, file) = fixture(&format!(
+            "-module(main).\nbefore() -> ok.\n{directive}\nafterwards() -> ok.\n-callback later() -> ok."
+        ));
+        let definitions = db.def_map_local(file).unwrap();
+        let expected_name = NameArity::new(Name::from_erlang_service("before"), 0);
+        let names: Vec<_> = definitions.functions().map(|(name, _)| name).collect();
+        assert_eq_expected!(vec![&expected_name], names);
+        assert!(!definitions.has_callbacks);
+        let expected_head_error = Some(ExpansionError::Context(expected_error.clone()));
+        assert_eq_expected!(expected_head_error, definitions.head_error);
+
+        let forms: Vec<_> = definitions.function_forms().collect();
+        let [before, after] = forms.as_slice() else {
+            panic!("expected both physical function forms, got {forms:?}");
+        };
+        assert!(before.parsed_expanded_form(&db).is_ok());
+        assert!(matches!(
+            after.parsed_expanded_form(&db),
+            Err(ExpansionError::Context(error)) if error == expected_error
+        ));
+    }
+}
+
+#[test]
 fn expanded_function_imports_follow_the_incoming_header_condition() {
     use hir::NameArity;
 

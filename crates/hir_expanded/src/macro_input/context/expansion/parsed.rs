@@ -109,6 +109,12 @@ pub(super) struct ParsedData {
     sources: Vec<InFile<FormId<ast::Form>>>,
 }
 
+impl ParsedData {
+    pub(super) fn tree(&self) -> ast::SourceFile {
+        self.parse.tree()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PackedSource {
     anchor: u32,

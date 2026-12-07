@@ -128,7 +128,7 @@ impl FunctionDefId {
 
 /// Index functions by name and arity using the backend's definition references.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FunctionIndex<Definition> {
+pub struct FunctionIndex<Definition> {
     definitions: FxHashMap<NameArity, Definition>,
 }
 
@@ -149,7 +149,8 @@ impl<Definition> FunctionIndex<Definition> {
         self.definitions.get(name)
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&NameArity, &Definition)> {
+    /// Iterate the indexed names and their definition references.
+    pub fn iter(&self) -> impl Iterator<Item = (&NameArity, &Definition)> {
         self.definitions.iter()
     }
 
@@ -170,6 +171,13 @@ impl<Definition> FunctionIndex<Definition> {
                 .iter()
                 .map(|(&name, definition)| (name, definition.clone())),
         );
+    }
+}
+
+impl<Clause> FunctionIndex<Vec<Clause>> {
+    /// Append a clause to its function in the order supplied by the caller.
+    pub fn record_clause(&mut self, name: NameArity, clause: Clause) {
+        self.definitions.entry(name).or_default().push(clause);
     }
 }
 

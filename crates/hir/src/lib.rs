@@ -60,6 +60,7 @@ pub use body::TypeBody;
 pub use def_map::DefMap;
 pub use def_map::FunctionDefId;
 pub use def_map::FunctionImports;
+pub use def_map::FunctionIndex;
 pub use def_map::def_map_includes;
 pub use diagnostics::Diagnostic;
 pub use diagnostics::DiagnosticMessage;

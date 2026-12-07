@@ -363,6 +363,7 @@ pub use context::ExpandedTokenOrigin;
 pub use context::ExpansionError;
 pub use context::ExpansionId;
 pub use context::FormExpansion;
+pub use context::LocalFunctionDefinitions;
 pub use context::MacroBoundary;
 pub use context::MacroBoundaryIndex;
 pub use context::MacroBoundaryKind;
@@ -370,6 +371,7 @@ pub use context::MacroContextError;
 pub use context::ParsedExpandedForm;
 pub use context::ParsedProjection;
 pub use context::include_depth_errors;
+pub(crate) use context::local_function_definitions;
 pub use context::macro_directive_errors;
 pub use context::test_only_form_ranges;
 
