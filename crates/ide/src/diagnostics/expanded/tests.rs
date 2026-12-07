@@ -598,6 +598,51 @@ fn check_w0053_parity(config: &DiagnosticsConfig, source: &str) {
 }
 
 #[test]
+fn w0014_legacy_and_expanded_agree_on_cross_node_calls() {
+    let source = r#"
+-module(main).
+-export([f/1]).
+-define(REMOTE(Node), rpc:call(Node, sample, ping, [])).
+f(Node) ->
+    spawn(fun() -> ok end),
+    spawn(Node, fun() -> ok end),
+%%  ^^^^^ error: W0014: Production code must not use cross node eval (e.g. `rpc:call()`)
+    ?REMOTE(Node),
+%%  ^^^^^^^^^^^^^ error: W0014: Production code must not use cross node eval (e.g. `rpc:call()`)
+    erpc:call(Node, sample, ping, []),
+%%  ^^^^^^^^^ error: W0014: Production code must not use cross node eval (e.g. `rpc:call()`)
+    other:call(Node, sample, ping, []),
+    % elp:ignore W0014
+    rpc:call(Node, sample, ping, []).
+"#;
+    let mut lint = LintConfig::default();
+    lint.linters.insert(
+        DiagnosticCode::CrossNodeEval,
+        LinterConfig {
+            config: Some(LinterTraitConfig::FunctionCallLinterConfig(
+                FunctionCallLinterConfig {
+                    include: Some(vec![FunctionMatch::m("erpc")]),
+                    ..FunctionCallLinterConfig::default()
+                },
+            )),
+            ..LinterConfig::default()
+        },
+    );
+    let config = DiagnosticsConfig::default()
+        .configure_diagnostics(&lint, &["W0014".to_owned()], &[])
+        .unwrap()
+        .set_include_fixes(false);
+    let (db, fixture) = RootDatabase::with_fixture(source);
+    let file = fixture.file_id();
+    let diagnostics =
+        super::super::native_diagnostics(&db, &config, &DiagnosticsTrigger::Cli, &Vec::new(), file);
+    let actual = convert_diagnostics_to_annotations(diagnostics.iter().cloned().collect());
+    let files = [FileAnnotations::new(&fixture, file, actual)];
+    assert_fixture_annotations(&db, source, fixture.files.len(), &files);
+    check_expanded_diagnostics(&config, source);
+}
+
+#[test]
 fn w0049_legacy_and_expanded_agree_on_set_constructors() {
     let source = r#"
 //- /app/src/main.erl

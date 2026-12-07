@@ -409,6 +409,7 @@ const EXPANDED_LINTERS: &[&dyn ExpandedLinter] = &[
     &ExpandedFunctionCalls::static_rule(&super::sets_version_2::LINTER),
     &ExpandedFunctionCalls::static_rule(&super::no_size::LINTER),
     &ExpandedFunctionCalls::static_rule(&super::no_error_logger::LINTER),
+    &ExpandedFunctionCalls::static_rule(&super::cross_node_eval::LINTER),
 ];
 
 pub(super) fn lint_codes() -> impl Iterator<Item = DiagnosticCode> {
