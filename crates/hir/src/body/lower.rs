@@ -1881,6 +1881,9 @@ impl<'a> Ctx<'a> {
             ast::ExprMax::ParenExpr(paren_expr) => {
                 if let Some(inner_expr) = paren_expr.expr() {
                     let expr_id = self.lower_expr(&inner_expr);
+                    if let Some(cast_type) = paren_expr.cast_type().and_then(|cast| cast.ty()) {
+                        self.lower_type_expr(&cast_type);
+                    }
                     self.alloc_expr(Expr::Paren { expr: expr_id }, Some(expr))
                 } else {
                     self.alloc_expr(Expr::Missing, Some(expr))

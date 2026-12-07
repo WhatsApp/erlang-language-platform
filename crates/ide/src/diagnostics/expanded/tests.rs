@@ -463,6 +463,35 @@ from_header() -> garbage_collect().
 }
 
 #[test]
+fn w0047_finds_a_call_inside_an_expanded_checked_cast() {
+    check_expanded_diagnostics(
+        &config(&["W0047"]).set_include_fixes(false),
+        r#"
+-module(main).
+-export([f/0]).
+-define(CHECKED_CAST(Expr, Type), (Expr :: Type)).
+f() -> ?CHECKED_CAST(garbage_collect(), boolean()).
+%%                   ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+"#,
+    );
+}
+
+#[test]
+fn w0047_finds_a_call_inside_an_expanded_unchecked_cast() {
+    check_expanded_diagnostics(
+        &config(&["W0047"]).set_include_fixes(false),
+        r#"
+-module(main).
+-export([f/0]).
+-define(UNCHECKED_CAST(Expr, Type), (Expr :> Type)).
+-define(DYNAMIC_CAST(Expr), ?UNCHECKED_CAST(Expr, dynamic())).
+f() -> ?DYNAMIC_CAST(garbage_collect()).
+%%                   ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+"#,
+    );
+}
+
+#[test]
 fn w0047_returns_partial_findings_with_an_expansion_failure() {
     let source = r#"
 -module(main).
