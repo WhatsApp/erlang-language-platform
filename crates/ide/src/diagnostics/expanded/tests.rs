@@ -598,6 +598,48 @@ fn check_w0053_parity(config: &DiagnosticsConfig, source: &str) {
 }
 
 #[test]
+fn w0049_legacy_and_expanded_agree_on_set_constructors() {
+    let source = r#"
+//- /app/src/main.erl
+-module(main).
+-export([f/0]).
+-define(NEW(), sets:new()).
+f() ->
+    sets:new(),
+%%  ^^^^^^^^ warning: W0049: Prefer `[{version, 2}]` when constructing a set.
+    sets:from_list([]),
+%%  ^^^^^^^^^^^^^^ warning: W0049: Prefer `[{version, 2}]` when constructing a set.
+    ?NEW(),
+%%  ^^^^^^ warning: W0049: Prefer `[{version, 2}]` when constructing a set.
+    sets:new([{version, 2}]),
+    sets:from_list([], [{version, 2}]),
+    % elp:ignore W0049
+    sets:new().
+"#;
+    // Exercise positive matching even on OTP versions where v2 is the default.
+    let mut lint = LintConfig::default();
+    lint.linters.insert(
+        DiagnosticCode::SetsVersion2,
+        LinterConfig {
+            is_enabled: Some(true),
+            ..LinterConfig::default()
+        },
+    );
+    let config = DiagnosticsConfig::default()
+        .configure_diagnostics(&lint, &["W0049".to_owned()], &[])
+        .unwrap()
+        .set_include_fixes(false);
+    let (db, fixture) = RootDatabase::with_fixture(source);
+    let file = fixture.file_id();
+    let diagnostics =
+        super::super::native_diagnostics(&db, &config, &DiagnosticsTrigger::Cli, &Vec::new(), file);
+    let actual = convert_diagnostics_to_annotations(diagnostics.iter().cloned().collect());
+    let files = [FileAnnotations::new(&fixture, file, actual)];
+    assert_fixture_annotations(&db, source, fixture.files.len(), &files);
+    check_expanded_diagnostics(&config, source);
+}
+
+#[test]
 fn w0050_legacy_and_expanded_agree_on_size_calls() {
     // The shared matcher also matches a local `size/1` today, even with
     // auto-import disabled. Keep that Legacy behavior in this port.
