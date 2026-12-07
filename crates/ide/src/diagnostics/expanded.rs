@@ -38,7 +38,7 @@ use hir::preprocessor::DirectiveError;
 use thiserror::Error;
 
 use super::*;
-use crate::codemod_helpers::match_function_call;
+use crate::codemod_helpers::find_calls_in_clause;
 
 /// Lint work the Expanded backend cannot answer yet; never an empty success.
 #[derive(Clone, Debug, PartialEq, Error)]
@@ -329,24 +329,17 @@ impl<T: FunctionCallLinter<Context = ()> + 'static> ExpandedLinter for ExpandedF
                     continue;
                 };
                 for clause in clauses {
-                    let body = clause.body();
-                    body.fold(
-                        Strategy {
-                            macros: MacroStrategy::ExpandButIncludeMacroCall,
-                            parens: ParenStrategy::InvisibleParens,
-                        },
-                        (),
-                        &mut |(), item| {
-                            let AnyExprId::Expr(expr) = item.item_id else {
-                                return;
-                            };
-                            let Some((target, args, _, _)) =
-                                match_function_call(item, &body.body, matcher, excluded, |_| None)
-                            else {
+                    find_calls_in_clause(
+                        clause.body(),
+                        matcher,
+                        excluded,
+                        |_| None,
+                        |matched| {
+                            let AnyExprId::Expr(expr) = matched.item_id else {
                                 return;
                             };
                             let Some(Some(range)) =
-                                ctx.form_result(call_display_range(&clause, expr, target))
+                                ctx.form_result(call_display_range(&clause, expr, matched.target))
                             else {
                                 return;
                             };
@@ -354,7 +347,8 @@ impl<T: FunctionCallLinter<Context = ()> + 'static> ExpandedLinter for ExpandedF
                                 && !test_ranges
                                     .iter()
                                     .any(|test| test.contains_range(range.range))
-                                && let Some(context) = (self.check_match)(&body.body, &args)
+                                && let Some(context) =
+                                    (self.check_match)(&clause.body().body, &matched.args)
                                 && reported_ranges.insert(range.range)
                             {
                                 diagnostics.push(call_diagnostic(

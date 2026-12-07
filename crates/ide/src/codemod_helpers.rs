@@ -25,6 +25,7 @@ use hir::Body;
 use hir::CallTarget;
 use hir::Expr;
 use hir::ExprId;
+use hir::FunctionClauseBody;
 use hir::FunctionDef;
 use hir::HirIdx;
 use hir::InFile;
@@ -33,7 +34,6 @@ use hir::Literal;
 use hir::MaybeExpr;
 use hir::Semantic;
 use hir::Strategy;
-use hir::fold::AnyCallBackCtx;
 use hir::fold::MacroStrategy;
 use hir::fold::ParenStrategy;
 use hir::fold::ParentId;
@@ -608,33 +608,66 @@ pub enum UseRange {
     NameOnly,
 }
 
-pub(crate) fn match_function_call<'a, T>(
-    item: AnyCallBackCtx<'_>,
-    body: &Body,
-    matcher: &FunctionMatcher<'a, T>,
-    excluded: &FunctionMatcher<'a, T>,
+pub(crate) struct MatchedCall<'a, T> {
+    pub item_id: AnyExprId,
+    pub macro_call_id: Option<AnyExprId>,
+    pub parents: &'a Vec<ParentId>,
+    pub target: CallTarget<ExprId>,
+    pub args: Args,
+    pub mfa: &'a FunctionMatch,
+    pub t: &'a T,
+}
+
+/// Walk a lowered clause and report matching calls and fun captures in HIR order.
+pub(crate) fn find_calls_in_clause<T>(
+    clause: &FunctionClauseBody,
+    matcher: &FunctionMatcher<'_, T>,
+    excluded: &FunctionMatcher<'_, T>,
     expr_type: impl Fn(&ExprId) -> Option<eqwalizer::types::Type>,
-) -> Option<(CallTarget<ExprId>, Args, &'a FunctionMatch, &'a T)> {
-    let (target, args) = match item.item {
-        AnyExpr::Expr(Expr::CaptureFun { target, arity }) => match &body[arity] {
-            Expr::Literal(Literal::Integer(arity)) => (target, Args::Arity(arity.value as u32)),
-            _ => return None,
+    mut on_match: impl FnMut(MatchedCall<'_, T>),
+) {
+    let body = &clause.body;
+    clause.fold(
+        Strategy {
+            macros: MacroStrategy::ExpandButIncludeMacroCall,
+            parens: ParenStrategy::InvisibleParens,
         },
-        AnyExpr::Expr(Expr::Call { target, args }) => (target, Args::Args(args)),
-        _ => return None,
-    };
-    let arity = args.arity();
-    let args_slice = Some(args.as_slice());
-    if !excluded.is_empty()
-        && excluded
-            .get_match_with_types(&target, arity, args_slice, body, &expr_type)
-            .is_some()
-    {
-        return None;
-    }
-    let (pattern, data) =
-        matcher.get_match_with_types(&target, arity, args_slice, body, expr_type)?;
-    Some((target, args, pattern, data))
+        (),
+        &mut |(), ctx| {
+            let (target, args) = match ctx.item {
+                AnyExpr::Expr(Expr::CaptureFun { target, arity }) => match &body[arity] {
+                    Expr::Literal(Literal::Integer(arity)) => {
+                        (target, Args::Arity(arity.value as u32))
+                    }
+                    _ => return,
+                },
+                AnyExpr::Expr(Expr::Call { target, args }) => (target, Args::Args(args)),
+                _ => return,
+            };
+            let arity = args.arity();
+            let args_slice = Some(args.as_slice());
+            if !excluded.is_empty()
+                && excluded
+                    .get_match_with_types(&target, arity, args_slice, body, &expr_type)
+                    .is_some()
+            {
+                return;
+            }
+            if let Some((mfa, t)) =
+                matcher.get_match_with_types(&target, arity, args_slice, body, &expr_type)
+            {
+                on_match(MatchedCall {
+                    item_id: ctx.item_id,
+                    macro_call_id: ctx.in_macro.map(|(hir_idx, _)| hir_idx.idx),
+                    parents: ctx.parents,
+                    target,
+                    args,
+                    mfa,
+                    t,
+                });
+            }
+        },
+    );
 }
 
 pub(crate) fn find_call_in_function_with_matchers<CallCtx, MakeCtx, Res>(
@@ -647,37 +680,28 @@ pub(crate) fn find_call_in_function_with_matchers<CallCtx, MakeCtx, Res>(
     make: Make<MakeCtx, Res>,
 ) -> Option<()> {
     let def_fb = def.in_function_body(sema, def);
-    def_fb.clone().fold_function(
-        Strategy {
-            macros: MacroStrategy::ExpandButIncludeMacroCall,
-            parens: ParenStrategy::InvisibleParens,
-        },
-        (),
-        &mut |acc, clause_id, ctx| {
-            let body = &def_fb[clause_id].body;
-            let parents = ctx.parents;
-            let in_macro = ctx.in_macro;
-            let item_id = ctx.item_id;
-            if let Some((target, args, mfa, t)) =
-                match_function_call(ctx, body, matcher, excluded_matcher, |arg| {
-                    sema.expr_type(body, arg)
-                })
-            {
-                let in_clause = &def_fb.in_clause(clause_id);
+    for (clause_id, clause) in def_fb.clauses() {
+        find_calls_in_clause(
+            clause,
+            matcher,
+            excluded_matcher,
+            |arg| sema.expr_type(&clause.body, arg),
+            |matched| {
+                let in_clause = def_fb.in_clause(clause_id);
                 let context = CheckCallCtx {
                     sema,
-                    mfa,
-                    parents,
-                    t,
-                    target: &target,
-                    args: &args,
+                    mfa: matched.mfa,
+                    parents: matched.parents,
+                    t: matched.t,
+                    target: &matched.target,
+                    args: &matched.args,
                     in_clause,
                 };
                 if let Some(extra) = check_call(context) {
-                    let call_expr_id = in_macro.map_or(item_id, |(hir_idx, _)| hir_idx.idx);
+                    let call_expr_id = matched.macro_call_id.unwrap_or(matched.item_id);
                     if let Some(range) = def_fb.range_for_any(clause_id, call_expr_id) {
-                        let range_surface_mf = if in_macro.is_none() {
-                            target.range(in_clause)
+                        let range_surface_mf = if matched.macro_call_id.is_none() {
+                            matched.target.range(in_clause)
                         } else {
                             // Use the full range of the written macro call.
                             None
@@ -685,8 +709,8 @@ pub(crate) fn find_call_in_function_with_matchers<CallCtx, MakeCtx, Res>(
                         if let Some(diag) = make(MatchCtx {
                             sema,
                             def_fb: in_clause,
-                            target: &target,
-                            args: &args,
+                            target: &matched.target,
+                            args: &matched.args,
                             extra: &extra,
                             range_surface_mf,
                             range,
@@ -695,10 +719,9 @@ pub(crate) fn find_call_in_function_with_matchers<CallCtx, MakeCtx, Res>(
                         }
                     }
                 }
-            }
-            acc
-        },
-    );
+            },
+        );
+    }
     Some(())
 }
 
