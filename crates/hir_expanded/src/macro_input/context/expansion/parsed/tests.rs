@@ -870,6 +870,19 @@ fn direct_forms_parse_without_boundaries() {
 }
 
 #[test]
+fn expanded_dynamic_pattern_marker_is_not_stringification() {
+    let (db, _, form) = setup("-define(DYN, :?).\nf(_ = ?DYN) -> ok.");
+    let parsed = parsed(&db, &form);
+    assert!(
+        parsed
+            .syntax()
+            .descendants()
+            .any(|node| node.kind() == SyntaxKind::DYN_PATTERN_MARKER)
+    );
+    assert_eq_expected!(1, parsed.function_clauses().unwrap().count());
+}
+
+#[test]
 fn expanded_syntax_errors_are_explicit() {
     let (db, _, form) = setup(
         r#"-define(CLAUSE, a -> b).

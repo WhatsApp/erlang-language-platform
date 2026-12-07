@@ -264,8 +264,16 @@ fn parse_expanded_form_interned(
     let mut source_indices = FxHashMap::default();
     let mut offset = TextSize::from(0);
     for token in &expanded.tokens {
-        // Macro calls and stringification start with a standalone `?` token.
-        if token.kind == SyntaxKind::ANON_QMARK {
+        // A question mark is only legal in macro-free syntax as part of `:?`.
+        if token.kind == SyntaxKind::ANON_QMARK
+            && !data
+                .parse
+                .syntax_node()
+                .token_at_offset(offset)
+                .right_biased()
+                .and_then(|token| token.parent())
+                .is_some_and(|parent| parent.kind() == SyntaxKind::DYN_PATTERN_MARKER)
+        {
             return Err(ExpansionError::ExpandedSyntax);
         }
         let next_origin = u32::try_from(data.origins.len()).expect("origin indices fit in u32");

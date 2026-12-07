@@ -1006,6 +1006,7 @@ impl<'input> Engine<'input> {
         }
         if expanded.iter().enumerate().any(|(index, token)| {
             token.kind == SyntaxKind::ANON_QMARK
+                && !is_dynamic_pattern_marker(&expanded, index)
                 && !macro_name_index(&expanded, index)
                     .is_some_and(|name| function::kind(&expanded[name]).is_some())
         }) {
@@ -1310,6 +1311,14 @@ fn token_text_bytes(tokens: &[TokenData]) -> usize {
     tokens.iter().fold(0_usize, |bytes, token| {
         bytes.saturating_add(token.text().len())
     })
+}
+
+fn is_dynamic_pattern_marker(tokens: &[TokenData], question: usize) -> bool {
+    // EPP matches the preprocessed token sequence across trivia and source boundaries.
+    tokens[..question]
+        .iter()
+        .rfind(|token| !token.kind.is_trivia())
+        .is_some_and(|token| token.kind == SyntaxKind::ANON_COLON)
 }
 
 fn scanned_argument_source(tokens: &[TokenData], range: Range<usize>) -> Option<PhysicalSource> {

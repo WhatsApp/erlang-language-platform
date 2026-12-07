@@ -138,12 +138,14 @@ fn compare_last_form(fixture: &str) -> Vec<Vec<EppToken>> {
     ));
 
     let expanded = form.expanded_form(&db).expect("selected form must expand");
-    assert!(
+    if expanded
+        .tokens()
+        .any(|token| token.kind() == SyntaxKind::ANON_QMARK)
+    {
         expanded
-            .tokens()
-            .all(|token| token.kind() != SyntaxKind::ANON_QMARK),
-        "Expanded must not leave a macro for the native rescan to resolve"
-    );
+            .parse()
+            .expect("remaining question marks must belong to parsed dynamic pattern markers");
+    }
     let rendered = expanded.text();
     let scan_text = format!("-{BEGIN}(true).\n{rendered}\n-{END}(true).\n");
     // Do not supply the original macro definitions or configured names again:
@@ -196,6 +198,49 @@ fn live_epp_matches_nested_overloads_stringification_and_token_boundaries() {
             .windows(2)
             .any(|pair| { pair[0].category == "-" && pair[1].category == "-" })
     );
+}
+
+#[test]
+fn live_epp_matches_dynamic_pattern_markers() {
+    let native = compare_last_form(
+        r#"
+        //- /app/src/main.erl
+        -module(main).
+        -define(DYN, : ?).
+        -define(DYN_COMMENT, : % comment inside the macro
+          ?).
+        -define(F, target).
+        f(_ = :?, _ = : ?, _ = : % comment in the clause
+          ?, _ = ?DYN, _ = ?DYN_COMMENT) ->
+            m : ?F().
+        "#,
+    );
+    assert_eq_expected!(
+        5,
+        native[0]
+            .iter()
+            .filter(|token| token.category == ":?")
+            .count()
+    );
+    assert!(
+        native[0]
+            .iter()
+            .any(|token| { token.symbol == Some(EppTokenSymbol::Atom("target".into())) })
+    );
+}
+
+#[test]
+fn live_epp_matches_dynamic_pattern_marker_across_macro_boundary() {
+    let native = compare_last_form(
+        r#"
+        //- expect_parse_errors
+        //- /app/src/main.erl
+        -module(main).
+        -define(COLON, :).
+        f(_ = ?COLON ?) -> ok.
+        "#,
+    );
+    assert!(native[0].iter().any(|token| token.category == ":?"));
 }
 
 #[test]
