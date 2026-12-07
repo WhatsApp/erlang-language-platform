@@ -21,6 +21,9 @@ though you can make them significant (see
 [Macro and parenthesis handling](#macro-and-parenthesis-handling)). A single
 pattern reliably finds code that a pile of regular expressions never could.
 
+`elp search` also accepts [ast-grep](ast-grep.md) patterns, with `--ast-grep`.
+They match types and specs as well as code, and can rewrite the matches.
+
 :::tip
 
 If you only remember one thing: a pattern is just **Erlang code with
@@ -198,9 +201,10 @@ are never mistaken for a label.
 The SSR rule grammar also accepts a replacement template, written
 `ssr: SEARCH ==>> REPLACE.`. **Replacement is not currently implemented** — the
 `==>>` template is parsed, but no tool acts on it yet. SSR is search-only today:
-`elp search` / `elp ssr` *matches* code and never rewrites it.
+with SSR patterns, `elp search` / `elp ssr` *matches* code and never rewrites it.
+To rewrite code, use [ast-grep patterns](ast-grep.md#rewriting) with `--rewrite`.
 
-So think of `elp search` as *grep for syntax trees*, not sed. (ELP's own linters
+So think of SSR as *grep for syntax trees*, not sed. (ELP's own linters
 do detect and fix code, but they apply their own fixes rather than the SSR
 `==>>` template — see [Patterns in linters](#patterns-in-linters).)
 
@@ -312,6 +316,8 @@ meck:expect(_@Mod, _@Fun, _@Impl) where is_function(_@Impl)
 
 ## See also
 
+- [Searching with ast-grep](ast-grep.md) — the other pattern language of
+  `elp search`, which can also rewrite code.
 - [Find References](find-references.md) — the complementary "where is this symbol
   used" feature.
 - `elp search --help` — the same cheat-sheet, always in sync with your installed
