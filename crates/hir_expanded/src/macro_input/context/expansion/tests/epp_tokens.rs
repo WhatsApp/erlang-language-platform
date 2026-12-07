@@ -323,6 +323,23 @@ fn live_epp_matches_line_and_explicit_predefinition_overrides() {
 }
 
 #[test]
+fn live_epp_distinguishes_fun_types_from_fun_blocks_in_macro_arguments() {
+    let native = compare_last_form(
+        r#"
+        //- /app/src/main.erl
+        -module(main).
+        -define(CAST(Expr, Type), (Expr :> Type)).
+        -define(PAIR(A, B), {A, B}).
+        f() -> ?PAIR(
+            ?CAST(fun(X) when is_atom(X) -> X, ok end, fun((atom()) -> atom())),
+            ?CAST(fun F(X) -> X, ok end, fun())
+        ).
+        "#,
+    );
+    assert_eq_expected!(1, native.len());
+}
+
+#[test]
 fn live_epp_uses_nested_includes_and_configured_macros() {
     let native = compare_last_form(
         r#"
