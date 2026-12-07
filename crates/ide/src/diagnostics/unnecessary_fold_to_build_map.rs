@@ -505,4 +505,23 @@ mod tests {
             "#,
         )
     }
+
+    #[test]
+    fn does_not_panic_for_macro_expanding_to_multiple_clauses() {
+        // Regression test: a top-level macro that expands to several function
+        // clauses used to make the SSR matcher index an expression id that was
+        // out of bounds for the body it resolved against, panicking the whole
+        // lint run.
+        let fixture = r#"
+         //- /src/main.erl
+         -module(main).
+
+         -define(CLAUSES,
+                 f(a) -> ok;
+                 f(B) -> {B}).
+
+         ?CLAUSES.
+            "#;
+        check_diagnostics(fixture);
+    }
 }

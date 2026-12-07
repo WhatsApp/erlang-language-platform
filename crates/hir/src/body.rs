@@ -133,6 +133,47 @@ impl FoldBody<'_> {
             AnyExprId::Term(term_id) => AnyExprRef::Term(&self[term_id]),
         }
     }
+
+    /// Like [`FoldBody::get_any`], but resolves through the arena without
+    /// panicking when the id does not resolve in this body.
+    ///
+    /// Ids handed to the SSR matcher can originate from a different body than
+    /// the one being looked up in (for example when a top-level macro expands to
+    /// several function clauses that share a `FunctionClauseId` but own
+    /// separate bodies). Callers walking nodes should treat an unresolvable id
+    /// as "no node" instead of indexing out of bounds.
+    pub fn try_get_any(&self, id: AnyExprId) -> Option<AnyExprRef<'_>> {
+        match id {
+            AnyExprId::Expr(expr_id) => {
+                let idx = expr_id.into_raw().into_u32() as usize;
+                if idx >= self.body.exprs.len() {
+                    return None;
+                }
+                Some(AnyExprRef::Expr(&self[expr_id]))
+            }
+            AnyExprId::Pat(pat_id) => {
+                let idx = pat_id.into_raw().into_u32() as usize;
+                if idx >= self.body.pats.len() {
+                    return None;
+                }
+                Some(AnyExprRef::Pat(&self[pat_id]))
+            }
+            AnyExprId::TypeExpr(type_id) => {
+                let idx = type_id.into_raw().into_u32() as usize;
+                if idx >= self.body.type_exprs.len() {
+                    return None;
+                }
+                Some(AnyExprRef::TypeExpr(&self[type_id]))
+            }
+            AnyExprId::Term(term_id) => {
+                let idx = term_id.into_raw().into_u32() as usize;
+                if idx >= self.body.terms.len() {
+                    return None;
+                }
+                Some(AnyExprRef::Term(&self[term_id]))
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

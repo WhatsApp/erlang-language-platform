@@ -1750,7 +1750,11 @@ pub(crate) fn node_kind(body: &FoldBody, code: &SubId) -> Option<NodeKind> {
     let SubId::AnyExprId(any_expr_id) = code else {
         return None;
     };
-    match body.get_any(*any_expr_id) {
+    let Some(resolved) = body.try_get_any(*any_expr_id) else {
+        // The id does not resolve in this body; treat it as unmatchable.
+        return None;
+    };
+    match resolved {
         AnyExprRef::Expr(expr) => match expr {
             Expr::Literal(lit) => literal_kind(lit),
             Expr::Var(_) => Some(NodeKind::Var),
@@ -1832,7 +1836,10 @@ impl SubId {
 
     pub fn variant_str(&self, body: &FoldBody) -> Cow<'static, str> {
         match self {
-            SubId::AnyExprId(e) => Cow::Borrowed(body.get_any(*e).variant_str()),
+            SubId::AnyExprId(e) => {
+                let resolved = body.try_get_any(*e).map(|resolved| resolved.variant_str());
+                resolved.map_or_else(|| Cow::Borrowed("Node::Unresolved"), |s| Cow::Borrowed(s))
+            }
             SubId::Atom(atom) => {
                 if atom.is_ssr_placeholder() {
                     Cow::Borrowed("Atom::SsrPlaceholder")
