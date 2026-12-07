@@ -8,9 +8,6 @@
  * above-listed licenses.
  */
 
-use std::process::Command;
-use std::process::Stdio;
-
 use anyhow::Result;
 use elp::cli::Cli;
 
@@ -21,17 +18,30 @@ pub fn dialyze_all(args: &DialyzeAll, cli: &mut dyn Cli) -> Result<()> {
     do_dialyze_all(args, cli)
 }
 
-pub fn do_dialyze_all(_args: &DialyzeAll, _cli: &mut dyn Cli) -> Result<()> {
-    let mut cmd = Command::new("/usr/bin/env");
-    cmd.arg("bash")
-        .arg("-c")
-        .arg("dialyzer-run 2>&1")
-        // We let the command act on stdio directly, since we don't need to access it
-        .stdin(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .stdout(Stdio::inherit());
+pub fn do_dialyze_all(_args: &DialyzeAll, cli: &mut dyn Cli) -> Result<()> {
+    cli.info(
+        "Warning: elp dialyze-all is deprecated, no longer runs Dialyzer, and will be removed in a future release.",
+    )?;
+    Ok(())
+}
 
-    let mut child = cmd.spawn()?;
+#[cfg(test)]
+mod tests {
+    use elp::cli::Fake;
+    use elp_ide::elp_ide_db::elp_base_db::assert_eq_expected;
 
-    Ok(child.wait().map(|_exit_code| ())?)
+    use super::*;
+
+    #[test]
+    fn dialyze_all_warns_without_stdout() {
+        let mut cli = Fake::default();
+        dialyze_all(&DialyzeAll {}, &mut cli).expect("deprecated subcommand should succeed");
+        let (stdout, stderr) = cli.to_strings();
+
+        assert_eq_expected!("", stdout);
+        assert_eq_expected!(
+            "Warning: elp dialyze-all is deprecated, no longer runs Dialyzer, and will be removed in a future release.\n",
+            stderr
+        );
+    }
 }
