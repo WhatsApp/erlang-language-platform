@@ -556,6 +556,176 @@ fn w0047_typed_patterns_fail_explicitly_for_inclusion_and_exclusion() {
     }
 }
 
+#[track_caller]
+fn check_w0053_parity(config: &DiagnosticsConfig, source: &str) {
+    let (db, fixture) = RootDatabase::with_fixture(source);
+    let file = fixture.file_id();
+    let diagnostics =
+        super::super::native_diagnostics(&db, config, &DiagnosticsTrigger::Cli, &Vec::new(), file);
+    let actual = convert_diagnostics_to_annotations(diagnostics.iter().cloned().collect());
+    let files = [FileAnnotations::new(&fixture, file, actual)];
+    assert_fixture_annotations(&db, source, fixture.files.len(), &files);
+    check_expanded_diagnostics(config, source);
+}
+
+#[test]
+fn w0053_legacy_and_expanded_agree_on_static_targets_and_suppression() {
+    check_w0053_parity(
+        &config(&["W0053"]),
+        r#"
+//- /app/src/main.erl
+-module(main).
+-export([check/2]).
+-include("logging.hrl").
+check(Module, Function) ->
+    error_logger:error_msg("oops"),
+%%  ^^^^^^^^^^^^^^^^^^^^^^ error: W0053: The `error_logger` module is deprecated.
+%%                       | 💡 <suppression>
+    error_logger:warning_msg("~p", [oops]),
+%%  ^^^^^^^^^^^^^^^^^^^^^^^^ error: W0053: The `error_logger` module is deprecated.
+%%                         | 💡 <suppression>
+    error_msg("imported"),
+%%  ^^^^^^^^^^^^^^^^^^^^^ error: W0053: The `error_logger` module is deprecated.
+%%                      | 💡 <suppression>
+    ?LOG(),
+%%  ^^^^^^ error: W0053: The `error_logger` module is deprecated.
+%%       | 💡 <suppression>
+    {fun error_logger:error_msg/1,
+%%       ^^^^^^^^^^^^^^^^^^^^^^ error: W0053: The `error_logger` module is deprecated.
+%%                            | 💡 <suppression>
+     fun error_msg/1},
+%%   ^^^^^^^^^^^^^^^ error: W0053: The `error_logger` module is deprecated.
+%%                 | 💡 <suppression>
+    Module:error_msg("dynamic module"),
+    error_logger:Function("dynamic function"),
+%%  ^^^^^^^^^^^^^^^^^^^^^ error: W0053: The `error_logger` module is deprecated.
+%%                      | 💡 <suppression>
+    other:error_msg("other module"),
+    warning_msg("local"),
+    % elp:ignore W0053
+    error_logger:error_msg("suppressed").
+warning_msg(_) -> ok.
+//- /app/src/logging.hrl
+-import(error_logger, [error_msg/1]).
+-define(LOG(), error_logger:info_msg("macro")).
+//- /app/src/error_logger.erl
+-module(error_logger).
+-export([error_msg/1, warning_msg/2, info_msg/1]).
+error_msg(_) -> ok.
+warning_msg(_, _) -> ok.
+info_msg(_) -> ok.
+"#,
+    );
+}
+
+#[test]
+fn w0053_legacy_and_expanded_agree_on_configured_patterns_and_severity() {
+    let mut lint = LintConfig::default();
+    lint.linters.insert(
+        DiagnosticCode::NoErrorLogger,
+        LinterConfig {
+            severity: Some(Severity::Warning),
+            config: Some(LinterTraitConfig::FunctionCallLinterConfig(
+                FunctionCallLinterConfig {
+                    include: Some(vec![FunctionMatch::mfa("other", "error_msg", 1)]),
+                    exclude: Some(vec![FunctionMatch::mfa("error_logger", "error_msg", 1)]),
+                },
+            )),
+            ..LinterConfig::default()
+        },
+    );
+    let config = DiagnosticsConfig::default()
+        .configure_diagnostics(&lint, &["W0053".to_owned()], &[])
+        .unwrap()
+        .set_include_fixes(false);
+    check_w0053_parity(
+        &config,
+        r#"
+-module(main).
+-export([f/1]).
+f(Module) ->
+    error_logger:error_msg("excluded"),
+    error_logger:warning_msg("still included"),
+%%  ^^^^^^^^^^^^^^^^^^^^^^^^ warning: W0053: The `error_logger` module is deprecated.
+    other:error_msg("added"),
+%%  ^^^^^^^^^^^^^^^ warning: W0053: The `error_logger` module is deprecated.
+    other:error_msg(),
+    Module:error_msg("dynamic").
+"#,
+    );
+}
+
+#[test]
+fn w0053_preserves_test_file_and_test_section_policy() {
+    for (source, expected_default, expected_including_tests) in [
+        (
+            "//- /app/test/main_SUITE.erl extra:test\n-module(main_SUITE).\nf() -> error_logger:error_msg(\"test\").\n",
+            0,
+            1,
+        ),
+        (
+            "//- /app/src/main.erl macros:[TEST]\n-module(main).\nf() -> error_logger:error_msg(\"production\").\n-ifdef(TEST).\ng() -> error_logger:error_msg(\"test\").\n-endif.\n",
+            1,
+            2,
+        ),
+    ] {
+        for (include_tests, expected_count) in [
+            (None, expected_default),
+            (Some(true), expected_including_tests),
+        ] {
+            let mut lint = LintConfig::default();
+            lint.linters.insert(
+                DiagnosticCode::NoErrorLogger,
+                LinterConfig {
+                    include_tests,
+                    ..LinterConfig::default()
+                },
+            );
+            let config = DiagnosticsConfig::default()
+                .configure_diagnostics(&lint, &["W0053".to_owned()], &[])
+                .unwrap()
+                .set_include_fixes(false);
+            let (legacy, fixture) = RootDatabase::with_fixture(source);
+            let legacy = super::super::native_diagnostics(
+                &legacy,
+                &config,
+                &DiagnosticsTrigger::Cli,
+                &Vec::new(),
+                fixture.file_id(),
+            );
+            let (expanded, fixture) = ExpandedDatabase::with_fixture(source);
+            let expanded = native_diagnostics(
+                &expanded,
+                &config,
+                &DiagnosticsTrigger::Cli,
+                fixture.file_id(),
+            )
+            .expect("W0053 test policy is supported");
+            assert_eq_expected!(expected_count, legacy.normal.len());
+            assert_eq_expected!(expected_count, expanded.normal.len());
+            for (legacy, expanded) in legacy.normal.iter().zip(&expanded.normal) {
+                assert_eq!(
+                    (
+                        &legacy.code,
+                        &legacy.message,
+                        legacy.range,
+                        legacy.severity,
+                        legacy.cli_severity
+                    ),
+                    (
+                        &expanded.code,
+                        &expanded.message,
+                        expanded.range,
+                        expanded.severity,
+                        expanded.cli_severity
+                    ),
+                    "both backends apply the same test policy"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn ad_hoc_lints_are_an_explicit_unsupported_mode() {
     let (db, file) = fixture("-module(main).\n");

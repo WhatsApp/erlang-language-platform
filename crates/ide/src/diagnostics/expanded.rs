@@ -34,6 +34,7 @@ use hir::AnyExprId;
 use hir::CallTarget;
 use hir::ExprId;
 use hir::form_list::FormIdMap;
+use hir::known;
 use hir::preprocessor::DirectiveError;
 use thiserror::Error;
 
@@ -373,6 +374,16 @@ fn call_display_range(
     target: CallTarget<ExprId>,
 ) -> Result<Option<FileRange>, ExpansionError> {
     let name_range = match target {
+        CallTarget::Remote {
+            module,
+            unqualified: true,
+            ..
+        } if !clause.body().body[module]
+            .as_atom()
+            .is_some_and(|atom| atom.as_name() == *known::erlang) =>
+        {
+            None
+        }
         CallTarget::Local { name }
         | CallTarget::Remote {
             name,
@@ -395,6 +406,7 @@ mod macro_precedence_surprise;
 const EXPANDED_LINTERS: &[&dyn ExpandedLinter] = &[
     &super::macro_precedence_surprise::LINTER,
     &ExpandedFunctionCalls::static_rule(&super::no_garbage_collect::LINTER),
+    &ExpandedFunctionCalls::static_rule(&super::no_error_logger::LINTER),
 ];
 
 pub(super) fn lint_codes() -> impl Iterator<Item = DiagnosticCode> {
