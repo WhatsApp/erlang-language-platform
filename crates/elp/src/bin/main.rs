@@ -3562,11 +3562,17 @@ mod tests {
     fn do_eqwalizer_onboard(buck: bool) {
         let project = "eqwalizer_onboard";
         let opted_in = [
-            "app_a/src/app_a.erl",
-            "app_a/test/app_a_SUITE.erl",
-            "app_b/src/app_b.erl",
+            ("app_a/src/app_a.erl", "\n"),
+            ("app_a/test/app_a_SUITE.erl", "\n"),
+            ("app_b/src/app_b.erl", "\r\n"),
         ];
-        let _backup = BackupFiles::save_files(project, &opted_in).unwrap();
+        let _backup = BackupFiles::save_files(project, &opted_in.map(|(file, _)| file)).unwrap();
+        let originals = opted_in.map(|(file, eol)| {
+            let path = project_path(project).join(file);
+            let text = fs::read_to_string(&path).unwrap().replace('\n', eol);
+            fs::write(&path, &text).unwrap();
+            text
+        });
         simple_snapshot(
             args_vec!["eqwalizer-onboard"],
             project,
@@ -3597,9 +3603,10 @@ mod tests {
             buck,
             None,
         );
-        for file in opted_in {
+        for ((file, eol), original) in opted_in.into_iter().zip(originals) {
             let text = fs::read_to_string(project_path(project).join(file)).unwrap();
-            assert_eq_expected!(Some("-typing([eqwalizer])."), text.lines().nth(1));
+            let expected = original.replacen(eol, &format!("{eol}-typing([eqwalizer]).{eol}"), 1);
+            assert_eq_expected!(expected, text);
         }
         simple_snapshot(
             args_vec!["eqwalizer-onboard"],

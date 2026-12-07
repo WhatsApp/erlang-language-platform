@@ -326,13 +326,8 @@ fn add_typing_attribute(analysis: &Analysis, loaded: &LoadResult, file_id: FileI
     let new_text = match text[end..].find('\n') {
         Some(newline) => {
             let line_end = end + newline + 1;
-            let eol = if text[..line_end].ends_with("\r\n") {
-                "\r\n"
-            } else {
-                "\n"
-            };
             format!(
-                "{}{TYPING_ATTRIBUTE}{eol}{}",
+                "{}{TYPING_ATTRIBUTE}\n{}",
                 &text[..line_end],
                 &text[line_end..]
             )
@@ -341,6 +336,6 @@ fn add_typing_attribute(analysis: &Analysis, loaded: &LoadResult, file_id: FileI
     };
     let path = loaded.file_path(file_id);
     let path = path.as_path().context("not a file on disk")?;
-    fs::write(path, new_text)?;
+    fs::write(path, analysis.line_endings(file_id).revert(new_text))?;
     Ok(())
 }
