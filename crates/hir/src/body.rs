@@ -49,6 +49,7 @@ use crate::FunctionImports;
 use crate::InFile;
 use crate::IncludeAttributeId;
 use crate::Literal;
+use crate::MaybeExpr;
 use crate::Name;
 use crate::NameArity;
 use crate::PPCondition;
@@ -439,8 +440,10 @@ impl Body {
 
     /// The expressions whose value can be the value of the expression
     /// sequence `exprs`, such as the body of a clause: its last expression,
-    /// or, through parentheses, macro calls, `begin`, `case`, `if`, `receive`
-    /// and `try`, the last expressions of their branches.
+    /// or, through parentheses, macro calls, `begin`, `case`, `if`, `receive`,
+    /// `try` and `maybe`, the last expressions of their branches. A `maybe`
+    /// without `else` also returns the right-hand side of any `?=` whose
+    /// pattern does not match.
     pub fn returned_exprs(&self, exprs: &[ExprId]) -> Vec<ExprId> {
         let mut returned = Vec::new();
         self.collect_returned_exprs(exprs, &mut returned);
@@ -482,6 +485,26 @@ impl Body {
                     .map(|clause| &clause.exprs)
                     .chain(catch_clauses.iter().map(|clause| &clause.exprs))
                     .for_each(|exprs| self.collect_returned_exprs(exprs, returned));
+            }
+            Expr::Maybe {
+                exprs,
+                else_clauses,
+            } => {
+                let last = exprs.len().saturating_sub(1);
+                exprs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, expr)| match expr {
+                        MaybeExpr::Cond { rhs, .. } if index == last || else_clauses.is_empty() => {
+                            Some(rhs)
+                        }
+                        MaybeExpr::Expr(expr) if index == last => Some(expr),
+                        _ => None,
+                    })
+                    .for_each(|expr| self.collect_returned_exprs(slice::from_ref(expr), returned));
+                else_clauses
+                    .iter()
+                    .for_each(|clause| self.collect_returned_exprs(&clause.exprs, returned));
             }
             _ => returned.push(expr),
         }

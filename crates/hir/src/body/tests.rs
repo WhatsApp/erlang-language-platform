@@ -7014,3 +7014,36 @@ fn returned_exprs() {
         returned
     );
 }
+
+#[test]
+fn returned_exprs_maybe() {
+    let (db, file_ids, _) = TestDB::with_many_files(
+        r#"
+            f(X) ->
+                case X of
+                    a -> maybe ok ?= a1, ok ?= a2, a3 end;
+                    b -> maybe ok ?= b1, b2 else _ -> b3 end;
+                    c -> maybe ok ?= c1, ok ?= c2 end
+                end.
+        "#,
+    );
+    let def_map = db.def_map(file_ids[0]);
+    let na = crate::NameArity::new(crate::Name::from_erlang_service("f"), 1);
+    let fun_def = def_map.get_function(&na).expect("f/1 not in def map");
+    let body = db.function_body(InFile::new(file_ids[0], fun_def.function_id));
+    let (_, clause) = body.clauses.iter().next().expect("f/1 has no clause");
+    let returned: Vec<String> = clause
+        .body
+        .returned_exprs(&clause.clause.exprs)
+        .into_iter()
+        .map(|expr| {
+            clause
+                .body
+                .print_any_expr(&db, AnyExprId::Expr(expr))
+                .trim()
+                .to_string()
+        })
+        .collect();
+    // Without `else`, a `?=` that does not match returns its right-hand side.
+    assert_eq_expected!(vec!["a1", "a2", "a3", "b2", "b3", "c1", "c2"], returned);
+}
