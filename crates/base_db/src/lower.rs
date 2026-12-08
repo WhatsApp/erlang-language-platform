@@ -940,8 +940,9 @@ pub(crate) mod tests {
         let project = model.projects()[0];
         let db = &model.db;
         let dir = |name: &str| {
-            Some(project.app_named(db, AppName(name.to_string()))?.dir(db))
-                .map(fixture_display_path)
+            Some(fixture_display_path(
+                project.app_named(db, AppName(name.to_string()))?.dir(db),
+            ))
         };
         assert_eq_expected!(Some("/p/a2".to_string()), dir("a"), "the last app named a");
         assert_eq_expected!(Some("/p/b".to_string()), dir("b"));
