@@ -3569,7 +3569,11 @@ mod tests {
         let _backup = BackupFiles::save_files(project, &opted_in.map(|(file, _)| file)).unwrap();
         let originals = opted_in.map(|(file, eol)| {
             let path = project_path(project).join(file);
-            let text = fs::read_to_string(&path).unwrap().replace('\n', eol);
+            // A Windows checkout can have CRLF already.
+            let text = fs::read_to_string(&path)
+                .unwrap()
+                .replace("\r\n", "\n")
+                .replace('\n', eol);
             fs::write(&path, &text).unwrap();
             text
         });
