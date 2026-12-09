@@ -738,39 +738,22 @@ fn is_safe(ctx: &AssistContext, fun: &FunctionDef, references: &[ast::Call]) -> 
         fun: &FunctionDef,
         references: &[ast::Call],
     ) -> Option<bool> {
-        let function_body = ctx
-            .db()
-            .function_body(InFile::new(fun.file.file_id, fun.function_id));
-        let fun_vars = function_body
-            .clauses
-            .iter()
-            .filter_map(|(_, clause)| {
-                ScopeAnalysis::clause_vars_in_scope(
-                    &ctx.sema,
-                    &InFunctionClauseBody::new(
-                        &ctx.sema,
-                        clause.clone(),
-                        InFile::new(fun.file.file_id, function_body.clause_ids[0]),
-                        None,
-                        (),
-                    ),
-                )
+        let function = ctx
+            .sema
+            .to_function_body(InFile::new(fun.file.file_id, fun.function_id));
+        let fun_vars = function
+            .clauses()
+            .filter_map(|(clause_id, _)| {
+                ScopeAnalysis::clause_vars_in_scope(&ctx.sema, function.in_clause(clause_id))
             })
             .fold(FxHashSet::default(), move |mut acc, new: FxHashSet<Var>| {
                 acc.extend(new);
                 acc
             });
-        let simple_param_vars = function_body
-            .clauses
-            .iter()
-            .filter_map(|(_, clause)| {
-                simple_param_vars(&InFunctionClauseBody::new(
-                    &ctx.sema,
-                    clause.clone(),
-                    InFile::new(fun.file.file_id, function_body.clause_ids[0]),
-                    None,
-                    clause,
-                ))
+        let simple_param_vars = function
+            .clauses()
+            .filter_map(|(clause_id, clause)| {
+                simple_param_vars(&function.in_clause(clause_id).with_value(clause.as_ref()))
             })
             .fold(FxHashSet::default(), move |mut acc, new: FxHashSet<Var>| {
                 acc.extend(new);
@@ -1741,6 +1724,24 @@ mod tests {
                 X = 1,
                 Y = 2,
                 (A + 1) * (B + Y).
+              "#,
+        )
+    }
+
+    #[test]
+    fn test_inline_function_check_variable_name_clash_in_later_clause() {
+        cov_mark::check!(inline_function_is_safe);
+        check_assist_not_applicable(
+            inline_function,
+            r#"
+              foo(X) ->
+                X = 1,
+                b~az(X).
+
+              baz(0) -> 0;
+              baz(B) ->
+                X = 2,
+                B + X.
               "#,
         )
     }
