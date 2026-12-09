@@ -1031,6 +1031,8 @@ impl Semantic<'_> {
     // Folds end
     // -----------------------------------------------------------------
 
+    /// Bound pattern IDs grouped by source form. The IDs are unique inside
+    /// the form's arena, even when the form lowers to several clauses.
     pub fn bound_vars_by_function(
         &self,
         file_id: FileId,
@@ -1972,6 +1974,16 @@ mod tests {
               f(Var1) ->
                 Var1 = 1.
              %% ^^^^ "#,
+        )
+    }
+
+    #[test]
+    fn bound_variable_in_pattern_in_later_clause_of_macro_generated_function() {
+        check_bound_var_in_pattern(
+            r#"
+              -define(P, p(a) -> ok; p(Var1) -> Var1 = 1).
+                                             %% ^^^^
+              ?P."#,
         )
     }
 

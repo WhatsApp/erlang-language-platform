@@ -377,6 +377,21 @@ g(X) -> ?UNCHECKED_CAST(X, mod_a:bar()).
     }
 
     #[test]
+    fn used_in_later_clause_of_macro_generated_function() {
+        check_diagnostics(
+            r#"
+//- /src/mod_a.erl
+-module(mod_a).
+-export_type([foo/0]).
+-define(CHECKED_CAST(Expr, Type), (Expr :: Type)).
+-define(P, p(a) -> ok; p(X) -> ?CHECKED_CAST(X, foo())).
+-type foo() :: ok.
+?P.
+            "#,
+        );
+    }
+
+    #[test]
     fn arity_matters() {
         check_diagnostics(
             r#"

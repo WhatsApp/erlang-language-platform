@@ -103,7 +103,7 @@ impl GenericLinter for UnnecessaryFunctionArgLinter {
             let Some(clauses) = ast_clauses(sema, fun_def) else {
                 continue;
             };
-            let positions = ignored_positions(sema, file_id, fun_def, name_arity.arity());
+            let positions = ignored_positions(sema, fun_def, name_arity.arity());
             if positions.is_empty() {
                 continue;
             }
@@ -256,66 +256,79 @@ fn hir_local_calls(sema: &Semantic, file_id: FileId) -> FxHashMap<NameArity, Hir
     let def_map = sema.def_map_local(file_id);
     let mut uses: FxHashMap<NameArity, HirUses> = FxHashMap::default();
     for (_, clause_def) in def_map.get_function_clauses() {
-        let in_clause = clause_def.in_clause(sema, clause_def);
-        in_clause.fold_clause(
-            Strategy {
-                macros: MacroStrategy::Expand,
-                parens: ParenStrategy::InvisibleParens,
-            },
-            (),
-            &mut |(), ctx| match ctx.item {
-                AnyExpr::Expr(Expr::Call {
-                    target: CallTarget::Local { name },
-                    args,
-                }) => {
-                    if let Some(name) = in_clause.as_atom_name(&name) {
-                        let entry = uses
-                            .entry(NameArity::new(name, args.len() as u32))
-                            .or_insert(HirUses::Calls(0));
-                        if let HirUses::Calls(n) = entry {
-                            *n += 1;
+        let clauses = clause_def.in_clauses(sema, clause_def);
+        let invocation_range = clauses
+            .first()
+            .filter(|clause| clause.body.from_macro.is_some())
+            .map(|clause| FileRange {
+                file_id: clause.file_id(),
+                range: clause.range(),
+            });
+        let mut seen_calls = FxHashSet::default();
+        for in_clause in clauses {
+            in_clause.fold_clause(
+                Strategy {
+                    macros: MacroStrategy::Expand,
+                    parens: ParenStrategy::InvisibleParens,
+                },
+                (),
+                &mut |(), ctx| match ctx.item {
+                    AnyExpr::Expr(Expr::Call {
+                        target: CallTarget::Local { name },
+                        args,
+                    }) => {
+                        if let Some(name) = in_clause.as_atom_name(&name) {
+                            let name_arity = NameArity::new(name, args.len() as u32);
+                            if let Some(invocation_range) = invocation_range
+                                && let Some(call_range) = in_clause.range_for_any(ctx.item_id)
+                                && call_range.file_id == invocation_range.file_id
+                                && invocation_range.range.contains_range(call_range.range)
+                                && !seen_calls.insert((name_arity.clone(), call_range.range))
+                            {
+                                return;
+                            }
+                            let entry = uses.entry(name_arity).or_insert(HirUses::Calls(0));
+                            if let HirUses::Calls(n) = entry {
+                                *n += 1;
+                            }
                         }
                     }
-                }
-                AnyExpr::Expr(Expr::CaptureFun {
-                    target: CallTarget::Local { name },
-                    arity,
-                }) => {
-                    if let Some(name) = in_clause.as_atom_name(&name)
-                        && let Expr::Literal(Literal::Integer(arity)) = &in_clause[arity]
-                        && let Ok(arity) = u32::try_from(arity.value)
-                    {
-                        uses.insert(NameArity::new(name, arity), HirUses::Captured);
+                    AnyExpr::Expr(Expr::CaptureFun {
+                        target: CallTarget::Local { name },
+                        arity,
+                    }) => {
+                        if let Some(name) = in_clause.as_atom_name(&name)
+                            && let Expr::Literal(Literal::Integer(arity)) = &in_clause[arity]
+                            && let Ok(arity) = u32::try_from(arity.value)
+                        {
+                            uses.insert(NameArity::new(name, arity), HirUses::Captured);
+                        }
                     }
-                }
-                _ => {}
-            },
-        );
+                    _ => {}
+                },
+            );
+        }
     }
     uses
 }
 
 /// Argument positions that every clause of the function ignores: the
 /// parameter is `_`, or a variable with no other occurrence in its clause.
-fn ignored_positions(
-    sema: &Semantic,
-    file_id: FileId,
-    fun_def: &FunctionDef,
-    arity: u32,
-) -> Vec<usize> {
-    let def_map = sema.def_map_local(file_id);
+fn ignored_positions(sema: &Semantic, fun_def: &FunctionDef, arity: u32) -> Vec<usize> {
+    // `ast_clauses` has already excluded macro forms from this callee.
+    let function = fun_def.in_function_body(sema, ());
+    if function.clauses().count() != fun_def.function_clause_ids.len() {
+        return Vec::new();
+    }
     let mut ignored: Vec<usize> = (0..arity as usize).collect();
-    for clause_id in &fun_def.function_clause_ids {
-        let Some(clause_def) = def_map.function_clause(&InFile::new(file_id, *clause_id)) else {
-            return Vec::new();
-        };
-        let in_clause = clause_def.in_clause(sema, clause_def);
-        let pats = &in_clause.body.clause.pats;
+    for (clause_id, clause) in function.clauses() {
+        let in_clause = function.in_clause(clause_id);
+        let pats = &clause.clause.pats;
         if pats.len() != arity as usize {
             return Vec::new();
         }
         let resolver = in_clause.resolver();
-        let occurrences = var_occurrences(&in_clause, &resolver);
+        let occurrences = var_occurrences(in_clause, &resolver);
         ignored.retain(|position| {
             let pat_id = pats[*position];
             match &in_clause[pat_id] {
@@ -487,6 +500,57 @@ mod tests {
             .disable(DiagnosticCode::UndefinedFunction)
             .disable(DiagnosticCode::UnexportedFunction)
             .disable(DiagnosticCode::UnusedRecordField)
+    }
+
+    #[test]
+    fn hir_calls_in_later_macro_clause_are_counted() {
+        use elp_ide_db::RootDatabase;
+        use elp_ide_db::elp_base_db::fixture::WithFixture;
+
+        let (db, file_id) = RootDatabase::with_single_file(
+            r#"
+            -module(main).
+            -define(F, p(a) -> ok; p(b) -> step(1, ignored)).
+            ?F.
+            step(X, _) -> X.
+            "#,
+        );
+        let uses = super::hir_local_calls(&hir::Semantic::new(&db), file_id);
+        assert!(matches!(
+            uses.values().next(),
+            Some(super::HirUses::Calls(1))
+        ));
+    }
+
+    #[test]
+    fn call_in_macro_argument_reused_by_several_clauses() {
+        check_diagnostics_with_config(
+            config(),
+            r#"
+            -module(main).
+            -export([p/1]).
+            -define(P(F), p(a) -> F; p(b) -> F).
+            ?P(step(1, ignored)).
+            step(X, _Ctx) -> X.
+            %%      ^^^^ warning: W0088: Argument 2 of step/2 is ignored by every clause and only passed by local calls, so it can be removed.
+            %%         | 💡 <suppression>
+            "#,
+        );
+    }
+
+    #[test]
+    fn macro_generated_call_also_counts_when_argument_is_reused() {
+        check_diagnostics_with_config(
+            config(),
+            r#"
+            -module(main).
+            -export([p/1]).
+            -define(STEP, step).
+            -define(P(F), p(a) -> F; p(b) -> {F, ?STEP(2, ignored)}).
+            ?P(step(1, ignored)).
+            step(X, _Ctx) -> X.
+            "#,
+        );
     }
 
     #[test]

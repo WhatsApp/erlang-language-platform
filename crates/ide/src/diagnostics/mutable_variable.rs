@@ -74,31 +74,32 @@ impl GenericLinter for MutableVariableLinter {
             .get_function_clauses()
             .for_each(|(_, def)| {
                 if let Some(bound_vars) = bound_vars_by_function.get(&def.function_clause_id) {
-                    let in_clause = def.in_clause(sema, def);
-                    in_clause.fold_clause(
-                        Strategy {
-                            macros: MacroStrategy::Expand,
-                            parens: ParenStrategy::InvisibleParens,
-                        },
-                        (),
-                        &mut |acc, ctx| {
-                            if let AnyExpr::Expr(Expr::Match { lhs: _, rhs }) = ctx.item
-                                && let Expr::Match { lhs, rhs: _ } = &in_clause[rhs]
-                                && bound_vars.contains(lhs)
-                                && let Some(range) = in_clause.range_for_any(ctx.item_id)
-                                && range.file_id == def.file.file_id
-                            {
-                                res.push(GenericLinterMatchContext {
-                                    range: FileRange {
-                                        file_id: range.file_id,
-                                        range: range.range,
-                                    },
-                                    context: (),
-                                });
-                            };
-                            acc
-                        },
-                    );
+                    for in_clause in def.in_clauses(sema, def) {
+                        in_clause.fold_clause(
+                            Strategy {
+                                macros: MacroStrategy::Expand,
+                                parens: ParenStrategy::InvisibleParens,
+                            },
+                            (),
+                            &mut |acc, ctx| {
+                                if let AnyExpr::Expr(Expr::Match { lhs: _, rhs }) = ctx.item
+                                    && let Expr::Match { lhs, rhs: _ } = &in_clause[rhs]
+                                    && bound_vars.contains(lhs)
+                                    && let Some(range) = in_clause.range_for_any(ctx.item_id)
+                                    && range.file_id == def.file.file_id
+                                {
+                                    res.push(GenericLinterMatchContext {
+                                        range: FileRange {
+                                            file_id: range.file_id,
+                                            range: range.range,
+                                        },
+                                        context: (),
+                                    });
+                                };
+                                acc
+                            },
+                        );
+                    }
                 }
             });
         Some(res)
@@ -111,6 +112,20 @@ pub(crate) static LINTER: MutableVariableLinter = MutableVariableLinter;
 mod tests {
 
     use crate::tests::check_diagnostics;
+
+    #[test]
+    fn mutable_variable_in_later_clause_of_macro_generated_function() {
+        check_diagnostics(
+            r#"
+//- /src/test.erl
+-module(test).
+-define(P, p(a) -> ok; p(b) -> Zero = 0, One = 1, Result = One = Zero, Result).
+%%                                                ^^^^^^^^^^^^^^^^^^^ error: W0005: Possible mutable variable bug
+%%                                                                  | 💡 <suppression>
+?P.
+"#,
+        );
+    }
 
     #[test]
     fn mutable_variable_1() {

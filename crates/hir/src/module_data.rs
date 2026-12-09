@@ -150,16 +150,6 @@ impl FunctionClauseDef {
         format!("{name}{args}")
     }
 
-    pub fn in_clause<'a, T>(
-        &self,
-        sema: &'a Semantic<'a>,
-        value: T,
-    ) -> crate::InFunctionClauseBody<'a, T> {
-        let id = InFile::new(self.file.file_id, self.function_clause_id);
-        let (form, map) = sema.db.function_form_body_with_source(id);
-        InFunctionClauseBody::new(sema, form.first_clause(), Some(map), value)
-    }
-
     /// Every clause lowered from this form: the clause itself, or each
     /// clause of a top-level macro call's expansion.
     pub fn in_clauses<'a, T>(

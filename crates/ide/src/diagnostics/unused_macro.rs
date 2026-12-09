@@ -271,6 +271,22 @@ main() ->
     }
 
     #[test]
+    fn test_unused_macro_arity_overload_used_in_later_macro_clause() {
+        check_diagnostics(
+            r#"
+-module(main).
+-define(FOO, foo_no_args).
+-define(FOO(X), X).
+%%      ^^^ warning: W0002: Unused macro (FOO/1)
+%%        | 💡 Delete unused macro (FOO/1)
+%%        | 💡 <suppression>
+-define(P, p(a) -> ok; p(b) -> ?FOO).
+?P.
+            "#,
+        );
+    }
+
+    #[test]
     fn test_unused_macro_arity_overload_across_include() {
         // FOO/0 is defined in the module, FOO/1 in an included header.
         // The only call site is `?FOO(x)`, which resolves to FOO/1 from

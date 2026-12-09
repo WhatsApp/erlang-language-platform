@@ -1355,6 +1355,12 @@ impl<T: GenericLinter> GenericDiagnostics for T {
         include_fixes: bool,
     ) -> Vec<Diagnostic> {
         let mut res = Vec::new();
+        // Syntax written once can be lowered more than once, e.g. a macro
+        // argument used in several clauses the macro expands to: report each
+        // identical diagnostic once. The context is part of the key, so
+        // distinct matches at the same range, e.g. with different fixes,
+        // are all reported.
+        let mut reported: FxHashSet<(TextRange, String, String)> = FxHashSet::default();
         if let Some(matches) = self.matches(ctx) {
             for matched in matches {
                 if !self.filter_match(&matched, ctx.file_id) {
@@ -1362,6 +1368,10 @@ impl<T: GenericLinter> GenericDiagnostics for T {
                 }
                 let range = matched.range.range;
                 let message = self.match_description(&matched.context);
+                if !reported.insert((range, message.to_string(), format!("{:?}", matched.context)))
+                {
+                    continue;
+                }
                 let fixes = include_fixes
                     .then(|| self.fixes(&matched.context, range, ctx))
                     .flatten();

@@ -52,24 +52,25 @@ impl GenericLinter for BoundVariableLinter {
             .get_function_clauses()
             .for_each(|(_, def)| {
                 if let Some(bound_vars) = bound_vars_by_function.get(&def.function_clause_id) {
-                    let in_clause = def.in_clause(sema, def);
-                    in_clause.fold_clause(
-                        Strategy {
-                            macros: MacroStrategy::ExpandButIncludeMacroCall,
-                            parens: ParenStrategy::InvisibleParens,
-                        },
-                        (),
-                        &mut |acc, ctx| {
-                            if let AnyExpr::Expr(Expr::Match { lhs, rhs: _ }) = ctx.item
-                                && bound_vars.contains(&lhs)
-                                && let Some(range) = in_clause.range_for_pat(lhs)
-                                && ctx.in_macro.is_none()
-                            {
-                                res.push(GenericLinterMatchContext { range, context: () });
-                            };
-                            acc
-                        },
-                    );
+                    for in_clause in def.in_clauses(sema, def) {
+                        in_clause.fold_clause(
+                            Strategy {
+                                macros: MacroStrategy::ExpandButIncludeMacroCall,
+                                parens: ParenStrategy::InvisibleParens,
+                            },
+                            (),
+                            &mut |acc, ctx| {
+                                if let AnyExpr::Expr(Expr::Match { lhs, rhs: _ }) = ctx.item
+                                    && bound_vars.contains(&lhs)
+                                    && let Some(range) = in_clause.range_for_pat(lhs)
+                                    && ctx.in_macro.is_none()
+                                {
+                                    res.push(GenericLinterMatchContext { range, context: () });
+                                };
+                                acc
+                            },
+                        );
+                    }
                 }
             });
 
@@ -99,6 +100,20 @@ mod test {
         let config = DiagnosticsConfig::default().disable(DiagnosticCode::UndefinedFunction);
         check_fix_with_config(config, fixture_before, fixture_after)
     }
+    #[test]
+    fn match_on_bound_variable_in_later_clause_of_macro_generated_function() {
+        check_diagnostics(
+            r#"
+//- /src/bound.erl
+-module(bound).
+-define(P, p(a) -> ok; p(b) -> AA = bar(), AA = bar()).
+%%                                         ^^ warning: W0060: Match on a bound variable
+%%                                          | 💡 <suppression>
+?P.
+"#,
+        );
+    }
+
     #[test]
     fn bound_variable() {
         check_diagnostics(

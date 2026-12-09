@@ -109,15 +109,15 @@ impl GenericLinter for RedundantFunWrapperLinter {
             .def_map_local(ctx.file_id)
             .get_function_clauses()
             .for_each(|(_, def)| {
-                let in_clause = def.in_clause(ctx.sema, def);
-                in_clause.fold_clause(
-                    Strategy {
-                        macros: MacroStrategy::Expand,
-                        parens: ParenStrategy::InvisibleParens,
-                    },
-                    (),
-                    &mut |acc, fold_ctx| {
-                        if let AnyExpr::Expr(Expr::Closure { clauses, name }) = fold_ctx.item
+                for in_clause in def.in_clauses(ctx.sema, def) {
+                    in_clause.fold_clause(
+                        Strategy {
+                            macros: MacroStrategy::Expand,
+                            parens: ParenStrategy::InvisibleParens,
+                        },
+                        (),
+                        &mut |acc, fold_ctx| {
+                            if let AnyExpr::Expr(Expr::Closure { clauses, name }) = fold_ctx.item
                             && name.is_none() // Skip named funs like `fun Name(X) -> ...`
                             && fold_ctx.in_macro.is_none() // Skip closures inside macros
                             && let hir::AnyExprId::Expr(expr_id) = fold_ctx.item_id
@@ -128,16 +128,16 @@ impl GenericLinter for RedundantFunWrapperLinter {
                                 ctx.file_id,
                                 &in_clause.body(),
                                 &clauses,
-                            )
-                        {
-                            res.push(GenericLinterMatchContext {
-                                range,
-                                context: kind,
-                            });
-                        }
-                        acc
-                    },
-                );
+                            ) {
+                                res.push(GenericLinterMatchContext {
+                                    range,
+                                    context: kind,
+                                });
+                            }
+                            acc
+                        },
+                    );
+                }
             });
 
         if res.is_empty() { None } else { Some(res) }
@@ -366,6 +366,38 @@ mod tests {
     // -------------------------------------------------------------------------
     // Detection Tests (should flag)
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn detects_once_in_macro_argument_used_by_several_clauses() {
+        check_diagnostics(
+            r#"
+//- /src/test.erl
+-module(test).
+-define(P(F), p(a) -> F; p(b) -> F).
+?P(fun(X) -> foo(X) end).
+%% ^^^^^^^^^^^^^^^^^^^^ information: W0071: A reference to `fun foo/1` can be taken directly.
+%%                    | 💡 Replace with `fun foo/1`
+%%                    | 💡 <suppression>
+foo(X) -> X.
+"#,
+        );
+    }
+
+    #[test]
+    fn detects_in_later_clause_of_macro_generated_function() {
+        check_diagnostics(
+            r#"
+//- /src/test.erl
+-module(test).
+-define(P, p(a) -> ok; p(b) -> lists:map(fun(X) -> foo(X) end, [1])).
+%%                                       ^^^^^^^^^^^^^^^^^^^^ information: W0071: A reference to `fun foo/1` can be taken directly.
+%%                                                          | 💡 Replace with `fun foo/1`
+%%                                                          | 💡 <suppression>
+?P.
+foo(X) -> X.
+"#,
+        );
+    }
 
     #[test]
     fn detects_local_call_arity_1() {
