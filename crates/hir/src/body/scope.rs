@@ -1018,16 +1018,11 @@ mod tests {
             value: function,
         });
         let ast_clause_id = sema.find_enclosing_function_clause(var.syntax()).unwrap();
-        let in_clause = sema.to_expr(InFile::new(file_id, &marker)).unwrap();
+        let expr = sema.to_expr(InFile::new(file_id, &marker)).unwrap();
 
         let body = db.function_body(InFile::new(file_id, function));
 
-        let expr_id = in_clause
-            .expr_id_ast(InFile {
-                file_id,
-                value: &marker,
-            })
-            .unwrap();
+        let expr_id = expr.value;
         let clause_id = body.valid_clause_id(ast_clause_id).unwrap();
         let clause_scope = scopes.get(clause_id).unwrap();
         let scope = clause_scope.scope_for_expr(expr_id);

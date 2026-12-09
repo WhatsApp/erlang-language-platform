@@ -188,6 +188,7 @@ pub use sema::FaDef;
 pub use sema::FunctionFormVarResolver;
 pub use sema::InFunctionBody;
 pub use sema::InFunctionClauseBody;
+pub use sema::InFunctionForm;
 pub use sema::MacroCallDef;
 pub use sema::MacroDefineIndex;
 pub use sema::RecordDefineIndex;
