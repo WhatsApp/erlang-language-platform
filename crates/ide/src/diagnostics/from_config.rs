@@ -524,11 +524,7 @@ impl MatchSsr {
         let experimental = lint_config
             .and_then(|c| c.get_experimental_override(&code))
             .unwrap_or(false);
-        if experimental && !config.experimental {
-            return false;
-        }
-
-        true
+        !(experimental && !config.experimental)
     }
 
     pub fn get_diagnostics(
