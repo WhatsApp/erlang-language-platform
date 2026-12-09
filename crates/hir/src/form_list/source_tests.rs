@@ -40,7 +40,8 @@ fn observe_body(db: &dyn DefDatabase, fid: InternedFileId) -> Arc<crate::Functio
         .function_clauses()
         .next()
         .expect("fixture has a function");
-    db.function_clause_body(InFile::new(file_id, id))
+    db.function_form_body(InFile::new(file_id, id))
+        .first_clause()
 }
 
 #[test]
@@ -416,7 +417,7 @@ f() -> bb.
             .lock()
             .unwrap()
             .iter()
-            .any(|(execute, key)| *execute && key.contains("function_clause_body_with_source")),
+            .any(|(execute, key)| *execute && key.contains("function_form_body_with_source")),
         "the source-bearing body query actually executes"
     );
 }

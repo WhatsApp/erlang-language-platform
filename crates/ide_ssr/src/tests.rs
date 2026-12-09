@@ -156,21 +156,16 @@ pub(crate) fn single_file(code: &str) -> (RootDatabase, FilePosition, Vec<FileRa
         let (db, file_id) = RootDatabase::with_single_file(code);
         (db, file_id, RangeOrOffset::Offset(0.into()))
     };
-    let selections;
-    let position;
-    match range_or_offset {
-        RangeOrOffset::Range(range) => {
-            position = FilePosition {
+    let (position, selections) = match range_or_offset {
+        RangeOrOffset::Range(range) => (
+            FilePosition {
                 file_id,
                 offset: range.start(),
-            };
-            selections = vec![FileRange { file_id, range }];
-        }
-        RangeOrOffset::Offset(offset) => {
-            position = FilePosition { file_id, offset };
-            selections = vec![];
-        }
-    }
+            },
+            vec![FileRange { file_id, range }],
+        ),
+        RangeOrOffset::Offset(offset) => (FilePosition { file_id, offset }, vec![]),
+    };
     (db, position, selections)
 }
 
@@ -561,6 +556,16 @@ fn ssr_atom_placeholder_from_macro() {
         "-define(REC, foo).
          fn() -> X = #?REC{k1 = a}, X.",
         &[("#?REC{k1 = a}", &[("@N", &["?REC"]), ("_@V", &["a"])])],
+    );
+}
+
+#[test]
+fn ssr_match_in_later_clause_of_macro_generated_function() {
+    assert_matches(
+        "ssr: {second, _@X}.",
+        "-define(P, p(a) -> {first, 1}; p(b) -> {second, 2}).
+         ?P.",
+        &[("{second, 2}", &[("_@X", &["2"])])],
     );
 }
 

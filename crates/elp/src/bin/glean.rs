@@ -1197,7 +1197,7 @@ impl GleanIndexer {
                 let resolver = Resolver::new(scopes);
                 let pat_ids = resolver.resolve_any_expr_id(var, ctx.item_id)?;
                 let first_pat = pat_ids.first()?;
-                let (_, source_map) = sema.db.function_clause_body_with_source(clause);
+                let (_, source_map) = sema.db.function_form_body_with_source(clause);
                 let expr_source = source_map.pat(*first_pat)?;
                 Some(u32::from(expr_source.range().range.start()))
             }

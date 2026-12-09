@@ -31,6 +31,7 @@ use hir::AnyExprId;
 use hir::BodyOrigin;
 use hir::Expr;
 use hir::FormIdx;
+use hir::FunctionFormVarResolver;
 use hir::InFile;
 use hir::Semantic;
 use hir::fold::FoldCtx;
@@ -143,16 +144,15 @@ impl SsrPatternsLinter for InlineNestedListComprehensionLinter {
 
 pub(crate) static LINTER: InlineNestedListComprehensionLinter = InlineNestedListComprehensionLinter;
 
-/// Helper to get an `InFunctionClauseBody` from a `BodyOrigin`.
-fn get_in_function_clause_body<'a>(
-    sema: &'a Semantic<'a>,
+fn get_function_form_var_resolver(
+    sema: &Semantic,
     body_origin: &BodyOrigin,
-) -> Option<hir::InFunctionClauseBody<'a, ()>> {
+) -> Option<FunctionFormVarResolver> {
     match body_origin {
         BodyOrigin::FormIdx {
             file_id,
             form_id: FormIdx::FunctionClause(function_clause_id),
-        } => Some(sema.to_function_clause_body(InFile::new(*file_id, *function_clause_id))),
+        } => Some(sema.function_form_var_resolver(InFile::new(*file_id, *function_clause_id))),
         _ => None,
     }
 }
@@ -172,7 +172,7 @@ fn count_var_occurrences_in_body(sema: &Semantic, matched: &Match) -> Option<usi
         _ => return None,
     };
 
-    let in_clause = get_in_function_clause_body(sema, &matched.matched_node_body)?;
+    let resolver = get_function_form_var_resolver(sema, &matched.matched_node_body)?;
 
     let strategy = Strategy {
         macros: MacroStrategy::Expand,
@@ -186,9 +186,8 @@ fn count_var_occurrences_in_body(sema: &Semantic, matched: &Match) -> Option<usi
         0,
         &mut |acc, ctx| match ctx.item {
             AnyExpr::Expr(Expr::Var(_)) => {
-                if let AnyExprId::Expr(var_expr_id) = ctx.item_id
-                    && let Some(hir::DefinitionOrReference::Reference(ref_defs)) =
-                        in_clause.to_var_def_expr(var_expr_id)
+                if let Some(hir::DefinitionOrReference::Reference(ref_defs)) =
+                    resolver.to_var_def(ctx.item_id)
                     && ref_defs.iter().any(|d| d == &outer_var_def)
                 {
                     return acc + 1;
@@ -208,9 +207,9 @@ fn get_var_def_from_match(
     matched: &Match,
     placeholder_match: &elp_ide_ssr::PlaceholderMatch,
 ) -> Option<hir::VarDef> {
-    let in_clause = get_in_function_clause_body(sema, &matched.matched_node_body)?;
+    let resolver = get_function_form_var_resolver(sema, &matched.matched_node_body)?;
     let any_expr_id = placeholder_match.code_id()?.any_expr_id()?;
-    match in_clause.to_var_def_any(any_expr_id)? {
+    match resolver.to_var_def(any_expr_id)? {
         hir::DefinitionOrReference::Definition(def) => Some(def),
         hir::DefinitionOrReference::Reference(mut refs) if refs.len() == 1 => {
             Some(refs.swap_remove(0))
@@ -233,7 +232,7 @@ fn find_single_var_occurrence_in_body(sema: &Semantic, matched: &Match) -> Optio
         _ => return None,
     };
 
-    let in_clause = get_in_function_clause_body(sema, &matched.matched_node_body)?;
+    let resolver = get_function_form_var_resolver(sema, &matched.matched_node_body)?;
 
     let strategy = Strategy {
         macros: MacroStrategy::Expand,
@@ -247,9 +246,8 @@ fn find_single_var_occurrence_in_body(sema: &Semantic, matched: &Match) -> Optio
         None,
         &mut |acc, ctx| match ctx.item {
             AnyExpr::Expr(Expr::Var(_)) => {
-                if let AnyExprId::Expr(var_expr_id) = ctx.item_id
-                    && let Some(hir::DefinitionOrReference::Reference(ref_defs)) =
-                        in_clause.to_var_def_expr(var_expr_id)
+                if let Some(hir::DefinitionOrReference::Reference(ref_defs)) =
+                    resolver.to_var_def(ctx.item_id)
                     && ref_defs.iter().any(|d| d == &outer_var_def)
                 {
                     return ctx
@@ -324,6 +322,22 @@ mod tests {
          %%  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ weak: W0070: Nested list comprehension can be inlined to avoid intermediate list allocation.
          %%                                   | 💡 Inline nested list comprehension
          %%                                   | 💡 <suppression>
+            "#,
+        );
+    }
+
+    #[test]
+    fn test_inline_in_later_clause_of_macro_generated_function() {
+        check_diagnostics(
+            r#"
+         //- /src/test.erl
+         -module(test).
+         % elp:ignore W0017 (undefined_function)
+         -define(P, p(a) -> ok; p(List) -> [f(X) || X <- [g(Y) || Y <- List]]).
+         %%                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ weak: W0070: Nested list comprehension can be inlined to avoid intermediate list allocation.
+         %%                                                                 | 💡 Inline nested list comprehension
+         %%                                                                 | 💡 <suppression>
+         ?P.
             "#,
         );
     }

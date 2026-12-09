@@ -9,7 +9,6 @@
  */
 
 use std::iter;
-use std::iter::once;
 use std::sync::Arc;
 
 use either::Either;
@@ -33,6 +32,7 @@ use super::BodyOrigin;
 use super::ExpandedBodySourceMap;
 use super::ExpandedTextRange;
 use super::FunctionClauseBody;
+use super::FunctionFormBody;
 use super::InFileAstPtr;
 use super::SSR_SOURCE_FILE_ID;
 use super::SsrBody;
@@ -57,14 +57,12 @@ use crate::Expr;
 use crate::ExprId;
 use crate::ExprSource;
 use crate::FunType;
-use crate::FunctionClauseId;
 use crate::FunctionImports;
 use crate::IfClause;
 use crate::InFile;
 use crate::ListType;
 use crate::Literal;
 use crate::MacroName;
-use crate::MacroSource;
 use crate::Name;
 use crate::NameArity;
 use crate::PPConditionId;
@@ -123,11 +121,6 @@ pub struct Ctx<'a> {
     module_expr_ids: FxHashMap<Name, ExprId>, // Lowering of module `Name`s as literals
     erlang_type_expr_id: Option<TypeExprId>,
     source_map: BodySourceMap,
-    // For sanity checks, when presetting macro environment
-    starting_stack_size: usize,
-    // For transferring corresponding entries from the macro_stack to
-    // the source_map.macro_map when recursing
-    macro_source_map: FxHashMap<MacroName, MacroSource>,
     // We are stealing syntax for SSR placeholders, to match what merl does.
     // This means we need to lower a Var specially when processing a SSR
     // template, where if it has a prefix of `_@` it is a placeholder.
@@ -169,12 +162,6 @@ enum MacroReplacement {
     AstArgs(InFile<DefineId>, ast::MacroDefReplacement, MacroCallArgs),
 }
 
-pub(crate) type MacroInformation = (
-    Vec<MacroStackEntry>,
-    usize,
-    FxHashMap<MacroSource, ResolvedMacro>,
-);
-
 impl<'a> Ctx<'a> {
     pub fn new(db: &'a dyn DefDatabase, origin: BodyOrigin) -> Self {
         Self::with_input(LoweringInput::Written(db), origin)
@@ -210,8 +197,6 @@ impl<'a> Ctx<'a> {
             module_expr_ids: FxHashMap::default(),
             erlang_type_expr_id: None,
             source_map: BodySourceMap::default(),
-            starting_stack_size: 1,
-            macro_source_map: FxHashMap::default(),
             in_ssr: false,
             in_macro_rhs: false,
             diagnostics: Vec::new(),
@@ -309,39 +294,13 @@ impl<'a> Ctx<'a> {
             .resolve_macro(self.file_id(), name.clone())
     }
 
-    fn get_macro_information(&self) -> MacroInformation {
-        let mut macro_map: FxHashMap<MacroSource, ResolvedMacro> = FxHashMap::default();
-        self.macro_stack.iter().for_each(|e| {
-            if let Some(macro_source) = self.macro_source_map.get(&e.name)
-                && let Some(resolution) = self.source_map.macro_map.get(macro_source)
-            {
-                macro_map.insert(*macro_source, *resolution);
-            }
-        });
-        (self.macro_stack.clone(), self.macro_stack_id, macro_map)
-    }
-
-    pub(crate) fn set_macro_information(&mut self, stack: MacroInformation) {
-        let (macro_stack, macro_stack_id, macro_map) = stack;
-        self.macro_stack = macro_stack;
-        self.macro_stack_id = macro_stack_id;
-        self.starting_stack_size = self.macro_stack.len();
-        self.source_map.macro_map = macro_map;
-    }
-
     fn finish(mut self) -> (Arc<Body>, BodySourceMap) {
         // Verify macro expansion state
         let entry = self.macro_stack.pop().expect("BUG: macro stack empty");
-        if self.macro_stack.is_empty() {
-            // We can only check this at the actual end, not when
-            // finishing a recursive case.
-            assert_eq!(entry.file_id, self.file_id());
-            assert_eq!(entry.parent_id, 0);
-            assert!(entry.var_map.is_empty());
-        }
-
-        // Add one for the pop
-        assert!(self.macro_stack.len() + 1 == self.starting_stack_size);
+        assert!(self.macro_stack.is_empty());
+        assert_eq!(entry.file_id, self.file_id());
+        assert_eq!(entry.parent_id, 0);
+        assert!(entry.var_map.is_empty());
 
         assert!(self.body.origin.is_valid());
         self.body.shrink_to_fit();
@@ -349,27 +308,118 @@ impl<'a> Ctx<'a> {
         (Arc::new(self.body), self.source_map)
     }
 
-    pub fn lower_function_clause(
+    /// Lowers one function-clause form. An ordinary clause gives one
+    /// clause; a top-level macro call gives every clause of its expansion,
+    /// including clauses produced by macro calls nested in the replacement.
+    /// All of them are lowered into this one body, so the form's origin and
+    /// source map cover every clause.
+    pub(crate) fn lower_function_form(
         mut self,
-        function_clause: &ast::FunctionClause,
-        from_macro: Option<TopLevelMacro>,
-    ) -> (FunctionClauseBody, BodySourceMap) {
-        let name = self.function_name();
-        let clause = self.lower_clause(function_clause);
+        form: ast::FunctionOrMacroClause,
+    ) -> (FunctionFormBody, BodySourceMap) {
+        let mut clauses = Vec::new();
+        let from_macro = match form {
+            ast::FunctionOrMacroClause::FunctionClause(clause) => {
+                self.set_clause_function_info(&clause);
+                self.push_function_clause(&clause, &mut clauses);
+                None
+            }
+            ast::FunctionOrMacroClause::MacroCallExpr(call) => self
+                .lower_function_form_macro(&call, true, &mut clauses)
+                .map(Arc::new),
+        };
         let (body, source_map) = self.finish();
-
-        (
-            FunctionClauseBody {
-                name,
-                from_macro,
-                body,
-                clause,
-            },
-            source_map,
-        )
+        let clauses = clauses
+            .into_iter()
+            .map(|(name, clause)| {
+                Arc::new(FunctionClauseBody {
+                    name,
+                    from_macro: from_macro.clone(),
+                    body: body.clone(),
+                    clause,
+                })
+            })
+            .collect();
+        let form = FunctionFormBody {
+            body,
+            clauses,
+            from_macro,
+        };
+        (form, source_map)
     }
 
-    pub fn lower_top_level_macro(
+    fn lower_function_form_macro(
+        &mut self,
+        call: &ast::MacroCallExpr,
+        written: bool,
+        acc: &mut Vec<(Option<NameArity>, Clause)>,
+    ) -> Option<TopLevelMacro> {
+        self.resolve_macro(call, |this, _source, replacement| {
+            let MacroReplacement::Ast(
+                macro_def,
+                ast::MacroDefReplacement::ReplacementFunctionClauses(clauses),
+            ) = replacement
+            else {
+                return None;
+            };
+            let mut clauses = clauses.clauses().peekable();
+            let surface = if written {
+                // Lower written arguments with the first clause's function info,
+                // as in a single-clause macro. The expanded uses lower separately.
+                let first = if let Some(ast::FunctionOrMacroClause::FunctionClause(first)) =
+                    clauses.peek()
+                {
+                    this.set_clause_function_info(first);
+                    Some(first.clone())
+                } else {
+                    None
+                };
+                let args = call.args().iter().flat_map(|args| args.args()).collect();
+                let surface = this.lower_top_level_macro(args, macro_def);
+                if let Some(first) = first {
+                    clauses.next();
+                    this.push_function_clause(&first, acc);
+                }
+                Some(surface)
+            } else {
+                None
+            };
+            for clause in clauses {
+                match clause {
+                    ast::FunctionOrMacroClause::FunctionClause(clause) => {
+                        this.set_clause_function_info(&clause);
+                        this.push_function_clause(&clause, acc);
+                    }
+                    ast::FunctionOrMacroClause::MacroCallExpr(call) => {
+                        this.lower_function_form_macro(&call, false, acc);
+                    }
+                }
+            }
+            surface
+        })
+        .flatten()
+    }
+
+    fn push_function_clause(
+        &mut self,
+        clause: &ast::FunctionClause,
+        acc: &mut Vec<(Option<NameArity>, Clause)>,
+    ) {
+        let lowered = self.lower_clause(clause);
+        acc.push((self.function_name(), lowered));
+    }
+
+    /// Takes the function name and arity used by `?FUNCTION_NAME` and
+    /// `?FUNCTION_ARITY` from the clause head. The head is resolved with the
+    /// current macro stack, since a clause produced by a macro can take its
+    /// name from a macro parameter.
+    fn set_clause_function_info(&mut self, clause: &ast::FunctionClause) {
+        self.function_info = None;
+        self.function_name = None;
+        self.set_function_info_from_ast(clause);
+    }
+
+    fn lower_top_level_macro(
         &mut self,
         args: Vec<ast::MacroExpr>,
         macro_def: InFile<DefineId>,
@@ -521,54 +571,19 @@ impl<'a> Ctx<'a> {
         (AttributeBody { body, value }, source_map)
     }
 
-    pub(crate) fn lower_clause_or_macro_body(
-        &mut self,
-        clause: ast::FunctionOrMacroClause,
-        clause_id: &InFile<FunctionClauseId>,
-        macro_def: Option<(InFile<DefineId>, Vec<ast::MacroExpr>)>,
-    ) -> impl Iterator<Item = (FunctionClauseBody, BodySourceMap)> + use<> {
-        match clause {
-            ast::FunctionOrMacroClause::FunctionClause(clause) => {
-                let macrostack = self.get_macro_information();
-                Either::Left(once(FunctionClauseBody::lower_clause_body(
-                    self.written_db(),
-                    &clause,
-                    clause_id,
-                    macrostack,
-                    macro_def,
-                )))
-            }
-            ast::FunctionOrMacroClause::MacroCallExpr(call) => {
-                Either::Right(
-                    self.resolve_macro(&call, |this, _source, replacement| {
-                        match replacement {
-                            MacroReplacement::Ast(
-                                def_idx,
-                                ast::MacroDefReplacement::ReplacementFunctionClauses(clauses),
-                            ) => clauses
-                                .clauses()
-                                .flat_map(|clause| {
-                                    let args: Vec<_> =
-                                        call.args().iter().flat_map(|args| args.args()).collect();
-                                    // Is this clause_id appropriate here?
-                                    this.lower_clause_or_macro_body(
-                                        clause,
-                                        clause_id,
-                                        Some((def_idx, args)),
-                                    )
-                                })
-                                .collect(),
-                            // no built-in macro makes sense in this place
-                            MacroReplacement::Ast(_, _) | MacroReplacement::BuiltIn(_) => vec![],
-                            // args make no sense here
-                            MacroReplacement::AstArgs(_, _, _)
-                            | MacroReplacement::BuiltInArgs(_, _) => vec![],
-                        }
-                    })
-                    .into_iter()
-                    .flatten(),
-                )
-            }
+    pub(super) fn lower_expanded_clause(
+        mut self,
+        clause: &ast::FunctionClause,
+    ) -> FunctionClauseBody {
+        self.set_function_info_from_ast(clause);
+        let name = self.function_name();
+        let clause = self.lower_clause(clause);
+        let (body, _) = self.finish();
+        FunctionClauseBody {
+            name,
+            from_macro: None,
+            body,
+            clause,
         }
     }
 
@@ -3820,7 +3835,7 @@ impl<'a> Ctx<'a> {
 
         match self.resolve_macro_name(&name) {
             Some(res @ ResolvedMacro::BuiltIn(built_in)) => {
-                self.record_macro_resolution(call, res, name.clone());
+                self.record_macro_resolution(call, res);
                 match built_in {
                     BuiltInMacro::FUNCTION_NAME => {
                         if let Some(args) = call.args() {
@@ -3837,7 +3852,7 @@ impl<'a> Ctx<'a> {
                 }
             }
             Some(res @ ResolvedMacro::User(def_idx)) => {
-                self.record_macro_resolution(call, res, name.clone());
+                self.record_macro_resolution(call, res);
                 self.enter_macro(name, def_idx, call.args(), |this, replacement| {
                     cb(this, source, MacroReplacement::Ast(def_idx, replacement))
                 })
@@ -3846,7 +3861,7 @@ impl<'a> Ctx<'a> {
                 let name = name.with_arity(None);
                 let args = call.args()?;
                 let res = self.resolve_macro_name(&name)?;
-                self.record_macro_resolution(call, res, name.clone());
+                self.record_macro_resolution(call, res);
                 match res {
                     ResolvedMacro::BuiltIn(built_in) => Some(cb(
                         self,
@@ -4231,16 +4246,10 @@ impl<'a> Ctx<'a> {
         self.source_map.term_map_back.insert(term_id, source);
     }
 
-    fn record_macro_resolution(
-        &mut self,
-        call: &ast::MacroCallExpr,
-        res: ResolvedMacro,
-        name: MacroName,
-    ) {
+    fn record_macro_resolution(&mut self, call: &ast::MacroCallExpr, res: ResolvedMacro) {
         let ptr = AstPtr::new(call);
         let source = InFileAstPtr::new(self.curr_file_id(), ptr);
         self.source_map.macro_map.insert(source, res);
-        self.macro_source_map.insert(name, source);
     }
 
     fn record_unresolved_macro(&mut self, call: &ast::MacroCallExpr) {

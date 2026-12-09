@@ -154,20 +154,35 @@ impl FunctionClauseDef {
         &self,
         sema: &'a Semantic<'a>,
         value: T,
-    ) -> crate::InFunctionClauseBody<'a, T>
+    ) -> crate::InFunctionClauseBody<'a, T> {
+        let id = InFile::new(self.file.file_id, self.function_clause_id);
+        let (form, map) = sema.db.function_form_body_with_source(id);
+        InFunctionClauseBody::new(sema, form.first_clause(), Some(map), value)
+    }
+
+    /// Every clause lowered from this form: the clause itself, or each
+    /// clause of a top-level macro call's expansion.
+    pub fn in_clauses<'a, T>(
+        &self,
+        sema: &'a Semantic<'a>,
+        value: T,
+    ) -> Vec<crate::InFunctionClauseBody<'a, T>>
     where
         T: Clone,
     {
-        let function_clause_body = sema
-            .db
-            .function_clause_body(InFile::new(self.file.file_id, self.function_clause_id));
-        InFunctionClauseBody::new(
-            sema,
-            function_clause_body,
-            InFile::new(self.file.file_id, self.function_clause_id),
-            None,
-            value,
-        )
+        let function_clause_id = InFile::new(self.file.file_id, self.function_clause_id);
+        let (form, body_map) = sema.db.function_form_body_with_source(function_clause_id);
+        form.clauses
+            .iter()
+            .map(|clause| {
+                InFunctionClauseBody::new(
+                    sema,
+                    clause.clone(),
+                    Some(body_map.clone()),
+                    value.clone(),
+                )
+            })
+            .collect()
     }
 
     pub fn form_id(&self) -> FormIdx {

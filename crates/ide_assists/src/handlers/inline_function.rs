@@ -109,29 +109,23 @@ pub(crate) fn inline_function(acc: &mut Assists, ctx: &AssistContext) -> Option<
             }
             for call in references {
                 let infile_ast_fun = InFile::new(fun.file.file_id, &ast_fun);
-                let function_body = ctx
-                    .db()
-                    .function_body(InFile::new(fun.file.file_id, fun.function_id));
+                let function = ctx
+                    .sema
+                    .to_function_body(InFile::new(fun.file.file_id, fun.function_id));
                 if ast_fun.len() == 1 {
                     if let Some(ast::FunctionOrMacroClause::FunctionClause(ast_clause)) =
                         ast_fun[0].clause()
-                        && let Some(clause) =
-                            function_body.clauses.iter().next().map(|(_, clause)| {
-                                InFunctionClauseBody::new(
-                                    &ctx.sema,
-                                    clause.clone(),
-                                    InFile::new(fun.file.file_id, function_body.clause_ids[0]),
-                                    None,
-                                    (),
-                                )
-                            })
+                        && let Some(clause) = function
+                            .clauses()
+                            .next()
+                            .map(|(clause_id, _)| function.in_clause(clause_id))
                         && let Some((range, replacement)) = inline_single_function_clause(
                             &ctx.sema,
                             file_id,
                             &infile_ast_fun,
                             &ast_clause,
                             &call,
-                            &clause,
+                            clause,
                         )
                     {
                         builder.replace(range, replacement)

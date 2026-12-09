@@ -9,15 +9,23 @@
  */
 
 use std::fmt::Write;
+use std::sync::Arc;
+use std::sync::Mutex;
 
+use elp_base_db::ExtraDynamicCallPatternsInput;
+use elp_base_db::LineEndings;
 use elp_base_db::Otp;
+use elp_base_db::SourceDatabase;
 use elp_base_db::assert_eq_expected;
+use elp_base_db::fixture::Fixture;
 use elp_base_db::fixture::WithFixture;
+use elp_base_db::salsa;
 use expect_test::Expect;
 use expect_test::expect;
 
 use crate::AnyAttribute;
 use crate::AnyExprId;
+use crate::BodyOrigin;
 use crate::CallTarget;
 use crate::Expr;
 use crate::FormIdx;
@@ -25,6 +33,7 @@ use crate::FunctionDefId;
 use crate::InFile;
 use crate::Literal;
 use crate::PPDirective;
+use crate::Semantic;
 use crate::SpecOrCallback;
 use crate::Strategy;
 use crate::TypeExpr;
@@ -3451,6 +3460,122 @@ fn expand_macro_function_multiple_files() {
 }
 
 #[test]
+fn expand_macro_function_nested_macro_clause() {
+    check(
+        r#"
+-define(FIRST, foo(1) -> 1).
+-define(CLAUSES, ?FIRST; foo(_) -> 2).
+
+?CLAUSES.
+"#,
+        expect![[r#"
+            foo(1) ->
+                1;
+            foo(_) ->
+                2.
+        "#]],
+    );
+}
+
+/// The clauses a top-level macro call expands to are lowered into one
+/// body, which the form's origin resolves to, and shared with the
+/// whole-function body.
+#[test]
+fn macro_function_clauses_share_one_body() {
+    let (db, file_ids, _) = TestDB::with_many_files(
+        r#"
+-define(LIST, [y]).
+-define(P, p(a) -> ok; p(?LIST) -> ok).
+?P.
+"#,
+    );
+    let file_id = file_ids[0];
+    let sema = Semantic::new(&db);
+    let (clause_id, _) = db
+        .file_form_list(file_id)
+        .function_clauses()
+        .next()
+        .expect("the macro call should be a function-clause form");
+    let clause_id = InFile::new(file_id, clause_id);
+
+    let (form, source_map) = db.function_form_body_with_source(clause_id);
+    assert_eq_expected!(2, form.clauses.len());
+    for clause in &form.clauses {
+        assert!(
+            Arc::ptr_eq(&clause.body, &form.body),
+            "every clause should be lowered into the form's body"
+        );
+    }
+
+    let expected_origin = BodyOrigin::new(file_id, FormIdx::FunctionClause(clause_id.value));
+    assert_eq_expected!(expected_origin, form.body.origin);
+    let (body, body_map) = expected_origin
+        .get_body_and_map(&sema)
+        .expect("the origin should resolve to a body");
+    assert!(
+        Arc::ptr_eq(&body, &form.body),
+        "the origin should resolve to the form's body"
+    );
+    assert!(
+        Arc::ptr_eq(&body_map, &source_map),
+        "the origin should resolve to the form's source map"
+    );
+
+    let function_body = db.function_body(InFile::new(file_id, FunctionDefId::new(clause_id.value)));
+    assert_eq_expected!(2, function_body.clauses().count());
+    for ((_, clause), expanded) in function_body.clauses().zip(&form.clauses) {
+        assert!(
+            Arc::ptr_eq(clause, expanded),
+            "the function body should share the form's clauses"
+        );
+    }
+}
+
+#[test]
+fn moving_macro_source_ranges_reuses_scope_queries() {
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let captured = executed.clone();
+    let mut db = TestDB::with_event_callback(move |event| {
+        if let salsa::EventKind::WillExecute { database_key } = event.kind {
+            let key = format!("{database_key:?}");
+            if key.contains("function_clause_scopes_interned_tracked")
+                || key.contains("function_scopes_interned_tracked")
+            {
+                captured.lock().unwrap().push(key);
+            }
+        }
+    });
+    let text = "-define(P, p(X) -> X; p(_) -> second).\n?P.\n";
+    let (fixture, _, _) = Fixture::load(&mut db, text);
+    ExtraDynamicCallPatternsInput::set(&mut db, Arc::default());
+    let file_id = fixture.files[0];
+    let (form_id, _) = db
+        .file_form_list(file_id)
+        .function_clauses()
+        .next()
+        .expect("the macro call should be a function-clause form");
+    let function_id = InFile::new(file_id, FunctionDefId::new(form_id));
+    let form_id = InFile::new(file_id, form_id);
+
+    let (_, original_map) = db.function_form_body_with_source(form_id);
+    db.function_clause_scopes(form_id);
+    db.function_scopes(function_id);
+    assert_eq_expected!(2, executed.lock().unwrap().len());
+    executed.lock().unwrap().clear();
+
+    db.file(file_id).set_contents(
+        &mut db,
+        Some((Arc::from(format!("\n{text}")), LineEndings::Unix)),
+    );
+    let (_, moved_map) = db.function_form_body_with_source(form_id);
+    assert_ne!(original_map, moved_map);
+    db.function_clause_scopes(form_id);
+    db.function_scopes(function_id);
+    let executed = executed.lock().unwrap();
+    assert!(executed.is_empty(), "scope queries reran: {executed:?}");
+}
+
+#[test]
 fn expand_macro_expr() {
     check(
         r#"
@@ -5726,20 +5851,21 @@ fn tree_print_function_with_ranges() {
                 let def_map = db.def_map(file_id);
                 let function_def_id = InFile::new(file_id, FunctionDefId::new(function_id));
                 if let Some(_fun_def) = def_map.get_by_function_id(&function_def_id) {
-                    let (body, source_maps) = db.function_body_with_source(function_def_id);
+                    let body = db.function_body(function_def_id);
                     let mut out = String::new();
-                    if let Some((_, clause)) = body.clauses.iter().next() {
+                    if let Some((clause_id, clause)) = body.clauses().next() {
                         if let Some(na) = clause.name.clone() {
                             writeln!(out, "function: {na}").ok();
                         }
-                        if let Some(source_map) = source_maps.first() {
-                            write!(
-                                out,
-                                "{}",
-                                clause.tree_print_with_range(strategy, source_map)
-                            )
-                            .ok();
-                        }
+                        let (_, source_map) = db.function_form_body_with_source(
+                            body.clauses[clause_id].function_clause_id(),
+                        );
+                        write!(
+                            out,
+                            "{}",
+                            clause.tree_print_with_range(strategy, &source_map)
+                        )
+                        .ok();
                     }
                     writeln!(out, ".").ok();
                     Some(out)
@@ -6569,7 +6695,7 @@ fn first_call_target(
         .get_function(&na)
         .unwrap_or_else(|| panic!("function {name}/{arity} not in def map"));
     let body = db.function_body(InFile::new(file_id, fun_def.function_id));
-    let (_, clause) = body.clauses.iter().next().expect("function has no clause");
+    let (_, clause) = body.clauses().next().expect("function has no clause");
     clause
         .body
         .exprs
@@ -6609,7 +6735,7 @@ fn call_target_unqualified_for_bif_auto_import() {
         let fun_def = def_map.get_function(&na).unwrap();
         db.function_body(InFile::new(file_id, fun_def.function_id))
     };
-    let (_, clause) = body.clauses.iter().next().unwrap();
+    let (_, clause) = body.clauses().next().unwrap();
     match &bif_target {
         CallTarget::Remote {
             module,
@@ -6766,7 +6892,7 @@ fn call_target_bif_rewrite_without_no_auto_import() {
                 let fun_def = def_map.get_function(&na).unwrap();
                 db.function_body(InFile::new(file_id, fun_def.function_id))
             };
-            let (_, clause) = body.clauses.iter().next().unwrap();
+            let (_, clause) = body.clauses().next().unwrap();
             assert_eq_expected!("now", atom_of(&clause.body, *name));
         }
         other => panic!("expected CallTarget::Remote for auto-imported BIF, got {other:?}"),
@@ -6792,7 +6918,7 @@ fn call_target_unqualified_for_dash_import() {
         let fun_def = def_map.get_function(&na).unwrap();
         db.function_body(InFile::new(file_id, fun_def.function_id))
     };
-    let (_, clause) = body.clauses.iter().next().unwrap();
+    let (_, clause) = body.clauses().next().unwrap();
     match &target {
         CallTarget::Remote {
             module,
@@ -6955,7 +7081,7 @@ fn type_cast_type_lowered_as_type() {
     let na = crate::NameArity::new(crate::Name::from_erlang_service("f"), 1);
     let fun_def = def_map.get_function(&na).expect("f/1 not in def map");
     let body = db.function_body(InFile::new(file_ids[0], fun_def.function_id));
-    let (_, clause) = body.clauses.iter().next().expect("f/1 has no clause");
+    let (_, clause) = body.clauses().next().expect("f/1 has no clause");
     let type_calls: Vec<String> = clause
         .body
         .type_exprs
@@ -6996,7 +7122,7 @@ fn returned_exprs() {
     let na = crate::NameArity::new(crate::Name::from_erlang_service("f"), 1);
     let fun_def = def_map.get_function(&na).expect("f/1 not in def map");
     let body = db.function_body(InFile::new(file_ids[0], fun_def.function_id));
-    let (_, clause) = body.clauses.iter().next().expect("f/1 has no clause");
+    let (_, clause) = body.clauses().next().expect("f/1 has no clause");
     let returned: Vec<String> = clause
         .body
         .returned_exprs(&clause.clause.exprs)
@@ -7031,7 +7157,7 @@ fn returned_exprs_maybe() {
     let na = crate::NameArity::new(crate::Name::from_erlang_service("f"), 1);
     let fun_def = def_map.get_function(&na).expect("f/1 not in def map");
     let body = db.function_body(InFile::new(file_ids[0], fun_def.function_id));
-    let (_, clause) = body.clauses.iter().next().expect("f/1 has no clause");
+    let (_, clause) = body.clauses().next().expect("f/1 has no clause");
     let returned: Vec<String> = clause
         .body
         .returned_exprs(&clause.clause.exprs)

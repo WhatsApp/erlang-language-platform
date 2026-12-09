@@ -214,7 +214,7 @@ fn literal_callback(
     // matches and any later clause is dead code -- which the Erlang compiler
     // warns about but accepts. That leaves the guard as the only thing that can
     // make the choice of clause depend on evaluation.
-    let (_, clause) = function_body.clauses.iter().next()?;
+    let (_, clause) = function_body.clauses().next()?;
     if !clause.clause.guards.is_empty() {
         return None;
     }

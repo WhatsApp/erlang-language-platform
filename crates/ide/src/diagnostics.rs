@@ -2724,7 +2724,7 @@ pub fn collect_body_diagnostics(sema: &Semantic, file_id: FileId) -> Vec<hir::Bo
             FormIdx::FunctionClause(function_clause_id) => {
                 let (_, body_map) = sema
                     .db
-                    .function_clause_body_with_source(InFile::new(file_id, *function_clause_id));
+                    .function_form_body_with_source(InFile::new(file_id, *function_clause_id));
                 Some(body_map)
             }
             FormIdx::TypeAlias(type_alias_id) => {
@@ -5939,5 +5939,18 @@ foo() -> ?UNDEFINED_MACRO.
                 "File with both markers should be detected as Generated"
             );
         }
+    }
+
+    #[test]
+    fn top_level_macro_multi_clause_function_with_nested_macro() {
+        check_diagnostics(
+            r#"
+-module(main).
+-export([p/1]).
+-define(LIST, [y]).
+-define(P, p(a) -> ok; p(?LIST) -> ok).
+?P.
+"#,
+        );
     }
 }

@@ -60,7 +60,7 @@ pub fn print_function_clause(
     let mut out = String::new();
 
     let mut sep = "";
-    for (_idx, clause) in body.clauses.iter() {
+    for (_idx, clause) in body.clauses() {
         write!(out, "{sep}").expect("write should succeed");
         sep = ";";
         let mut printer = Printer::new(db, &clause.body);

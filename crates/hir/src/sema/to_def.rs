@@ -43,7 +43,6 @@ use crate::VarDef;
 use crate::macro_exp;
 use crate::macro_exp::BuiltInMacro;
 use crate::macro_exp::MacroExpCtx;
-use crate::resolver::Resolver;
 
 pub trait ToDef: Clone {
     type Def;
@@ -575,24 +574,9 @@ impl ToDef for ast::Var {
     fn to_def(sema: &Semantic<'_>, ast: InFile<&Self>) -> Option<Self::Def> {
         let function_clause_id =
             sema.find_enclosing_function_clause_id(ast.file_id, ast.value.syntax())?;
-        let in_clause = sema.to_function_clause_body(ast.with_value(function_clause_id));
-        let (body, body_map) = sema
-            .db
-            .function_clause_body_with_source(ast.with_value(function_clause_id));
-        let scopes = sema.db.function_clause_scopes(InFile {
-            file_id: ast.file_id,
-            value: function_clause_id,
-        });
-        let resolver = Resolver::new(scopes.clone());
+        let resolver = sema.function_form_var_resolver(ast.with_value(function_clause_id));
         let expr = ast::Expr::ExprMax(ast::ExprMax::Var(ast.value.clone()));
-        if let Some(expr_id) = body_map.expr_id(ast.with_value(&expr)) {
-            let var = body.body[expr_id].as_var()?;
-            in_clause.to_var_def(resolver.resolve_expr_id(&var, expr_id)?, var, None)
-        } else {
-            let pat_id = body_map.pat_id(ast.with_value(&expr))?;
-            let var = body.body[pat_id].as_var()?;
-            in_clause.to_var_def(resolver.resolve_pat_id(&var, pat_id)?, var, Some(pat_id))
-        }
+        resolver.to_var_def(resolver.body_map.any_id(ast.with_value(&expr))?)
     }
 }
 

@@ -202,9 +202,13 @@ impl FunctionScopes {
         let function_body = db.function_body(function_id);
         let anonymous_var = Var::new(&crate::ANONYMOUS);
         let clause_scopes = function_body
-            .clauses
-            .iter()
-            .map(|(idx, clause)| (idx, ExprScopes::for_clause(clause, anonymous_var)))
+            .clauses()
+            .map(|(idx, clause)| {
+                (
+                    idx,
+                    ExprScopes::for_clauses(std::iter::once(clause.as_ref()), anonymous_var),
+                )
+            })
             .collect();
         Arc::new(FunctionScopes { clause_scopes })
     }
@@ -224,9 +228,12 @@ impl FunctionScopes {
         fid: crate::InternedInFileFunctionClause,
     ) -> Arc<ExprScopes> {
         let function_clause_id = fid.value(db);
-        let function_clause_body = db.function_clause_body(function_clause_id);
+        let form = db.function_form_body(function_clause_id);
         let anonymous_var = Var::new(&crate::ANONYMOUS);
-        Arc::new(ExprScopes::for_clause(&function_clause_body, anonymous_var))
+        Arc::new(ExprScopes::for_clauses(
+            form.clauses.iter().map(Arc::as_ref),
+            anonymous_var,
+        ))
     }
 
     #[cfg(test)]
@@ -236,25 +243,33 @@ impl FunctionScopes {
 }
 
 impl ExprScopes {
-    fn for_clause(clause_body: &FunctionClauseBody, anonymous_var: Var) -> ExprScopes {
-        let body = clause_body.body.index_with_strategy(STRATEGY);
-        let clause = &clause_body.clause;
+    /// Scopes for clauses lowered into the same body, such as every clause
+    /// of one function-clause form. Each clause gets its own root scope;
+    /// the ids of different clauses are distinct, so one table holds them all.
+    fn for_clauses<'a>(
+        clause_bodies: impl Iterator<Item = &'a FunctionClauseBody>,
+        anonymous_var: Var,
+    ) -> ExprScopes {
         let mut scopes = ExprScopes {
             scopes: Arena::default(),
             scope_by_expr: FxHashMap::default(),
             scope_by_pat: FxHashMap::default(),
             anonymous_var,
         };
-        let mut root = scopes.root_scope();
-        let mut vt = VarTable::default();
-        scopes.add_params_bindings(&body, &mut root, &clause.pats, &mut vt);
-        for exprs in &clause.guards {
-            for expr_id in exprs {
+        for clause_body in clause_bodies {
+            let body = clause_body.body.index_with_strategy(STRATEGY);
+            let clause = &clause_body.clause;
+            let mut root = scopes.root_scope();
+            let mut vt = VarTable::default();
+            scopes.add_params_bindings(&body, &mut root, &clause.pats, &mut vt);
+            for exprs in &clause.guards {
+                for expr_id in exprs {
+                    compute_expr_scopes(*expr_id, &body, &mut scopes, &mut root, &mut vt);
+                }
+            }
+            for expr_id in &clause.exprs {
                 compute_expr_scopes(*expr_id, &body, &mut scopes, &mut root, &mut vt);
             }
-        }
-        for expr_id in &clause.exprs {
-            compute_expr_scopes(*expr_id, &body, &mut scopes, &mut root, &mut vt);
         }
         scopes
     }
@@ -951,6 +966,7 @@ fn add_exported_scopes(
 mod tests {
     use elp_base_db::FileId;
     use elp_base_db::RootQueryDb;
+    use elp_base_db::assert_eq_expected;
     use elp_base_db::assert_eq_text;
     use elp_base_db::extract_offset;
     use elp_base_db::fixture::WithFixture;
@@ -960,8 +976,11 @@ mod tests {
 
     use crate::FunctionDefId;
     use crate::InFile;
+    use crate::Name;
     use crate::Semantic;
+    use crate::Var;
     use crate::db::DefDatabase;
+    use crate::resolver::Resolver;
     use crate::test_db::TestDB;
 
     // Return the first function found in the test fixture
@@ -1037,6 +1056,41 @@ mod tests {
             ",
             &["Bar", "Baz"],
         );
+    }
+
+    #[test]
+    fn test_macro_function_clauses_have_separate_scopes() {
+        let (db, file_id) = TestDB::with_single_file(
+            r#"
+-define(P, p(0, X) -> X; p(1, _) -> X).
+?P.
+"#,
+        );
+        let (form_id, _) = db
+            .file_form_list(file_id)
+            .function_clauses()
+            .next()
+            .expect("the macro invocation should be a function-clause form");
+        let form_id = InFile::new(file_id, form_id);
+        let form = db.function_form_body(form_id);
+        let [first, second] = form.clauses.as_slice() else {
+            panic!("the macro should expand to two clauses");
+        };
+        let resolver = Resolver::new(db.function_clause_scopes(form_id));
+        let x = Var::new(&Name::from_erlang_service("X"));
+        let first_use = first.clause.exprs[0];
+        let second_use = second.clause.exprs[0];
+
+        assert_eq_expected!(
+            Some(std::slice::from_ref(&first.clause.pats[1])),
+            resolver.resolve_expr_id(&x, first_use).map(Vec::as_slice),
+            "X should resolve to the first clause's parameter"
+        );
+        assert!(
+            resolver.scope_for_expr(second_use).is_some(),
+            "the second clause's reference should have a scope"
+        );
+        assert_eq_expected!(None, resolver.resolve_expr_id(&x, second_use));
     }
 
     #[test]

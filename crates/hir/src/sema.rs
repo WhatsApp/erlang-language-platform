@@ -168,9 +168,10 @@ impl Semantic<'_> {
     pub fn to_expr(&self, expr: InFile<&ast::Expr>) -> Option<InFunctionClauseBody<'_, ExprId>> {
         let function_id =
             self.find_enclosing_function_clause_id(expr.file_id, expr.value.syntax())?;
-        let (body, body_map) = self
+        let (form, body_map) = self
             .db
-            .function_clause_body_with_source(expr.with_value(function_id));
+            .function_form_body_with_source(expr.with_value(function_id));
+        let body = form.first_clause();
         let expr_id = &body_map.expr_id(expr)?;
         Some(InFunctionClauseBody {
             sema: self,
@@ -184,9 +185,10 @@ impl Semantic<'_> {
     pub fn to_pat(&self, expr: InFile<&ast::Expr>) -> Option<InFunctionClauseBody<'_, PatId>> {
         let function_id =
             self.find_enclosing_function_clause_id(expr.file_id, expr.value.syntax())?;
-        let (body, body_map) = self
+        let (form, body_map) = self
             .db
-            .function_clause_body_with_source(expr.with_value(function_id));
+            .function_form_body_with_source(expr.with_value(function_id));
+        let body = form.first_clause();
         let pat_id = &body_map.pat_id(expr)?;
         Some(InFunctionClauseBody {
             sema: self,
@@ -202,46 +204,16 @@ impl Semantic<'_> {
         InFunctionBody::new(self, body, function_id, ())
     }
 
-    pub fn to_function_clause_body(
+    pub fn function_form_var_resolver(
         &self,
         function_clause_id: InFile<FunctionClauseId>,
-    ) -> InFunctionClauseBody<'_, ()> {
-        let (body, body_map) = self.db.function_clause_body_with_source(function_clause_id);
-        InFunctionClauseBody {
-            sema: self,
-            body,
-            function_clause_id,
-            body_map: Some(body_map).into(),
-            value: (),
+    ) -> FunctionFormVarResolver {
+        let (form, body_map) = self.db.function_form_body_with_source(function_clause_id);
+        FunctionFormVarResolver {
+            body: form.body.clone(),
+            body_map,
+            resolver: Resolver::new(self.db.function_clause_scopes(function_clause_id)),
         }
-    }
-
-    pub fn to_clause_body(
-        &self,
-        syntax: InFile<&SyntaxNode>,
-    ) -> Option<(ClauseId, Arc<FunctionClauseBody>)> {
-        let function_id = self.find_enclosing_function(syntax.file_id, syntax.value)?;
-        let function_body = self.db.function_body(syntax.with_value(function_id));
-        let ast_clause_id = self.find_enclosing_function_clause(syntax.value)?;
-        let clause_id = function_body.valid_clause_id(ast_clause_id)?;
-        let body = &function_body[clause_id];
-        Some((clause_id, body.clone()))
-    }
-
-    pub fn to_clause_body_with_source(
-        &self,
-        syntax: InFile<&SyntaxNode>,
-    ) -> Option<(ClauseId, Arc<FunctionClauseBody>, Arc<BodySourceMap>)> {
-        let function_id = self.find_enclosing_function(syntax.file_id, syntax.value)?;
-        let (function_body, body_maps) = self
-            .db
-            .function_body_with_source(syntax.with_value(function_id));
-        let ast_clause_id = self.find_enclosing_function_clause(syntax.value)?;
-        let clause_id = function_body.valid_clause_id(ast_clause_id)?;
-        let map_idx: u32 = clause_id.into_raw().into();
-        let body_map = body_maps.get(map_idx as usize)?;
-        let body = &function_body[clause_id];
-        Some((clause_id, body.clone(), body_map.clone()))
     }
 
     pub fn resolve_module_names(&self, from_file: FileId) -> Option<ModuleIter> {
@@ -434,7 +406,7 @@ impl Semantic<'_> {
             FormIdx::FunctionClause(fun) => {
                 let (body, map) = self
                     .db
-                    .function_clause_body_with_source(InFile::new(file_id, fun));
+                    .function_form_body_with_source(InFile::new(file_id, fun));
                 Some((body.body.clone(), map))
             }
             FormIdx::Record(record) => {
@@ -630,7 +602,8 @@ impl Semantic<'_> {
         let function_clause_id = self.find_enclosing_function_clause_id(file_id, expr.syntax())?;
         let infile_function_id = InFile::new(file_id, function_clause_id);
 
-        let (body, source_map) = self.db.function_clause_body_with_source(infile_function_id);
+        let (form, source_map) = self.db.function_form_body_with_source(infile_function_id);
+        let body = form.first_clause();
         let expr_id_in = source_map.expr_id(InFile {
             file_id,
             value: expr,
@@ -737,7 +710,10 @@ impl Semantic<'_> {
         &self,
         function_clause_id: InFile<FunctionClauseId>,
     ) -> Option<InFunctionClauseBody<'_, Resolver>> {
-        let body = self.db.function_clause_body(function_clause_id);
+        let body = self
+            .db
+            .function_form_body(function_clause_id)
+            .first_clause();
         let scopes = self.db.function_clause_scopes(function_clause_id);
         let resolver = Resolver::new(scopes);
         Some(InFunctionClauseBody {
@@ -753,7 +729,10 @@ impl Semantic<'_> {
         &self,
         function_clause_id: InFile<FunctionClauseId>,
     ) -> Option<InFunctionClauseBody<'_, Resolver>> {
-        let body = self.db.function_clause_body(function_clause_id);
+        let body = self
+            .db
+            .function_form_body(function_clause_id)
+            .first_clause();
         let scopes = self.db.function_clause_scopes(function_clause_id);
         let resolver = Resolver::new(scopes);
         Some(InFunctionClauseBody {
@@ -1050,20 +1029,12 @@ impl Semantic<'_> {
         initial: T,
         callback: AnyCallBack<'a, T>,
     ) -> T {
-        let function_clause_body = self.db.function_clause_body(function_clause_id);
-        function_clause_body
-            .clause
-            .exprs
-            .iter()
-            .fold(initial, |acc_inner, expr_id| {
-                FoldCtx::fold_expr(
-                    strategy,
-                    &function_clause_body.body,
-                    *expr_id,
-                    acc_inner,
-                    callback,
-                )
+        let form = self.db.function_form_body(function_clause_id);
+        form.clauses.iter().fold(initial, |acc, clause| {
+            clause.clause.exprs.iter().fold(acc, |acc_inner, expr_id| {
+                FoldCtx::fold_expr(strategy, &form.body, *expr_id, acc_inner, callback)
             })
+        })
     }
 
     // Folds end
@@ -1098,7 +1069,7 @@ impl Semantic<'_> {
         let def_map = self.def_map_local(file_id);
         let mut res = FxHashSet::default();
         for (function_id, _def) in def_map.get_function_clauses() {
-            let body = self.db.function_clause_body(*function_id);
+            let body = self.db.function_form_body(*function_id);
 
             body.fold(
                 Strategy {
@@ -1212,7 +1183,17 @@ fn fold_function_body<T>(
         .clauses
         .iter()
         .fold(initial, |acc, (clause_id, clause)| {
-            clause.fold(strategy, acc, &mut |acc, ctx| callback(acc, clause_id, ctx))
+            let form = clause.form();
+            let callback: AnyCallBack<'_, T> = &mut |acc, ctx| callback(acc, clause_id, ctx);
+            if strategy.macros == MacroStrategy::DoNotExpand && form.from_macro.is_some() {
+                if clause.index == 0 {
+                    form.fold(strategy, acc, callback)
+                } else {
+                    acc
+                }
+            } else {
+                clause.clause().fold(strategy, acc, callback)
+            }
         })
 }
 // ---------------------------------------------------------------------
@@ -1361,21 +1342,11 @@ impl<'a, T: Clone> InFunctionBody<'a, T> {
         function_id: InFile<FunctionDefId>,
         value: T,
     ) -> InFunctionBody<'a, T> {
-        // `body.clause_ids` is parallel to `body.clauses` (one entry per Arena
-        // clause; macro-expanded clauses share their parent's id), so this
-        // `.zip` covers every clause without truncation.
         let clause_bodies = body
             .clauses
             .iter()
-            .zip(body.clause_ids.iter())
-            .map(|((_, clause), clause_function_id)| {
-                InFunctionClauseBody::new(
-                    sema,
-                    clause.clone(),
-                    function_id.with_value(*clause_function_id),
-                    None,
-                    value.clone(),
-                )
+            .map(|(_, clause)| {
+                InFunctionClauseBody::new(sema, clause.clause().clone(), None, value.clone())
             })
             .collect();
         InFunctionBody {
@@ -1411,7 +1382,12 @@ impl<'a, T: Clone> InFunctionBody<'a, T> {
     }
 
     pub fn form_id(&self) -> FormIdx {
-        FormIdx::FunctionClause(self.body.clause_ids[0])
+        self.body
+            .clauses
+            .iter()
+            .next()
+            .and_then(|(id, _)| self.body.form_id(id))
+            .unwrap_or_else(|| self.function_id.value.as_form_id())
     }
 
     pub fn function_id(&self) -> FunctionDefId {
@@ -1427,11 +1403,11 @@ impl<'a, T: Clone> InFunctionBody<'a, T> {
     }
 
     pub fn clauses(&self) -> impl Iterator<Item = (ClauseId, &Arc<FunctionClauseBody>)> {
-        self.body.clauses.iter()
+        self.body.clauses()
     }
 
     pub fn clause(&'a self, clause_id: ClauseId) -> &'a Arc<FunctionClauseBody> {
-        &self.body.clauses[clause_id]
+        &self.body[clause_id]
     }
 
     pub fn in_clause(&'a self, clause_id: ClauseId) -> &'a InFunctionClauseBody<'a, T> {
@@ -1440,7 +1416,7 @@ impl<'a, T: Clone> InFunctionBody<'a, T> {
     }
 
     pub fn body(&self, clause_id: ClauseId) -> Arc<Body> {
-        self.body.clauses[clause_id].body.clone()
+        self.body[clause_id].body.clone()
     }
 
     pub fn fold_function<R>(
@@ -1479,6 +1455,25 @@ impl<T> Index<ClauseId> for InFunctionBody<'_, T> {
 
 // ---------------------------------------------------------------------
 
+/// Resolves variable nodes in any clause lowered from a source form.
+pub struct FunctionFormVarResolver {
+    body: Arc<Body>,
+    body_map: Arc<BodySourceMap>,
+    resolver: Resolver,
+}
+
+impl FunctionFormVarResolver {
+    pub fn to_var_def(&self, id: AnyExprId) -> Option<DefinitionOrReference<VarDef, Vec<VarDef>>> {
+        let (var, original_pat_id) = match id {
+            AnyExprId::Expr(expr_id) => (self.body[expr_id].as_var()?, None),
+            AnyExprId::Pat(pat_id) => (self.body[pat_id].as_var()?, Some(pat_id)),
+            _ => return None,
+        };
+        let pat_ids = self.resolver.resolve_any_expr_id(&var, id)?;
+        var_def_from_pats(&self.body_map, pat_ids, var, original_pat_id)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct InFunctionClauseBody<'a, T> {
     pub sema: &'a Semantic<'a>,
@@ -1491,13 +1486,17 @@ pub struct InFunctionClauseBody<'a, T> {
 }
 
 impl<'a, T> InFunctionClauseBody<'a, T> {
-    pub fn new(
+    pub(crate) fn new(
         sema: &'a Semantic<'a>,
         body: Arc<FunctionClauseBody>,
-        function_clause_id: InFile<FunctionClauseId>,
         body_map: Option<Arc<BodySourceMap>>,
         value: T,
     ) -> InFunctionClauseBody<'a, T> {
+        let function_clause_id = body
+            .body
+            .origin
+            .function_clause_id()
+            .expect("a lowered function clause has a source form");
         InFunctionClauseBody {
             sema,
             body,
@@ -1550,7 +1549,7 @@ impl<'a, T> InFunctionClauseBody<'a, T> {
         let (_body, body_map) = self
             .sema
             .db
-            .function_clause_body_with_source(self.function_clause_id);
+            .function_form_body_with_source(self.function_clause_id);
         *self.body_map.borrow_mut() = Some(body_map.clone());
         body_map
     }
@@ -1647,35 +1646,18 @@ impl<'a, T> InFunctionClauseBody<'a, T> {
         &self,
         pat_id: PatId,
     ) -> Option<DefinitionOrReference<VarDef, Vec<VarDef>>> {
-        match &self[pat_id] {
-            Pat::Var(_) => {
-                let resolver = self.resolver();
-                let (var, original_pat_id, pat_ids) = {
-                    let var = self[pat_id].as_var()?;
-                    (var, Some(pat_id), resolver.resolve_pat_id(&var, pat_id)?)
-                };
-                self.to_var_def(pat_ids, var, original_pat_id)
-            }
-            _ => None,
-        }
+        let var = self[pat_id].as_var()?;
+        let resolver = self.resolver();
+        self.to_var_def(resolver.resolve_pat_id(&var, pat_id)?, var, Some(pat_id))
     }
 
     pub fn to_var_def_expr(
         &self,
         expr_id: ExprId,
     ) -> Option<DefinitionOrReference<VarDef, Vec<VarDef>>> {
-        match &self[expr_id] {
-            Expr::Var(_) => {
-                let clause_scopes = self.sema.db.function_clause_scopes(self.function_clause_id);
-                let resolver = Resolver::new(clause_scopes.clone());
-                let (var, original_pat_id, pat_ids) = {
-                    let var = self[expr_id].as_var()?;
-                    (var, None, resolver.resolve_expr_id(&var, expr_id)?)
-                };
-                self.to_var_def(pat_ids, var, original_pat_id)
-            }
-            _ => None,
-        }
+        let var = self[expr_id].as_var()?;
+        let resolver = self.resolver();
+        self.to_var_def(resolver.resolve_expr_id(&var, expr_id)?, var, None)
     }
 
     pub fn to_var_def(
@@ -1684,32 +1666,7 @@ impl<'a, T> InFunctionClauseBody<'a, T> {
         var: Var,
         original_pat_id: Option<PatId>,
     ) -> Option<DefinitionOrReference<VarDef, Vec<VarDef>>> {
-        let mut self_def = false;
-        let mut resolved = pat_ids
-            .iter()
-            .filter_map(|&pat_id| {
-                let var_def = self.get_body_map().pat(pat_id)?;
-                let def = VarDef {
-                    file: File {
-                        file_id: var_def.file_id(),
-                    },
-                    var: var_def.value().cast()?,
-                    hir_var: var,
-                };
-                if Some(pat_id) == original_pat_id {
-                    self_def = true;
-                };
-                Some(def)
-            })
-            .collect::<Vec<_>>();
-        if self_def && resolved.len() == 1 {
-            // swap_remove dance necessary to take ownership of element without copying
-            Some(DefinitionOrReference::Definition(resolved.swap_remove(0)))
-        } else if !resolved.is_empty() {
-            Some(DefinitionOrReference::Reference(resolved))
-        } else {
-            None
-        }
+        var_def_from_pats(&self.get_body_map(), pat_ids, var, original_pat_id)
     }
 
     pub fn tree_print_any_expr(&self, expr: AnyExprId) -> String {
@@ -1718,6 +1675,39 @@ impl<'a, T> InFunctionClauseBody<'a, T> {
 
     pub fn tree_print(&self) -> String {
         self.body.tree_print()
+    }
+}
+
+fn var_def_from_pats(
+    body_map: &BodySourceMap,
+    pat_ids: &[PatId],
+    var: Var,
+    original_pat_id: Option<PatId>,
+) -> Option<DefinitionOrReference<VarDef, Vec<VarDef>>> {
+    let mut self_def = false;
+    let mut resolved = pat_ids
+        .iter()
+        .filter_map(|&pat_id| {
+            let var_def = body_map.pat(pat_id)?;
+            let def = VarDef {
+                file: File {
+                    file_id: var_def.file_id(),
+                },
+                var: var_def.value().cast()?,
+                hir_var: var,
+            };
+            if Some(pat_id) == original_pat_id {
+                self_def = true;
+            }
+            Some(def)
+        })
+        .collect::<Vec<_>>();
+    if self_def && resolved.len() == 1 {
+        Some(DefinitionOrReference::Definition(resolved.swap_remove(0)))
+    } else if !resolved.is_empty() {
+        Some(DefinitionOrReference::Reference(resolved))
+    } else {
+        None
     }
 }
 
@@ -1992,19 +1982,14 @@ mod tests {
             .right_biased()
             .unwrap();
         let node = token.parent().unwrap();
-        let (_clause_id, clause) = sema
-            .to_clause_body(InFile::new(position.file_id, &node))
-            .unwrap();
-        let function_clause_id = sema
+        let form_id = sema
             .find_enclosing_function_clause_id(position.file_id, &node)
             .unwrap();
-        let in_clause = InFunctionClauseBody::new(
-            &sema,
-            clause,
-            InFile::new(position.file_id, function_clause_id),
-            None,
-            (),
-        );
+        let form = sema
+            .db
+            .function_form_body(InFile::new(position.file_id, form_id));
+        let clause = form.clauses.first().cloned().unwrap();
+        let in_clause = InFunctionClauseBody::new(&sema, clause, None, ());
         let ast = in_clause.ast_fun_decl();
         expect.assert_debug_eq(&ast);
     }
@@ -2282,8 +2267,55 @@ mod tests {
 
         // After the fix, `clause_ids` is parallel to `clauses` (the macro id
         // is duplicated for each expanded clause).
-        assert_eq!(function_body.body.clauses.iter().count(), 2);
-        assert_eq!(function_body.body.clause_ids.len(), 2);
+        assert_eq!(function_body.body.clauses().count(), 2);
+        assert_eq!(function_body.body.clauses.len(), 2);
+    }
+
+    #[test]
+    fn in_function_body_macro_clause_uses_its_own_scopes_and_source_map() {
+        let fixture = r#"
+             //- /src/main.erl
+             -module(main).
+             -define(P, p(a) -> ok; p(Y) -> Y).
+             ?P.
+             "#;
+        let (db, fixture) = TestDB::with_fixture(fixture);
+        let sema = Semantic::new(&db);
+        let file_id = fixture.files[0];
+        let text = sema.parse(file_id).value.syntax().text().to_string();
+        let expected_pat_start = text.find("p(Y)").expect("fixture has `p(Y)`") + 2;
+        let expected_body_start = text.find("-> Y").expect("fixture has `-> Y`") + 3;
+
+        let def_map = sema.def_map(file_id);
+        let macro_form = def_map
+            .get_function(&crate::NameArity::new(
+                crate::Name::from_erlang_service("P"),
+                0,
+            ))
+            .expect("'P'/0 should be registered");
+        let function_body = sema.to_function_body(InFile::new(file_id, macro_form.function_id));
+        let (clause_id, clause) = function_body
+            .clauses()
+            .nth(1)
+            .expect("the macro should expand to two clauses");
+        let body_expr = clause.clause.exprs[0];
+        let in_clause = function_body.in_clause(clause_id);
+
+        let range = in_clause
+            .range_for_expr(body_expr)
+            .expect("the second clause's body should have a range");
+        assert_eq_expected!(expected_body_start, usize::from(range.range.start()));
+
+        let Some(crate::DefinitionOrReference::Reference(defs)) =
+            in_clause.to_var_def_expr(body_expr)
+        else {
+            panic!("`Y` in the second clause's body should resolve to its definition");
+        };
+        let def_starts: Vec<usize> = defs
+            .iter()
+            .map(|def| usize::from(def.var.syntax_node_ptr().range().start()))
+            .collect();
+        assert_eq_expected!(vec![expected_pat_start], def_starts);
     }
 
     #[test]

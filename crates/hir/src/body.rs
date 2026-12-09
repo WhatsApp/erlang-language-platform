@@ -25,7 +25,6 @@ use la_arena::Arena;
 use la_arena::ArenaMap;
 use la_arena::RawIdx;
 
-use self::lower::MacroInformation;
 use crate::AnyExprId;
 use crate::AnyExprRef;
 use crate::Attribute;
@@ -139,15 +138,48 @@ impl FoldBody<'_> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct FunctionBody {
     pub function_id: InFile<FunctionDefId>,
-    pub clause_ids: Vec<FunctionClauseId>,
-    pub clauses: Arena<Arc<FunctionClauseBody>>,
+    pub(crate) clauses: Arena<ClauseRef>,
     pub spec: Option<Arc<SpecBody>>,
+}
+
+/// An entry in the function's clause order. The index selects the roots
+/// within one source form; the form owns the arena and source map.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ClauseRef {
+    form: Arc<FunctionFormBody>,
+    pub(crate) index: usize,
+}
+
+impl ClauseRef {
+    pub(crate) fn function_clause_id(&self) -> InFile<FunctionClauseId> {
+        self.form
+            .body
+            .origin
+            .function_clause_id()
+            .expect("a lowered function clause has a source form")
+    }
+
+    pub(crate) fn clause(&self) -> &Arc<FunctionClauseBody> {
+        &self.form.clauses[self.index]
+    }
+
+    pub(crate) fn form(&self) -> &FunctionFormBody {
+        &self.form
+    }
+}
+
+/// The HIR arena and clause roots lowered from one source form.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FunctionFormBody {
+    pub body: Arc<Body>,
+    pub clauses: Vec<Arc<FunctionClauseBody>>,
+    pub(crate) from_macro: Option<Arc<TopLevelMacro>>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct FunctionClauseBody {
     pub name: Option<NameArity>,
-    pub from_macro: Option<TopLevelMacro>,
+    pub from_macro: Option<Arc<TopLevelMacro>>,
     pub body: Arc<Body>,
     pub clause: Clause,
 }
@@ -234,6 +266,16 @@ pub enum BodyOrigin {
 pub const SSR_SOURCE_FILE_ID: FileId = FileId::from_raw(0x7fff_ffff - 1);
 
 impl BodyOrigin {
+    pub(crate) fn function_clause_id(&self) -> Option<InFile<FunctionClauseId>> {
+        match *self {
+            BodyOrigin::FormIdx {
+                file_id,
+                form_id: FormIdx::FunctionClause(id),
+            } => Some(InFile::new(file_id, id)),
+            _ => None,
+        }
+    }
+
     pub fn new(file_id: FileId, form_id: FormIdx) -> BodyOrigin {
         BodyOrigin::FormIdx { file_id, form_id }
     }
@@ -667,107 +709,51 @@ impl Body {
 }
 
 impl FunctionBody {
-    pub(crate) fn function_body_with_source_dispatch(
-        db: &dyn DefDatabase,
-        function_id: InFile<FunctionDefId>,
-    ) -> (Arc<FunctionBody>, Vec<Arc<BodySourceMap>>) {
-        db.function_body_with_source_interned(crate::InternedInFileFunctionDef::new(
-            db,
-            function_id,
-        ))
-    }
-
-    pub(crate) fn function_body_with_source_inner(
+    pub(crate) fn function_body_inner(
         db: &dyn DefDatabase,
         fid: crate::InternedInFileFunctionDef,
-    ) -> (Arc<FunctionBody>, Vec<Arc<BodySourceMap>>) {
+    ) -> Arc<FunctionBody> {
         let function_id = fid.value(db);
         let def_map = db.def_map(function_id.file_id);
-        if let Some(fun_def) = def_map.get_by_function_id(&function_id) {
-            let fun_asts = fun_def.source(db.upcast());
-            let form_list = db.file_form_list(function_id.file_id);
-            let mut source_maps = Vec::with_capacity(fun_def.function_clause_ids.len());
-            let mut clause_ids: Vec<FunctionClauseId> =
-                Vec::with_capacity(fun_def.function_clause_ids.len());
-            // `clause_ids` is built parallel to the `clauses` Arena: one entry
-            // per Arena clause. A macro call that expands to multiple function
-            // clauses contributes the same `FunctionClauseId` repeatedly so
-            // that callers indexing by Arena `ClauseId` always find a matching
-            // source clause id.
-            let clauses: Arena<Arc<FunctionClauseBody>> = fun_def
-                .function_clause_ids
-                .iter()
-                .zip(fun_asts.iter())
-                .flat_map(|(&clause_id, fun_ast)| {
-                    let clause_id_in_file = InFile::new(function_id.file_id, clause_id);
-                    match fun_ast.clause() {
-                        Some(ast::FunctionOrMacroClause::FunctionClause(_)) => {
-                            // Non-macro clause: delegate to per-clause salsa
-                            // query, sharing Arc<FunctionClauseBody> instances
-                            // with the per-clause cache.
-                            let (clause_body, source_map) =
-                                db.function_clause_body_with_source(clause_id_in_file);
-                            vec![(clause_body, source_map, clause_id)]
-                        }
-                        Some(clause_ast) => {
-                            // Macro clause: lower directly, since macro
-                            // expansion can produce multiple clauses that
-                            // share this clause_id.
-                            let function = &form_list[clause_id];
-                            let body_origin = BodyOrigin::new(
-                                function_id.file_id,
-                                FormIdx::FunctionClause(clause_id),
-                            );
-                            let mut ctx = lower::Ctx::new(db, body_origin);
-                            ctx.set_macro_defs_from_preprocessor(
-                                function_id.file_id,
-                                function.pp_ctx.env,
-                            );
-                            ctx.set_function_info(&function.name);
-                            ctx.lower_clause_or_macro_body(clause_ast, &clause_id_in_file, None)
-                                .map(|(body, source_map)| {
-                                    (Arc::new(body), Arc::new(source_map), clause_id)
-                                })
-                                .collect()
-                        }
-                        None => vec![],
+        let mut clauses = Arena::default();
+        let spec = def_map
+            .get_by_function_id(&function_id)
+            .and_then(|fun_def| {
+                for &clause_id in &fun_def.function_clause_ids {
+                    let form = db.function_form_body(InFile::new(function_id.file_id, clause_id));
+                    for index in 0..form.clauses.len() {
+                        clauses.alloc(ClauseRef {
+                            form: form.clone(),
+                            index,
+                        });
                     }
-                })
-                .map(|(clause_body, source_map, clause_id)| {
-                    source_maps.push(source_map);
-                    clause_ids.push(clause_id);
-                    clause_body
-                })
-                .collect();
+                }
+                fun_def
+                    .spec
+                    .as_ref()
+                    .map(|spec| db.spec_body(InFile::new(spec.file.file_id, spec.spec_id)))
+            });
+        Arc::new(FunctionBody {
+            function_id,
+            clauses,
+            spec,
+        })
+    }
 
-            let mut body = FunctionBody {
-                function_id,
-                clause_ids,
-                clauses,
-                spec: None,
-            };
-            if let Some(spec) = &fun_def.spec {
-                let spec = db.spec_body(InFile::new(spec.file.file_id, spec.spec_id));
-                body.spec = Some(spec);
-            }
-            (Arc::new(body), source_maps)
-        } else {
-            (
-                Arc::new(FunctionBody {
-                    function_id,
-                    clause_ids: vec![],
-                    clauses: Arena::default(),
-                    spec: None,
-                }),
-                vec![],
-            )
-        }
+    /// The lowered clauses in function order.
+    pub fn clauses(&self) -> impl Iterator<Item = (ClauseId, &Arc<FunctionClauseBody>)> {
+        self.clauses
+            .iter()
+            .map(|(id, clause)| (id, clause.clause()))
     }
 
     pub fn form_id(&self, clause_id: ClauseId) -> Option<FormIdx> {
-        let n: u32 = clause_id.into_raw().into();
-        let function_id = self.clause_ids.get(n as usize)?;
-        Some(FormIdx::FunctionClause(*function_id))
+        if clause_id.into_raw() >= RawIdx::from(self.clauses.len() as u32) {
+            return None;
+        }
+        Some(FormIdx::FunctionClause(
+            self.clauses[clause_id].function_clause_id().value,
+        ))
     }
 
     pub fn spec_body(&self) -> Option<Arc<SpecBody>> {
@@ -791,34 +777,22 @@ impl FunctionBody {
     }
 }
 
-impl FunctionClauseBody {
-    pub(crate) fn function_clause_body_with_source_dispatch(
+impl FunctionFormBody {
+    pub(crate) fn function_form_body_with_source_dispatch(
         db: &dyn DefDatabase,
         function_clause_id: InFile<FunctionClauseId>,
-    ) -> (Arc<FunctionClauseBody>, Arc<BodySourceMap>) {
-        db.function_clause_body_with_source_interned(crate::InternedInFileFunctionClause::new(
+    ) -> (Arc<FunctionFormBody>, Arc<BodySourceMap>) {
+        db.function_form_body_with_source_interned(crate::InternedInFileFunctionClause::new(
             db,
             function_clause_id,
         ))
     }
 
-    pub(crate) fn function_clause_body_with_source_inner(
+    pub(crate) fn function_form_body_with_source_inner(
         db: &dyn DefDatabase,
         fid: crate::InternedInFileFunctionClause,
-    ) -> (Arc<FunctionClauseBody>, Arc<BodySourceMap>) {
+    ) -> (Arc<FunctionFormBody>, Arc<BodySourceMap>) {
         let function_clause_id = fid.value(db);
-        fn empty(origin: BodyOrigin) -> (Arc<FunctionClauseBody>, Arc<BodySourceMap>) {
-            (
-                Arc::new(FunctionClauseBody {
-                    name: None,
-                    from_macro: None,
-                    body: Arc::new(Body::new(origin)),
-                    clause: Clause::default(),
-                }),
-                Arc::new(BodySourceMap::default()),
-            )
-        }
-
         let form_list = db.file_form_list(function_clause_id.file_id);
         let function = &form_list[function_clause_id.value];
         let function_ast = function
@@ -828,23 +802,23 @@ impl FunctionClauseBody {
             function_clause_id.file_id,
             FormIdx::FunctionClause(function_clause_id.value),
         );
-        if let Some(clause_ast) = function_ast.clause() {
-            let mut ctx = lower::Ctx::new(db, body_origin);
-            ctx.set_macro_defs_from_preprocessor(function_clause_id.file_id, function.pp_ctx.env);
-            ctx.set_function_info(&function.name);
-            if let Some((body, source_map)) = ctx
-                .lower_clause_or_macro_body(clause_ast, &function_clause_id, None)
-                .next()
-            {
-                (Arc::new(body), Arc::new(source_map))
-            } else {
-                empty(body_origin)
-            }
-        } else {
-            empty(body_origin)
-        }
+        let Some(clause_ast) = function_ast.clause() else {
+            let form = FunctionFormBody {
+                body: Arc::new(Body::new(body_origin)),
+                clauses: Vec::new(),
+                from_macro: None,
+            };
+            return (Arc::new(form), Arc::new(BodySourceMap::default()));
+        };
+        let mut ctx = lower::Ctx::new(db, body_origin);
+        ctx.set_macro_defs_from_preprocessor(function_clause_id.file_id, function.pp_ctx.env);
+        ctx.set_function_info(&function.name);
+        let (form, source_map) = ctx.lower_function_form(clause_ast);
+        (Arc::new(form), Arc::new(source_map))
     }
+}
 
+impl FunctionClauseBody {
     /// Lower a clause after token expansion, without a database for written macros.
     pub fn from_expanded_clause(
         form: InFile<FormId<ast::Form>>,
@@ -854,41 +828,8 @@ impl FunctionClauseBody {
     ) -> (Self, ExpandedBodySourceMap) {
         let origin = BodyOrigin::ExpandedClause { form, ordinal };
         let mut source_map = ExpandedBodySourceMap::default();
-        let mut ctx = lower::Ctx::new_for_expanded(origin, imports, &mut source_map);
-        ctx.set_function_info_from_ast(clause);
-        let (body, _) = ctx.lower_function_clause(clause, None);
-        (body, source_map)
-    }
-
-    pub(crate) fn lower_clause_body(
-        db: &dyn DefDatabase,
-        clause_ast: &ast::FunctionClause,
-        clause_id: &InFile<FunctionClauseId>,
-        macrostack: MacroInformation,
-        macro_def: Option<(InFile<DefineId>, Vec<ast::MacroExpr>)>,
-    ) -> (FunctionClauseBody, BodySourceMap) {
-        let form_list = db.file_form_list(clause_id.file_id);
-        let mut ctx = lower::Ctx::new(
-            db,
-            BodyOrigin::new(clause_id.file_id, FormIdx::FunctionClause(clause_id.value)),
-        );
-        ctx.set_macro_defs_from_preprocessor(
-            clause_id.file_id,
-            form_list[clause_id.value].pp_ctx.env,
-        );
-        // Install the macro stack *before* resolving the function name. When the
-        // clause head comes from a macro (e.g. `?TEST(read_test).` expanding to
-        // `read_test(Config) -> ...`), the name token is a macro parameter that
-        // can only be resolved by walking the macro stack. Resolving it first
-        // would leave `function_info` unset and make `?FUNCTION_NAME` /
-        // `?FUNCTION_ARITY` in the body expand to the macro name/arity instead of
-        // the real function. This keeps name resolution consistent with how the
-        // head itself is lowered in `lower_function_clause`.
-        ctx.set_macro_information(macrostack);
-        ctx.set_function_info_from_ast(clause_ast);
-        let from_macro =
-            macro_def.map(|(macro_def, args)| ctx.lower_top_level_macro(args, macro_def));
-        let (body, source_map) = ctx.lower_function_clause(clause_ast, from_macro);
+        let ctx = lower::Ctx::new_for_expanded(origin, imports, &mut source_map);
+        let body = ctx.lower_expanded_clause(clause);
         (body, source_map)
     }
 
@@ -943,6 +884,35 @@ impl FunctionClauseBody {
                 })
             }
         }
+    }
+}
+
+impl FunctionFormBody {
+    /// The first clause of the form, or an empty clause over the form's body
+    /// if lowering produced none. Use it only where any clause will do, such
+    /// as a lookup that starts from syntax written once in the form.
+    pub fn first_clause(&self) -> Arc<FunctionClauseBody> {
+        self.clauses.first().cloned().unwrap_or_else(|| {
+            Arc::new(FunctionClauseBody {
+                name: None,
+                from_macro: None,
+                body: self.body.clone(),
+                clause: Clause::default(),
+            })
+        })
+    }
+
+    /// Folds every clause of the form. Without macro expansion, the
+    /// arguments of a top-level macro call are visited once.
+    pub fn fold<T>(&self, strategy: Strategy, initial: T, callback: AnyCallBack<'_, T>) -> T {
+        if strategy.macros == MacroStrategy::DoNotExpand
+            && let Some(surface) = &self.from_macro
+        {
+            return FoldCtx::fold_exprs(strategy, &self.body, &surface.args, initial, callback);
+        }
+        self.clauses
+            .iter()
+            .fold(initial, |acc, clause| clause.fold(strategy, acc, callback))
     }
 }
 
@@ -1370,7 +1340,7 @@ impl Index<ClauseId> for FunctionBody {
     type Output = Arc<FunctionClauseBody>;
 
     fn index(&self, index: ClauseId) -> &Self::Output {
-        &self.clauses[index]
+        self.clauses[index].clause()
     }
 }
 

@@ -40,6 +40,7 @@ pub use body::Body;
 pub use body::BodyDiagnostic;
 pub use body::BodyOrigin;
 pub use body::BodySourceMap;
+pub use body::ClauseRef;
 pub use body::DefineBody;
 pub use body::ExpandedBodySourceMap;
 pub use body::ExpandedClauseOrdinal;
@@ -48,6 +49,7 @@ pub use body::ExprSource;
 pub use body::FoldBody;
 pub use body::FunctionBody;
 pub use body::FunctionClauseBody;
+pub use body::FunctionFormBody;
 pub use body::InFileAstPtr;
 pub use body::MacroSource;
 pub use body::RecordBody;
@@ -183,6 +185,7 @@ pub use sema::AtomDef;
 pub use sema::CallDef;
 pub use sema::DefinitionOrReference;
 pub use sema::FaDef;
+pub use sema::FunctionFormVarResolver;
 pub use sema::InFunctionBody;
 pub use sema::InFunctionClauseBody;
 pub use sema::MacroCallDef;
@@ -361,7 +364,7 @@ impl HirIdx {
             }
             BodyOrigin::FormIdx { file_id, form_id } => match form_id {
                 FormIdx::FunctionClause(fun_idx) => {
-                    let body = sema.db.function_clause_body(InFile::new(file_id, fun_idx));
+                    let body = sema.db.function_form_body(InFile::new(file_id, fun_idx));
                     body.body.tree_print_any_expr(self.idx)
                 }
                 _ => format!("HirIdx::tree_print not implemented for FormIdx '{form_id:?}'")
@@ -435,7 +438,6 @@ mod tests {
 
     use crate::AnyExprId;
     use crate::BodyOrigin;
-    use crate::FunctionBody;
     use crate::FunctionDefId;
     use crate::HirIdx;
     use crate::InFile;
@@ -466,13 +468,10 @@ mod tests {
         let sema = Semantic::new(&db);
         let function_def_id: FunctionDefId = FunctionDefId::new(Idx::from_raw(RawIdx::from(0)));
 
-        let (body, _body_map) = FunctionBody::function_body_with_source_dispatch(
-            &db,
-            InFile {
-                file_id,
-                value: function_def_id,
-            },
-        );
+        let body = sema.db.function_body(InFile {
+            file_id,
+            value: function_def_id,
+        });
 
         let idx = ClauseId::from_raw(RawIdx::from(0));
         let clause = &body[idx];

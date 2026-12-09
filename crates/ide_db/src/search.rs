@@ -621,7 +621,7 @@ pub fn type_calls_in_functions(sema: &Semantic, file_id: FileId) -> Vec<TypeCall
     sema.form_list(file_id)
         .function_clauses()
         .flat_map(|(id, _)| {
-            let body = sema.db.function_clause_body(InFile::new(file_id, id));
+            let body = sema.db.function_form_body(InFile::new(file_id, id));
             type_calls(&body.body).collect::<Vec<_>>()
         })
         .collect()

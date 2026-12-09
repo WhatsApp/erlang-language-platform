@@ -1362,8 +1362,8 @@ mod tests {
     use crate::CallTarget;
     use crate::Expr;
     use crate::FormIdx;
-    use crate::FunctionClauseBody;
     use crate::FunctionClauseId;
+    use crate::FunctionFormBody;
     use crate::InFile;
     use crate::Literal;
     use crate::On;
@@ -1426,7 +1426,7 @@ bar() ->
             value: Idx::from_raw(RawIdx::from(0)),
         };
         let (body, body_map) =
-            FunctionClauseBody::function_clause_body_with_source_dispatch(&db, function_clause_id);
+            FunctionFormBody::function_form_body_with_source_dispatch(&db, function_clause_id);
 
         let expr = ast::Expr::ExprMax(ast::ExprMax::Var(ast_var.clone()));
         let expr_id = body_map
@@ -1446,7 +1446,7 @@ bar() ->
                 parens: ParenStrategy::InvisibleParens,
             },
             &body.body,
-            body.clause.exprs[0],
+            body.clauses[0].clause.exprs[0],
             0,
             &mut |acc, ctx| match ctx.item {
                 AnyExpr::Expr(Expr::Var(v)) => {
@@ -1561,12 +1561,12 @@ bar() ->
         let (function_clause_idx, _) = form_list.function_clauses().next().unwrap();
         let function_body = sema
             .db
-            .function_clause_body(InFile::new(file_id, function_clause_idx));
+            .function_form_body(InFile::new(file_id, function_clause_idx));
 
         let r = FoldCtx::fold_expr(
             strategy,
             &function_body.body,
-            function_body.clause.exprs[0],
+            function_body.clauses[0].clause.exprs[0],
             (0, 0),
             &mut |(in_macro, not_in_macro), ctx| match ctx.item {
                 AnyExpr::Expr(Expr::Literal(Literal::Atom(atom))) => {
@@ -1594,7 +1594,7 @@ bar() ->
                 _ => (in_macro, not_in_macro),
             },
         );
-        tree_expect.assert_eq(&function_body.tree_print_with_strategy(strategy));
+        tree_expect.assert_eq(&function_body.clauses[0].tree_print_with_strategy(strategy));
 
         r_expect.assert_debug_eq(&r);
     }
@@ -2533,6 +2533,90 @@ bar() ->
     }
 
     #[test]
+    fn traverse_multi_clause_macro_surface_only() {
+        // The macro call's arguments are lowered into every clause the
+        // macro expands to, but they are written once.
+        let fixture_str = r#"
+               -define(FOO(Args), bar(1) -> Args; bar(_) -> Args).
+
+               fo~o() -> 1.
+               ?FOO([foo()]).
+               "#;
+        count_atom_foo_with_strategy(
+            Strategy {
+                macros: MacroStrategy::DoNotExpand,
+                parens: ParenStrategy::InvisibleParens,
+            },
+            fixture_str,
+            1,
+        );
+    }
+
+    #[test]
+    fn traverse_nested_macro_clause_arguments_on_the_surface() {
+        let fixture = r#"
+            -define(INNER(A), p(b) -> A).
+            -define(OUTER(A), p(a) -> A; ?INNER(A)).
+            fo~o() -> ok.
+            ?OUTER(foo()).
+        "#;
+        count_atom_foo_with_strategy(
+            Strategy {
+                macros: MacroStrategy::DoNotExpand,
+                parens: ParenStrategy::InvisibleParens,
+            },
+            fixture,
+            1,
+        );
+        count_atom_foo_with_strategy(
+            Strategy {
+                macros: MacroStrategy::Expand,
+                parens: ParenStrategy::InvisibleParens,
+            },
+            fixture,
+            2,
+        );
+    }
+
+    #[test]
+    fn find_range_in_later_clause_of_macro_function() {
+        let (db, file_id) = TestDB::with_single_file(
+            r#"
+-define(P, p(a) -> first; p(b) -> second).
+?P.
+"#,
+        );
+        let sema = Semantic::new(&db);
+        let text = sema.parse(file_id).value.syntax().text().to_string();
+        let found: Vec<(String, String)> = fold_file(
+            &sema,
+            Strategy {
+                macros: MacroStrategy::Expand,
+                parens: ParenStrategy::InvisibleParens,
+            },
+            file_id,
+            Vec::new(),
+            &mut |mut acc, ctx| {
+                if let AnyExpr::Expr(Expr::Literal(Literal::Atom(atom))) = ctx.item
+                    && let Some((_, range)) = ctx.find_range(&sema)
+                {
+                    acc.push((
+                        atom.as_name().as_str().to_string(),
+                        text[range.range].to_string(),
+                    ));
+                }
+                acc
+            },
+            &mut |acc, _on, _form_id| acc,
+        );
+        let expected = vec![
+            ("first".to_string(), "first".to_string()),
+            ("second".to_string(), "second".to_string()),
+        ];
+        assert_eq_expected!(expected, found);
+    }
+
+    #[test]
     fn macro_expansion() {
         let fixture_str = r#"
                -module(f~oo).
@@ -2872,7 +2956,7 @@ bar() ->
         let (function_clause_idx, _) = form_list.function_clauses().next().unwrap();
         let function_body = sema
             .db
-            .function_clause_body(InFile::new(file_id, function_clause_idx));
+            .function_form_body(InFile::new(file_id, function_clause_idx));
 
         // Count all Pat::Var with name "Foo" (the closure name)
         let r: u32 = FoldCtx::fold_expr(
@@ -2881,7 +2965,7 @@ bar() ->
                 parens: ParenStrategy::InvisibleParens,
             },
             &function_body.body,
-            function_body.clause.exprs[0],
+            function_body.clauses[0].clause.exprs[0],
             0,
             &mut |acc, ctx| match ctx.item {
                 AnyExpr::Pat(Pat::Var(v)) => {
