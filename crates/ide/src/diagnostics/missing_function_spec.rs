@@ -11,7 +11,6 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use elp_ide_db::common_test::CommonTestInfo;
 use elp_ide_db::elp_base_db::FileId;
 use elp_ide_db::elp_base_db::FileKind;
 use elp_ide_db::elp_base_db::FileRange;
@@ -66,14 +65,20 @@ impl GenericLinter for MissingFunctionSpec {
 
     fn matches(&self, ctx: &LinterContext) -> Option<Vec<GenericLinterMatchContext<Context>>> {
         let is_suite = ctx.sema.db.file_kind(ctx.file_id) == FileKind::TestModule;
+        let ct_info = ctx.ct_info();
         let testcases = if is_suite {
-            match &*ctx.ct_info() {
-                CommonTestInfo::Result { all, groups } => {
-                    common_test::runnable_names(ctx.sema, ctx.file_id, all, groups)
-                        .unwrap_or_default()
-                }
-                _ => FxHashSet::default(),
-            }
+            ct_info
+                .testcases_lenient()
+                .and_then(|testcases| {
+                    common_test::runnable_names(
+                        ctx.sema,
+                        ctx.file_id,
+                        testcases.all,
+                        testcases.groups,
+                    )
+                    .ok()
+                })
+                .unwrap_or_default()
         } else {
             FxHashSet::default()
         };
@@ -329,6 +334,20 @@ used(_Config) -> ok.
 unused(_Config) -> ok.
 %%<^^^ error: W0091: Missing specification for function unused/1
 %%   | 💡 <suppression>
+"#,
+        );
+    }
+
+    #[test]
+    fn invalid_group_definition_does_not_hide_testcases() {
+        check_diagnostics(
+            r#"
+//- /app/test/main_SUITE.erl extra:test
+-module(main_SUITE).
+-export([all/0, groups/0, testcase/1]).
+all() -> [testcase, some_invalid_test].
+groups() -> [some_invalid_group].
+testcase(_Config) -> ok.
 "#,
         );
     }

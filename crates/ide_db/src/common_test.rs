@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use elp_base_db::FileId;
+use elp_base_db::FileRange;
 use elp_base_db::InternedFileId;
 use elp_base_db::Project;
 use elp_base_db::RootQueryDb;
@@ -18,8 +19,12 @@ use elp_base_db::Upcast;
 use elp_base_db::salsa;
 use elp_base_db::salsa::Database;
 use elp_erlang_service::CTInfoRequest;
-use elp_erlang_service::common_test::ConversionError;
 use elp_erlang_service::common_test::GroupDef;
+use elp_erlang_service::common_test::GroupError;
+use elp_erlang_service::common_test::Lenient;
+use elp_erlang_service::common_test::NotAList;
+use elp_erlang_service::common_test::NotATestDefinition;
+use elp_erlang_service::common_test::TermPath;
 use elp_erlang_service::common_test::TestDef;
 use elp_syntax::SmolStr;
 use fxhash::FxHashMap;
@@ -33,6 +38,54 @@ use crate::ErlAstDatabase;
 
 mod literal_eval;
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+/// `range` is unavailable when the source map cannot point at the expression,
+/// as for one a macro produced.
+pub struct DroppedEntry<E> {
+    pub error: E,
+    pub range: Option<FileRange>,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum CallbackResult<T, E> {
+    NotAList,
+    Entries {
+        value: T,
+        dropped: Vec<DroppedEntry<E>>,
+    },
+}
+
+impl<T: Default, E: Copy> CallbackResult<T, E> {
+    fn new(
+        converted: Result<Lenient<T, E>, NotAList>,
+        mut locate: impl FnMut(&TermPath) -> Option<FileRange>,
+    ) -> Self {
+        match converted {
+            Ok(lenient) => CallbackResult::Entries {
+                value: lenient.value,
+                dropped: lenient
+                    .dropped
+                    .iter()
+                    .map(|entry| DroppedEntry {
+                        error: entry.error,
+                        range: locate(&entry.path),
+                    })
+                    .collect(),
+            },
+            Err(NotAList) => CallbackResult::NotAList,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Testcases<'a> {
+    pub all: &'a FxHashSet<TestDef>,
+    pub groups: &'a FxHashMap<SmolStr, GroupDef>,
+}
+
+pub type AllResult = CallbackResult<FxHashSet<TestDef>, NotATestDefinition>;
+pub type GroupsResult = CallbackResult<FxHashMap<SmolStr, GroupDef>, GroupError>;
+
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum CommonTestInfo {
     BadAST,
@@ -41,9 +94,50 @@ pub enum CommonTestInfo {
         all: FxHashSet<TestDef>,
         groups: FxHashMap<SmolStr, GroupDef>,
     },
-    ConversionError(ConversionError),
+    PartialResult {
+        all: AllResult,
+        groups: GroupsResult,
+    },
     EvalError(String),
     NoProjectInfoError,
+}
+
+impl CommonTestInfo {
+    pub fn testcases_lenient(&self) -> Option<Testcases<'_>> {
+        match self {
+            CommonTestInfo::Result { all, groups } => Some(Testcases { all, groups }),
+            CommonTestInfo::PartialResult {
+                all: CallbackResult::Entries { value: all, .. },
+                groups: CallbackResult::Entries { value: groups, .. },
+            } => Some(Testcases { all, groups }),
+            _ => None,
+        }
+    }
+
+    pub fn testcases_complete(&self) -> Option<Testcases<'_>> {
+        match self {
+            CommonTestInfo::Result { all, groups } => Some(Testcases { all, groups }),
+            _ => None,
+        }
+    }
+
+    fn from_callbacks(all: AllResult, groups: GroupsResult) -> Self {
+        match (all, groups) {
+            (
+                CallbackResult::Entries {
+                    value: all,
+                    dropped: all_dropped,
+                },
+                CallbackResult::Entries {
+                    value: groups,
+                    dropped: groups_dropped,
+                },
+            ) if all_dropped.is_empty() && groups_dropped.is_empty() => {
+                CommonTestInfo::Result { all, groups }
+            }
+            (all, groups) => CommonTestInfo::PartialResult { all, groups },
+        }
+    }
 }
 
 #[salsa::db]
@@ -124,13 +218,11 @@ impl CommonTestLoader for crate::RootDatabase {
             file_abstract_forms: module_ast.ast.clone(),
         };
         match erlang_service.ct_info(module, request, || self.unwind_if_revision_cancelled()) {
-            Ok(result) => match result.all() {
-                Ok(all) => match result.groups() {
-                    Ok(groups) => CommonTestInfo::Result { all, groups },
-                    Err(err) => CommonTestInfo::ConversionError(err),
-                },
-                Err(err) => CommonTestInfo::ConversionError(err),
-            },
+            // `erl_eval` is given forms whose annotations have been erased.
+            Ok(result) => CommonTestInfo::from_callbacks(
+                CallbackResult::new(result.all(), |_| None),
+                CallbackResult::new(result.groups(), |_| None),
+            ),
             Err(err) => CommonTestInfo::EvalError(err),
         }
     }

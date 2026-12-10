@@ -32,8 +32,11 @@ use anyhow::bail;
 use byteorder::BigEndian;
 use byteorder::ReadBytesExt;
 use byteorder::WriteBytesExt;
-use common_test::ConversionError;
 use common_test::GroupDef;
+use common_test::GroupError;
+use common_test::Lenient;
+use common_test::NotAList;
+use common_test::NotATestDefinition;
 pub use common_test::TestDef;
 use crossbeam_channel::Receiver;
 use crossbeam_channel::Sender;
@@ -236,10 +239,10 @@ pub struct CTInfoResult {
 }
 
 impl CTInfoResult {
-    pub fn all(&self) -> Result<FxHashSet<TestDef>, ConversionError> {
+    pub fn all(&self) -> Result<Lenient<FxHashSet<TestDef>, NotATestDefinition>, NotAList> {
         common_test::all(&self.all)
     }
-    pub fn groups(&self) -> Result<FxHashMap<SmolStr, GroupDef>, ConversionError> {
+    pub fn groups(&self) -> Result<Lenient<FxHashMap<SmolStr, GroupDef>, GroupError>, NotAList> {
         common_test::groups(&self.groups)
     }
 }

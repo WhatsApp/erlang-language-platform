@@ -29,14 +29,19 @@
 //! the fast path can remove work, never change an answer.
 
 use std::iter;
+use std::sync::Arc;
 
 use eetf::Term;
 use elp_base_db::FileId;
+use elp_base_db::FileRange;
 use elp_erlang_service::common_test;
+use elp_erlang_service::common_test::TermPath;
 use elp_syntax::AstNode;
 use elp_syntax::ast;
+use hir::AnyExprId;
 use hir::AsName;
 use hir::Body;
+use hir::BodySourceMap;
 use hir::DefMap;
 use hir::Expr;
 use hir::ExprId;
@@ -46,6 +51,7 @@ use hir::NameArity;
 use hir::db::DefDatabase;
 use hir::known;
 
+use crate::common_test::CallbackResult;
 use crate::common_test::CommonTestInfo;
 
 /// Longest list `term_to_binary/1` will encode as `STRING_EXT`. Beyond this it
@@ -68,22 +74,24 @@ pub(crate) fn try_literal_ct_info(
         return None;
     }
 
-    let all_term = literal_callback(db, file_id, def_map, *known::all)?;
-    let groups_term = if should_request_groups {
-        literal_callback(db, file_id, def_map, *known::groups)?
+    let all = literal_callback(db, file_id, def_map, *known::all)?;
+    let groups = if should_request_groups {
+        Some(literal_callback(db, file_id, def_map, *known::groups)?)
     } else {
-        eetf::List::from(vec![]).into()
+        None
     };
+    let no_groups: Term = eetf::List::from(vec![]).into();
+    let groups_term = groups.as_ref().map_or(&no_groups, |groups| &groups.term);
 
     // Reuse the very same converters the Erlang Service path uses, so the two
     // can only differ if the term itself differs.
-    match (
-        common_test::all(&all_term),
-        common_test::groups(&groups_term),
-    ) {
-        (Ok(all), Ok(groups)) => Some(CommonTestInfo::Result { all, groups }),
-        (Err(err), _) | (_, Err(err)) => Some(CommonTestInfo::ConversionError(err)),
-    }
+    // A dropped entry would be dropped in the service too, so this returns a partial result instead of falling back.
+    Some(CommonTestInfo::from_callbacks(
+        CallbackResult::new(common_test::all(&all.term), |path| all.range_at(path)),
+        CallbackResult::new(common_test::groups(groups_term), |path| {
+            groups.as_ref()?.range_at(path)
+        }),
+    ))
 }
 
 /// Parse transforms known not to touch `all/0` or `groups/0`.
@@ -186,6 +194,25 @@ fn names_only_safe_transforms(tag: &ast::Atom) -> bool {
         .is_some_and(|name| CALLBACK_SAFE_PARSE_TRANSFORMS.contains(&name.as_name().as_str()))
 }
 
+struct LiteralCallback {
+    term: Term,
+    body: Arc<Body>,
+    source_map: Arc<BodySourceMap>,
+    expr_id: ExprId,
+}
+
+impl LiteralCallback {
+    fn range_at(&self, path: &TermPath) -> Option<FileRange> {
+        let expr_id =
+            path.iter()
+                .try_fold(self.expr_id, |expr_id, &index| match &self.body[expr_id] {
+                    Expr::List { exprs, .. } | Expr::Tuple { exprs } => exprs.get(index).copied(),
+                    _ => None,
+                })?;
+        Some(self.source_map.any(AnyExprId::Expr(expr_id))?.range())
+    }
+}
+
 /// The literal value of a zero-arity callback, if it has exactly one
 /// unguarded clause whose body is a single literal expression.
 fn literal_callback(
@@ -193,7 +220,7 @@ fn literal_callback(
     file_id: FileId,
     def_map: &DefMap,
     name: hir::Name,
-) -> Option<Term> {
+) -> Option<LiteralCallback> {
     let def = def_map.get_function(&NameArity::new(name, 0))?;
 
     // `def_map` resolves across includes, so the callback can come from a
@@ -206,22 +233,31 @@ fn literal_callback(
         return None;
     }
 
-    // `function_id` indexes the arena of the file that defines the function,
-    // which the check above has pinned to `file_id`.
-    let function_body = db.function_body(InFile::new(def.file.file_id, def.function_id));
+    // `function_clause_ids` indexes the arena of the file that defines the
+    // function, which the check above has pinned to `file_id`.
+    let (form, source_map) = db.function_form_body_with_source(InFile::new(
+        def.file.file_id,
+        *def.function_clause_ids.first()?,
+    ));
 
     // A zero-arity clause has no patterns, so an unguarded first clause always
     // matches and any later clause is dead code -- which the Erlang compiler
     // warns about but accepts. That leaves the guard as the only thing that can
     // make the choice of clause depend on evaluation.
-    let (_, clause) = function_body.clauses().next()?;
+    let clause = form.clauses.first()?;
     if !clause.clause.guards.is_empty() {
         return None;
     }
     let [expr_id] = clause.clause.exprs[..] else {
         return None;
     };
-    expr_to_term(&clause.body, expr_id)
+    let term = expr_to_term(&clause.body, expr_id)?;
+    Some(LiteralCallback {
+        term,
+        body: clause.body.clone(),
+        source_map,
+        expr_id,
+    })
 }
 
 /// Build the term `erl_eval` would have produced for a literal expression.
@@ -323,22 +359,62 @@ mod tests {
             def_map.is_function_exported(&NameArity::new(*known::groups, 0));
         let actual =
             match try_literal_ct_info(db.upcast(), file_id, &def_map, should_request_groups) {
-                Some(info) => render(&info),
+                Some(info) => render(&info, db.upcast()),
                 None => FALL_BACK.to_string(),
             };
         assert_eq_expected!(expected, &actual);
     }
 
-    fn render(info: &CommonTestInfo) -> String {
+    fn render(info: &CommonTestInfo, db: &dyn DefDatabase) -> String {
         match info {
-            CommonTestInfo::Result { all, groups } => {
-                format!(
-                    "all: {} | groups: {}",
-                    render_list(all.iter().map(render_test_def)),
-                    render_list(groups.values().map(render_group_def)),
-                )
-            }
+            CommonTestInfo::Result { all, groups } => format!(
+                "all: {} | groups: {}",
+                render_list(all.iter().map(render_test_def)),
+                render_list(groups.values().map(render_group_def)),
+            ),
+            CommonTestInfo::PartialResult { all, groups } => format!(
+                "all: {} | groups: {}",
+                render_callback(all, db, |all| render_list(all.iter().map(render_test_def))),
+                render_callback(groups, db, |groups| render_list(
+                    groups.values().map(render_group_def)
+                )),
+            ),
             other => format!("{other:?}"),
+        }
+    }
+
+    fn render_callback<T, E: std::fmt::Debug>(
+        callback: &CallbackResult<T, E>,
+        db: &dyn DefDatabase,
+        render_value: impl FnOnce(&T) -> String,
+    ) -> String {
+        match callback {
+            CallbackResult::NotAList => "<not a list>".to_string(),
+            CallbackResult::Entries { value, dropped } if dropped.is_empty() => render_value(value),
+            CallbackResult::Entries { value, dropped } => format!(
+                "{} dropped: {}",
+                render_value(value),
+                render_list(dropped.iter().map(|entry| format!(
+                    "{:?} {}",
+                    entry.error,
+                    render_source(entry.range, db)
+                ))),
+            ),
+        }
+    }
+
+    fn render_source(range: Option<FileRange>, db: &dyn DefDatabase) -> String {
+        match range {
+            Some(range) => {
+                let source = db
+                    .parse(range.file_id)
+                    .tree()
+                    .syntax()
+                    .text()
+                    .slice(range.range);
+                format!("`{source}`")
+            }
+            None => "<unlocated>".to_string(),
         }
     }
 
@@ -556,17 +632,65 @@ groups() -> [].
         );
     }
 
-    /// A well-formed literal that is not a valid Common Test shape converts to
-    /// the same error the Erlang Service path would report, so there is
-    /// nothing to gain by asking the service.
     #[test]
-    fn invalid_shape_reports_the_conversion_error() {
+    fn invalid_entry_is_dropped() {
         check(
-            "ConversionError(InvalidTestDefinition)",
+            "all: [a] dropped: [NotATestDefinition `{a, b, c, d}`] | groups: []",
             r#"
 -module(my_SUITE).
 -export([all/0]).
-all() -> [{a, b, c, d}].
+all() -> [a, {a, b, c, d}].
+"#,
+        );
+    }
+
+    #[test]
+    fn invalid_group_definition_is_dropped() {
+        check(
+            "all: [{group,g}] | groups: [] dropped: [Definition `some_invalid_atom`]",
+            r#"
+-module(my_SUITE).
+-export([all/0, groups/0]).
+all() -> [{group, g}].
+groups() -> [some_invalid_atom].
+"#,
+        );
+    }
+
+    #[test]
+    fn dropped_entry_inside_a_nested_group_is_located() {
+        check(
+            "all: [{group,outer}] | groups: [{outer,[{inner,[a]}]}] dropped: [ContentEntry `{b, c, d, e}`]",
+            r#"
+-module(my_SUITE).
+-export([all/0, groups/0]).
+all() -> [{group, outer}].
+groups() -> [{outer, [], [{inner, [], [a, {b, c, d, e}]}]}].
+"#,
+        );
+    }
+
+    #[test]
+    fn dropped_entry_in_a_group_without_properties_is_located() {
+        check(
+            "all: [{group,g}] | groups: [{g,[a]}] dropped: [ContentEntry `{b, c, d, e}`]",
+            r#"
+-module(my_SUITE).
+-export([all/0, groups/0]).
+all() -> [{group, g}].
+groups() -> [{g, [a, {b, c, d, e}]}].
+"#,
+        );
+    }
+
+    #[test]
+    fn non_list_callback_reports_the_conversion_error() {
+        check(
+            "all: <not a list> | groups: []",
+            r#"
+-module(my_SUITE).
+-export([all/0]).
+all() -> not_a_list.
 "#,
         );
     }

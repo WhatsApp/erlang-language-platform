@@ -15,7 +15,6 @@
 
 use std::borrow::Cow;
 
-use elp_ide_db::common_test::CommonTestInfo;
 use elp_ide_db::elp_base_db::FileId;
 use elp_ide_db::elp_base_db::FileKind;
 use elp_ide_db::elp_base_db::FileRange;
@@ -63,12 +62,13 @@ impl GenericLinter for UnreachableTestLinter {
     type Context = Context;
 
     fn matches(&self, ctx: &LinterContext) -> Option<Vec<GenericLinterMatchContext<Context>>> {
-        let CommonTestInfo::Result { all, groups } = &*ctx.ct_info() else {
-            return None;
-        };
+        // A dropped entry could have been a testcase's only mention.
+        let ct_info = ctx.ct_info();
+        let testcases = ct_info.testcases_complete()?;
 
         let runnable_names =
-            common_test::runnable_names(ctx.sema, ctx.file_id, all, groups).ok()?;
+            common_test::runnable_names(ctx.sema, ctx.file_id, testcases.all, testcases.groups)
+                .ok()?;
         let exported_test_ranges = common_test::exported_test_ranges(ctx.sema, ctx.file_id);
 
         let results: Vec<_> = exported_test_ranges
@@ -170,6 +170,25 @@ mod tests {
    d(_Config) ->
 %% ^ error: W0008: Unreachable test (d/1)
 %% | 💡 <suppression>
+     ok.
+            "#,
+        );
+    }
+
+    /// Nothing is reported: a dropped entry could have mentioned `b`.
+    #[test]
+    fn test_unreachable_test_dropped_entry() {
+        check_diagnostics(
+            r#"
+//- /my_app/test/unreachable_dropped_SUITE.erl extra:test
+   -module(unreachable_dropped_SUITE).
+   -export([all/0, groups/0]).
+   -export([a/1, b/1]).
+   all() -> [a].
+   groups() -> [some_invalid_group].
+   a(_Config) ->
+     ok.
+   b(_Config) ->
      ok.
             "#,
         );
