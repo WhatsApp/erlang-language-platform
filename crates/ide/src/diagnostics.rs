@@ -78,6 +78,7 @@ use glob::Pattern;
 use glob::PatternError;
 use hir::FormIdx;
 use hir::InFile;
+use hir::InFunctionClauseBody;
 use hir::IncludeAttributeId;
 use hir::MacroName;
 use hir::PPConditionId;
@@ -85,6 +86,7 @@ use hir::PPConditionResult;
 use hir::PPDirective;
 use hir::Semantic;
 use hir::db::DefDatabase;
+use hir::fold::AnyCallBackCtx;
 use hir::fold::MacroStrategy;
 use hir::fold::ParenStrategy;
 use hir::fold::Strategy;
@@ -1265,6 +1267,21 @@ impl<'a> LinterContext<'a> {
 
     pub(crate) fn ct_info(&self) -> Arc<CommonTestInfo> {
         ct_info(self.db, self.file_id)
+    }
+}
+
+/// Visit the folded nodes of each lowered clause, retaining its HIR and source map.
+fn for_each_lowered_clause_node<T>(
+    clauses: &[InFunctionClauseBody<'_, T>],
+    macros: MacroStrategy,
+    mut visit: impl FnMut(&InFunctionClauseBody<'_, T>, AnyCallBackCtx),
+) {
+    let strategy = Strategy {
+        macros,
+        parens: ParenStrategy::InvisibleParens,
+    };
+    for clause in clauses {
+        clause.fold_clause(strategy, (), &mut |(), ctx| visit(clause, ctx));
     }
 }
 

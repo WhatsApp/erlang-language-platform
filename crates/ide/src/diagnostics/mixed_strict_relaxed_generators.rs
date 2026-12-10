@@ -17,15 +17,14 @@
 use hir::AnyExpr;
 use hir::ComprehensionExpr;
 use hir::Expr;
-use hir::Strategy;
 use hir::fold::MacroStrategy;
-use hir::fold::ParenStrategy;
 
 use crate::diagnostics::DiagnosticCode;
 use crate::diagnostics::GenericLinter;
 use crate::diagnostics::GenericLinterMatchContext;
 use crate::diagnostics::Linter;
 use crate::diagnostics::LinterContext;
+use crate::diagnostics::for_each_lowered_clause_node;
 
 pub(crate) struct MixedStrictRelaxedGeneratorsLinter;
 
@@ -85,32 +84,25 @@ impl GenericLinter for MixedStrictRelaxedGeneratorsLinter {
             .def_map_local(ctx.file_id)
             .get_function_clauses()
             .for_each(|(_, def)| {
-                for in_clause in def.in_clauses(ctx.sema, def) {
-                    in_clause.fold_clause(
-                        Strategy {
-                            macros: MacroStrategy::Expand,
-                            parens: ParenStrategy::InvisibleParens,
-                        },
-                        (),
-                        &mut |acc, fold_ctx| {
-                            if let AnyExpr::Expr(Expr::Comprehension { exprs, .. }) = fold_ctx.item
-                            {
-                                // Check each expression in the comprehension for Zip variants
-                                for comp_expr in exprs {
-                                    if let ComprehensionExpr::Zip(zip_exprs) = comp_expr
-                                        && zip_has_mixed_strictness(zip_exprs.as_slice())
-                                        && let hir::AnyExprId::Expr(expr_id) = fold_ctx.item_id
-                                        && let Some(range) = in_clause.range_for_expr(expr_id)
-                                        && fold_ctx.in_macro.is_none()
-                                    {
-                                        res.push(GenericLinterMatchContext { range, context: () });
-                                    }
+                for_each_lowered_clause_node(
+                    &def.in_clauses(ctx.sema, def),
+                    MacroStrategy::Expand,
+                    |in_clause, fold_ctx| {
+                        if let AnyExpr::Expr(Expr::Comprehension { exprs, .. }) = fold_ctx.item {
+                            // Check each expression in the comprehension for Zip variants
+                            for comp_expr in exprs {
+                                if let ComprehensionExpr::Zip(zip_exprs) = comp_expr
+                                    && zip_has_mixed_strictness(zip_exprs.as_slice())
+                                    && let hir::AnyExprId::Expr(expr_id) = fold_ctx.item_id
+                                    && let Some(range) = in_clause.range_for_expr(expr_id)
+                                    && fold_ctx.in_macro.is_none()
+                                {
+                                    res.push(GenericLinterMatchContext { range, context: () });
                                 }
-                            };
-                            acc
-                        },
-                    );
-                }
+                            }
+                        }
+                    },
+                );
             });
 
         if res.is_empty() { None } else { Some(res) }

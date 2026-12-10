@@ -15,15 +15,14 @@
 
 use hir::AnyExpr;
 use hir::Expr;
-use hir::Strategy;
 use hir::fold::MacroStrategy;
-use hir::fold::ParenStrategy;
 
 use crate::diagnostics::DiagnosticCode;
 use crate::diagnostics::GenericLinter;
 use crate::diagnostics::GenericLinterMatchContext;
 use crate::diagnostics::Linter;
 use crate::diagnostics::LinterContext;
+use crate::diagnostics::for_each_lowered_clause_node;
 
 pub(crate) struct BoundVariableLinter;
 
@@ -52,25 +51,19 @@ impl GenericLinter for BoundVariableLinter {
             .get_function_clauses()
             .for_each(|(_, def)| {
                 if let Some(bound_vars) = bound_vars_by_function.get(&def.function_clause_id) {
-                    for in_clause in def.in_clauses(sema, def) {
-                        in_clause.fold_clause(
-                            Strategy {
-                                macros: MacroStrategy::ExpandButIncludeMacroCall,
-                                parens: ParenStrategy::InvisibleParens,
-                            },
-                            (),
-                            &mut |acc, ctx| {
-                                if let AnyExpr::Expr(Expr::Match { lhs, rhs: _ }) = ctx.item
-                                    && bound_vars.contains(&lhs)
-                                    && let Some(range) = in_clause.range_for_pat(lhs)
-                                    && ctx.in_macro.is_none()
-                                {
-                                    res.push(GenericLinterMatchContext { range, context: () });
-                                };
-                                acc
-                            },
-                        );
-                    }
+                    for_each_lowered_clause_node(
+                        &def.in_clauses(sema, def),
+                        MacroStrategy::ExpandButIncludeMacroCall,
+                        |in_clause, ctx| {
+                            if let AnyExpr::Expr(Expr::Match { lhs, rhs: _ }) = ctx.item
+                                && bound_vars.contains(&lhs)
+                                && let Some(range) = in_clause.range_for_pat(lhs)
+                                && ctx.in_macro.is_none()
+                            {
+                                res.push(GenericLinterMatchContext { range, context: () });
+                            }
+                        },
+                    );
                 }
             });
 

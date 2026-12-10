@@ -39,10 +39,8 @@ use hir::NameArity;
 use hir::Pat;
 use hir::PatId;
 use hir::Semantic;
-use hir::Strategy;
 use hir::Term;
 use hir::fold::MacroStrategy;
-use hir::fold::ParenStrategy;
 use hir::known;
 use hir::resolver::Resolver;
 
@@ -52,6 +50,7 @@ use crate::diagnostics::GenericLinter;
 use crate::diagnostics::GenericLinterMatchContext;
 use crate::diagnostics::Linter;
 use crate::diagnostics::LinterContext;
+use crate::diagnostics::for_each_lowered_clause_node;
 
 pub(crate) struct UnnecessaryFunctionArgLinter;
 
@@ -265,49 +264,42 @@ fn hir_local_calls(sema: &Semantic, file_id: FileId) -> FxHashMap<NameArity, Hir
                 range: clause.range(),
             });
         let mut seen_calls = FxHashSet::default();
-        for in_clause in clauses {
-            in_clause.fold_clause(
-                Strategy {
-                    macros: MacroStrategy::Expand,
-                    parens: ParenStrategy::InvisibleParens,
-                },
-                (),
-                &mut |(), ctx| match ctx.item {
-                    AnyExpr::Expr(Expr::Call {
-                        target: CallTarget::Local { name },
-                        args,
-                    }) => {
-                        if let Some(name) = in_clause.as_atom_name(&name) {
-                            let name_arity = NameArity::new(name, args.len() as u32);
-                            if let Some(invocation_range) = invocation_range
-                                && let Some(call_range) = in_clause.range_for_any(ctx.item_id)
-                                && call_range.file_id == invocation_range.file_id
-                                && invocation_range.range.contains_range(call_range.range)
-                                && !seen_calls.insert((name_arity.clone(), call_range.range))
-                            {
-                                return;
-                            }
-                            let entry = uses.entry(name_arity).or_insert(HirUses::Calls(0));
-                            if let HirUses::Calls(n) = entry {
-                                *n += 1;
-                            }
-                        }
+        for_each_lowered_clause_node(&clauses, MacroStrategy::Expand, |in_clause, ctx| match ctx
+            .item
+        {
+            AnyExpr::Expr(Expr::Call {
+                target: CallTarget::Local { name },
+                args,
+            }) => {
+                if let Some(name) = in_clause.as_atom_name(&name) {
+                    let name_arity = NameArity::new(name, args.len() as u32);
+                    if let Some(invocation_range) = invocation_range
+                        && let Some(call_range) = in_clause.range_for_any(ctx.item_id)
+                        && call_range.file_id == invocation_range.file_id
+                        && invocation_range.range.contains_range(call_range.range)
+                        && !seen_calls.insert((name_arity.clone(), call_range.range))
+                    {
+                        return;
                     }
-                    AnyExpr::Expr(Expr::CaptureFun {
-                        target: CallTarget::Local { name },
-                        arity,
-                    }) => {
-                        if let Some(name) = in_clause.as_atom_name(&name)
-                            && let Expr::Literal(Literal::Integer(arity)) = &in_clause[arity]
-                            && let Ok(arity) = u32::try_from(arity.value)
-                        {
-                            uses.insert(NameArity::new(name, arity), HirUses::Captured);
-                        }
+                    let entry = uses.entry(name_arity).or_insert(HirUses::Calls(0));
+                    if let HirUses::Calls(n) = entry {
+                        *n += 1;
                     }
-                    _ => {}
-                },
-            );
-        }
+                }
+            }
+            AnyExpr::Expr(Expr::CaptureFun {
+                target: CallTarget::Local { name },
+                arity,
+            }) => {
+                if let Some(name) = in_clause.as_atom_name(&name)
+                    && let Expr::Literal(Literal::Integer(arity)) = &in_clause[arity]
+                    && let Ok(arity) = u32::try_from(arity.value)
+                {
+                    uses.insert(NameArity::new(name, arity), HirUses::Captured);
+                }
+            }
+            _ => {}
+        });
     }
     uses
 }

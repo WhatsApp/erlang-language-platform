@@ -31,9 +31,7 @@ use hir::Literal;
 use hir::Pat;
 use hir::PatId;
 use hir::Semantic;
-use hir::Strategy;
 use hir::fold::MacroStrategy;
-use hir::fold::ParenStrategy;
 
 use crate::codemod_helpers::is_only_place_where_var_is_defined;
 use crate::codemod_helpers::var_has_no_references;
@@ -43,6 +41,7 @@ use crate::diagnostics::GenericLinter;
 use crate::diagnostics::GenericLinterMatchContext;
 use crate::diagnostics::Linter;
 use crate::diagnostics::LinterContext;
+use crate::diagnostics::for_each_lowered_clause_node;
 use crate::fix;
 
 pub(crate) struct TrivialMatchLinter;
@@ -78,53 +77,43 @@ impl GenericLinter for TrivialMatchLinter {
         sema.def_map_local(file_id)
             .get_function_clauses()
             .for_each(|(_, def)| {
-                for in_clause in def.in_clauses(sema, def) {
-                    let body_map = in_clause.get_body_map();
-                    let source_file = sema.parse(def.file.file_id);
-
-                    in_clause.fold_clause(
-                        Strategy {
-                            macros: MacroStrategy::Expand,
-                            parens: ParenStrategy::InvisibleParens,
-                        },
-                        (),
-                        &mut |_acc, ctx| {
-                            if let AnyExpr::Expr(Expr::Match { lhs, rhs }) = ctx.item {
-                                let rhs = &rhs.clone();
-                                if matches_trivially(sema, &in_clause, &lhs, rhs) {
-                                    let maybe_lhs_range =
-                                        &in_clause.range_for_any(AnyExprId::Pat(lhs));
-                                    let maybe_full_range = &in_clause.range_for_any(ctx.item_id);
-                                    if let (Some(lhs_range), Some(full_range)) =
-                                        (maybe_lhs_range, maybe_full_range)
+                let source_file = sema.parse(def.file.file_id);
+                for_each_lowered_clause_node(
+                    &def.in_clauses(sema, def),
+                    MacroStrategy::Expand,
+                    |in_clause, ctx| {
+                        if let AnyExpr::Expr(Expr::Match { lhs, rhs }) = ctx.item {
+                            let rhs = &rhs.clone();
+                            if matches_trivially(sema, in_clause, &lhs, rhs) {
+                                let maybe_lhs_range = &in_clause.range_for_any(AnyExprId::Pat(lhs));
+                                let maybe_full_range = &in_clause.range_for_any(ctx.item_id);
+                                if let (Some(lhs_range), Some(full_range)) =
+                                    (maybe_lhs_range, maybe_full_range)
+                                {
+                                    let rhs_ast = in_clause.get_body_map().expr(*rhs).and_then(
+                                        |infile_ast_ptr| infile_ast_ptr.to_node(&source_file),
+                                    );
+                                    let file_id = def.file.file_id;
+                                    if lhs_range.file_id == file_id && full_range.file_id == file_id
                                     {
-                                        let rhs_ast =
-                                            body_map.expr(*rhs).and_then(|infile_ast_ptr| {
-                                                infile_ast_ptr.to_node(&source_file)
-                                            });
-                                        let file_id = def.file.file_id;
-                                        if lhs_range.file_id == file_id
-                                            && full_range.file_id == file_id
-                                        {
-                                            let replacement = rhs_ast
-                                                .map(|replacement_ast| replacement_ast.to_string());
-                                            res.push(GenericLinterMatchContext {
-                                                range: FileRange {
-                                                    file_id: lhs_range.file_id,
-                                                    range: lhs_range.range,
-                                                },
-                                                context: Context {
-                                                    full_range: full_range.range,
-                                                    replacement,
-                                                },
-                                            });
-                                        }
+                                        let replacement = rhs_ast
+                                            .map(|replacement_ast| replacement_ast.to_string());
+                                        res.push(GenericLinterMatchContext {
+                                            range: FileRange {
+                                                file_id: lhs_range.file_id,
+                                                range: lhs_range.range,
+                                            },
+                                            context: Context {
+                                                full_range: full_range.range,
+                                                replacement,
+                                            },
+                                        });
                                     }
                                 }
                             }
-                        },
-                    );
-                }
+                        }
+                    },
+                );
             });
         Some(res)
     }

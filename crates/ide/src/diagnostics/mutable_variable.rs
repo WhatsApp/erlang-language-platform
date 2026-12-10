@@ -31,9 +31,7 @@ use elp_ide_db::elp_base_db::FileRange;
 use hir::AnyExpr;
 use hir::Expr;
 use hir::Semantic;
-use hir::Strategy;
 use hir::fold::MacroStrategy;
-use hir::fold::ParenStrategy;
 
 use crate::diagnostics::DiagnosticCode;
 use crate::diagnostics::GenericLinter;
@@ -41,6 +39,7 @@ use crate::diagnostics::GenericLinterMatchContext;
 use crate::diagnostics::Linter;
 use crate::diagnostics::LinterContext;
 use crate::diagnostics::Severity;
+use crate::diagnostics::for_each_lowered_clause_node;
 
 pub(crate) struct MutableVariableLinter;
 
@@ -74,32 +73,26 @@ impl GenericLinter for MutableVariableLinter {
             .get_function_clauses()
             .for_each(|(_, def)| {
                 if let Some(bound_vars) = bound_vars_by_function.get(&def.function_clause_id) {
-                    for in_clause in def.in_clauses(sema, def) {
-                        in_clause.fold_clause(
-                            Strategy {
-                                macros: MacroStrategy::Expand,
-                                parens: ParenStrategy::InvisibleParens,
-                            },
-                            (),
-                            &mut |acc, ctx| {
-                                if let AnyExpr::Expr(Expr::Match { lhs: _, rhs }) = ctx.item
-                                    && let Expr::Match { lhs, rhs: _ } = &in_clause[rhs]
-                                    && bound_vars.contains(lhs)
-                                    && let Some(range) = in_clause.range_for_any(ctx.item_id)
-                                    && range.file_id == def.file.file_id
-                                {
-                                    res.push(GenericLinterMatchContext {
-                                        range: FileRange {
-                                            file_id: range.file_id,
-                                            range: range.range,
-                                        },
-                                        context: (),
-                                    });
-                                };
-                                acc
-                            },
-                        );
-                    }
+                    for_each_lowered_clause_node(
+                        &def.in_clauses(sema, def),
+                        MacroStrategy::Expand,
+                        |in_clause, ctx| {
+                            if let AnyExpr::Expr(Expr::Match { lhs: _, rhs }) = ctx.item
+                                && let Expr::Match { lhs, rhs: _ } = &in_clause[rhs]
+                                && bound_vars.contains(lhs)
+                                && let Some(range) = in_clause.range_for_any(ctx.item_id)
+                                && range.file_id == def.file.file_id
+                            {
+                                res.push(GenericLinterMatchContext {
+                                    range: FileRange {
+                                        file_id: range.file_id,
+                                        range: range.range,
+                                    },
+                                    context: (),
+                                });
+                            }
+                        },
+                    );
                 }
             });
         Some(res)
