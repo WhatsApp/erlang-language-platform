@@ -5538,6 +5538,42 @@ fn verbatim_binary_in_verbatim_sigil_tq_string() {
     );
 }
 
+#[test]
+fn verbatim_binary_in_default_sigil_tq_string_starting_with_quote() {
+    // Note: \~ gets replaced by ~ in the fixture parsing
+    check(
+        r#"
+        f() -> \~"""
+                "a"
+                """.
+        "#,
+        expect![[r#"
+            f() ->
+                <<
+                    "\"a\""/utf8
+                >>.
+        "#]],
+    );
+}
+
+#[test]
+fn verbatim_binary_in_verbatim_sigil_tq_string_starting_with_quote() {
+    // Note: \~ gets replaced by ~ in the fixture parsing
+    check(
+        r#"
+        f() -> \~B"""
+                "a"
+                """.
+        "#,
+        expect![[r#"
+            f() ->
+                <<
+                    "\"a\""/utf8
+                >>.
+        "#]],
+    );
+}
+
 // -------------------------------------
 // This section based on QS tests in
 // https://github.com/erlang/otp/pull/7684/files#diff-c10f10e80ad43db595859b195d163b88a51785fdefaa66e191ecfdde5eab4448R75-R79

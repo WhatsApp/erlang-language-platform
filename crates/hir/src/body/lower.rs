@@ -3550,10 +3550,10 @@ impl<'a> Ctx<'a> {
             ))))
         } else if let Some(_rest) = s.strip_prefix("~\"\"\"") {
             // Verbatim Binary (default sigil)
-            self.lower_verbatim_binary_sigil(str, expr, true, lower)
+            self.lower_verbatim_binary_sigil(str, expr, lower)
         } else if let Some(_rest) = s.strip_prefix("~B\"\"\"") {
             // Verbatim Binary (explicit sigil)
-            self.lower_verbatim_binary_sigil(str, expr, true, lower)
+            self.lower_verbatim_binary_sigil(str, expr, lower)
         } else if let Some(_rest) = s.strip_prefix("~S\"\"\"") {
             // Verbatim string
             let contents: String = str.clone().into();
@@ -3570,7 +3570,7 @@ impl<'a> Ctx<'a> {
             self.lower_quoted_binary_sigil(str, expr, lower)
         } else if let Some(_rest) = s.strip_prefix("~B\"") {
             // Verbatim Binary
-            self.lower_verbatim_binary_sigil(str, expr, false, lower)
+            self.lower_verbatim_binary_sigil(str, expr, lower)
         } else if let Some(_rest) = s.strip_prefix("~s\"") {
             // Quoted String
             // contents is already unescaped by trim_quotes_and_sigils (via Into<String>)
@@ -3581,7 +3581,7 @@ impl<'a> Ctx<'a> {
             Some(literal(Literal::String(StringVariant::Normal(contents))))
         } else if has_nonquote_sigil_prefix(&s, "~B") {
             // Verbatim Binary with non-quote delimiter
-            self.lower_verbatim_binary_sigil(str, expr, false, lower)
+            self.lower_verbatim_binary_sigil(str, expr, lower)
         } else if has_nonquote_sigil_prefix(&s, "~b") {
             // Quoted binary with non-quote delimiter
             self.lower_quoted_binary_sigil(str, expr, lower)
@@ -3611,18 +3611,11 @@ impl<'a> Ctx<'a> {
         &mut self,
         str: &ast::String,
         expr: &ast::Expr,
-        is_not_tq: bool,
         lower: fn(&mut Self, Literal, &ast::Expr) -> Option<Id>,
     ) -> Option<Id> {
+        // contents is already verbatim from trim_quotes_and_sigils (via Into<String>)
         let contents: String = str.clone().into();
-        let string_variant = if is_not_tq {
-            Literal::String(StringVariant::Normal(
-                unescape::unescape_string(&contents)?.to_string(),
-            ))
-        } else {
-            Literal::String(StringVariant::Normal(contents))
-        };
-        lower(self, string_variant, expr)
+        lower(self, Literal::String(StringVariant::Normal(contents)), expr)
     }
 
     fn lower_quoted_binary_sigil<Id>(
