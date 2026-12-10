@@ -38,6 +38,7 @@ use super::SSR_SOURCE_FILE_ID;
 use super::SsrBody;
 use super::SsrPatternIds;
 use super::TopLevelMacro;
+use crate::AnyExprId;
 use crate::Atom;
 use crate::AttributeBody;
 use crate::BasedInteger;
@@ -324,9 +325,28 @@ impl<'a> Ctx<'a> {
                 self.push_function_clause(&clause, &mut clauses);
                 None
             }
-            ast::FunctionOrMacroClause::MacroCallExpr(call) => self
-                .lower_function_form_macro(&call, true, &mut clauses)
-                .map(Arc::new),
+            ast::FunctionOrMacroClause::MacroCallExpr(call) => {
+                if let Some(args) = call.args() {
+                    let file_id = self.curr_file_id();
+                    self.source_map.macro_arg_var_ids = args
+                        .syntax()
+                        .descendants()
+                        .filter_map(ast::Var::cast)
+                        .map(|var| {
+                            let expr = ast::Expr::ExprMax(ExprMax::Var(var));
+                            (
+                                InFileAstPtr::from_infile(InFile::new(file_id, &expr)),
+                                Vec::new(),
+                            )
+                        })
+                        .collect();
+                }
+                let from_macro = self.lower_function_form_macro(&call, true, &mut clauses);
+                if clauses.len() < 2 {
+                    self.source_map.macro_arg_var_ids = FxHashMap::default();
+                }
+                from_macro.map(Arc::new)
+            }
         };
         let (body, source_map) = self.finish();
         let clauses = clauses
@@ -4177,6 +4197,9 @@ impl<'a> Ctx<'a> {
     }
 
     fn record_expr_source(&mut self, expr_id: ExprId, source: ExprSource) {
+        if let Some(ids) = self.source_map.macro_arg_var_ids.get_mut(&source) {
+            ids.push(AnyExprId::Expr(expr_id));
+        }
         self.source_map.expr_map.insert(source, expr_id);
         self.source_map.expr_map_back.insert(expr_id, source);
     }
@@ -4201,6 +4224,9 @@ impl<'a> Ctx<'a> {
     }
 
     fn record_pat_source(&mut self, pat_id: PatId, source: ExprSource) {
+        if let Some(ids) = self.source_map.macro_arg_var_ids.get_mut(&source) {
+            ids.push(AnyExprId::Pat(pat_id));
+        }
         self.source_map.pat_map.insert(source, pat_id);
         self.source_map.pat_map_back.insert(pat_id, source);
     }

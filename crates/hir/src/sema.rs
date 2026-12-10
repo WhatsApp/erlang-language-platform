@@ -387,17 +387,34 @@ impl Semantic<'_> {
     }
 
     pub fn resolve_var_to_pats(&self, var_in: InFile<&ast::Var>) -> Option<Vec<PatId>> {
-        let function_id =
-            self.find_enclosing_function_clause_id(var_in.file_id, var_in.value.syntax())?;
-        let form = self.function_form_var_resolver(var_in.with_value(function_id));
-        let expr = ast::Expr::ExprMax(ast::ExprMax::Var(var_in.value.clone()));
-        let id = form.body_map.any_id(var_in.with_value(&expr))?;
-        let var = match id {
-            AnyExprId::Expr(id) => form.body[id].as_var()?,
-            AnyExprId::Pat(id) => form.body[id].as_var()?,
-            _ => return None,
+        let form = self.form_var_resolver_for(var_in)?;
+        let mut ids = form.var_ids(var_in);
+        let first = ids.next()?;
+        let bindings = |id| form.resolver.resolve_any_expr_id(&form.var(id)?, id);
+        let Some(second) = ids.next() else {
+            return bindings(first).cloned();
         };
-        form.resolver.resolve_any_expr_id(&var, id).cloned()
+        let mut seen = FxHashSet::default();
+        let pats: Vec<_> = [first, second]
+            .into_iter()
+            .chain(ids)
+            .filter_map(bindings)
+            .flatten()
+            .copied()
+            .filter(|&pat| seen.insert(pat))
+            .collect();
+        (!pats.is_empty()).then_some(pats)
+    }
+
+    fn form_var_resolver_for(&self, var: InFile<&ast::Var>) -> Option<FunctionFormVarResolver> {
+        let form_id = self.find_enclosing_function_clause_id(var.file_id, var.value.syntax())?;
+        Some(self.function_form_var_resolver(var.with_value(form_id)))
+    }
+
+    /// Whether an edit at this source token would change several lowered variables.
+    pub fn has_multiple_var_copies(&self, var: InFile<&ast::Var>) -> bool {
+        self.form_var_resolver_for(var)
+            .is_some_and(|form| form.var_ids(var).nth(1).is_some())
     }
 
     pub fn expand(&self, call: InFile<&ast::MacroCallExpr>) -> Option<(MacroName, String)> {
@@ -408,16 +425,14 @@ impl Semantic<'_> {
         Some((name, body.print_any_expr(self.db.upcast(), any_expr_id)))
     }
 
+    /// Returns a scope only when all lowered copies agree on it.
     pub fn scope_for(&self, var_in: InFile<&ast::Var>) -> Option<(Resolver, ScopeId)> {
-        let function_clause_id =
-            self.find_enclosing_function_clause_id(var_in.file_id, var_in.value.syntax())?;
-        let form = self.function_form_var_resolver(var_in.with_value(function_clause_id));
-        let expr = ast::Expr::ExprMax(ast::ExprMax::Var(var_in.value.clone()));
-        let scope = match form.body_map.any_id(var_in.with_value(&expr))? {
-            AnyExprId::Expr(id) => form.resolver.scope_for_expr(id),
-            AnyExprId::Pat(id) => form.resolver.scopes.scope_for_pat(id),
-            _ => None,
-        }?;
+        let form = self.form_var_resolver_for(var_in)?;
+        let scope = {
+            let mut scopes = form.var_ids(var_in).map(|id| form.scope_for_id(id));
+            let scope = scopes.next()??;
+            scopes.all(|other| other == Some(scope)).then_some(scope)?
+        };
         Some((form.resolver, scope))
     }
 
@@ -1513,11 +1528,85 @@ pub struct FunctionFormVarResolver {
 }
 
 impl FunctionFormVarResolver {
+    fn var_ids(&self, var: InFile<&ast::Var>) -> impl Iterator<Item = AnyExprId> + '_ {
+        let expr = ast::Expr::ExprMax(ast::ExprMax::Var(var.value.clone()));
+        let expr = var.with_value(&expr);
+        let copies = self.body_map.macro_arg_var_ids(expr);
+        let ordinary_id = if copies.is_none() {
+            self.body_map.any_id(expr)
+        } else {
+            None
+        };
+        // The written argument is also lowered for surface traversal, but it has no scope.
+        copies
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&id| self.scope_for_id(id).is_some() && self.var(id).is_some())
+            .chain(ordinary_id)
+    }
+
+    fn scope_for_id(&self, id: AnyExprId) -> Option<ScopeId> {
+        match id {
+            AnyExprId::Expr(id) => self.resolver.scope_for_expr(id),
+            AnyExprId::Pat(id) => self.resolver.scopes.scope_for_pat(id),
+            _ => None,
+        }
+    }
+
+    fn var(&self, id: AnyExprId) -> Option<Var> {
+        match id {
+            AnyExprId::Expr(id) => self.body[id].as_var(),
+            AnyExprId::Pat(id) => self.body[id].as_var(),
+            _ => None,
+        }
+    }
+
+    fn to_var_def_ast(
+        &self,
+        var: InFile<&ast::Var>,
+    ) -> Option<DefinitionOrReference<VarDef, Vec<VarDef>>> {
+        let mut ids = self.var_ids(var);
+        let first = ids.next()?;
+        let Some(second) = ids.next() else {
+            return self.to_var_def(first);
+        };
+
+        let mut has_self_def = false;
+        let mut defs = Vec::new();
+        let mut seen = FxHashSet::default();
+        let mut add = |def: VarDef| {
+            if seen.insert((def.file.file_id, def.var)) {
+                defs.push(def);
+            }
+        };
+        for def in [first, second]
+            .into_iter()
+            .chain(ids)
+            .filter_map(|id| self.to_var_def(id))
+        {
+            match def {
+                DefinitionOrReference::Definition(def) => {
+                    has_self_def = true;
+                    add(def);
+                }
+                DefinitionOrReference::Reference(defs) => defs.into_iter().for_each(&mut add),
+            }
+        }
+        if has_self_def && defs.len() == 1 {
+            Some(DefinitionOrReference::Definition(defs.swap_remove(0)))
+        } else if !defs.is_empty() {
+            Some(DefinitionOrReference::Reference(defs))
+        } else {
+            None
+        }
+    }
+
     pub fn to_var_def(&self, id: AnyExprId) -> Option<DefinitionOrReference<VarDef, Vec<VarDef>>> {
-        let (var, original_pat_id) = match id {
-            AnyExprId::Expr(expr_id) => (self.body[expr_id].as_var()?, None),
-            AnyExprId::Pat(pat_id) => (self.body[pat_id].as_var()?, Some(pat_id)),
-            _ => return None,
+        let var = self.var(id)?;
+        let original_pat_id = match id {
+            AnyExprId::Pat(id) => Some(id),
+            _ => None,
         };
         let pat_ids = self.resolver.resolve_any_expr_id(&var, id)?;
         var_def_from_pats(&self.body_map, pat_ids, var, original_pat_id)
@@ -1842,6 +1931,23 @@ mod tests {
             .sorted_by_key(|(r, _)| r.start())
             .collect();
         expect.assert_debug_eq(&usages);
+    }
+
+    #[test]
+    fn scope_for_top_level_macro_argument_variable_does_not_choose_a_clause() {
+        let (db, fixture) = TestDB::with_fixture(
+            r#"
+            -define(P(E), p(a, X) -> E; p(b, X) -> E).
+            ?P(~X).
+            "#,
+        );
+        let pos = fixture.position();
+        let syntax = db.parse(pos.file_id).syntax_node();
+        let var: ast::Var = find_node_at_offset(&syntax, pos.offset).unwrap();
+        let var = InFile::new(pos.file_id, &var);
+        let sema = Semantic::new(&db);
+        assert_eq_expected!(2, sema.resolve_var_to_pats(var).unwrap().len());
+        assert!(sema.scope_for(var).is_none());
     }
 
     #[test]

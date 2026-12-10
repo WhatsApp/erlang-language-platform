@@ -575,8 +575,7 @@ impl ToDef for ast::Var {
         let function_clause_id =
             sema.find_enclosing_function_clause_id(ast.file_id, ast.value.syntax())?;
         let resolver = sema.function_form_var_resolver(ast.with_value(function_clause_id));
-        let expr = ast::Expr::ExprMax(ast::ExprMax::Var(ast.value.clone()));
-        resolver.to_var_def(resolver.body_map.any_id(ast.with_value(&expr))?)
+        resolver.to_var_def_ast(ast)
     }
 }
 

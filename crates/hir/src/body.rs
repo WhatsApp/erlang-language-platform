@@ -1669,6 +1669,8 @@ pub struct BodySourceMap {
     expr_map_back: ArenaMap<ExprId, ExprSource>,
     pat_map: FxHashMap<ExprSource, PatId>,
     pat_map_back: ArenaMap<PatId, ExprSource>,
+    // Only for written arguments of top-level macro forms that lower to multiple clauses.
+    macro_arg_var_ids: FxHashMap<ExprSource, Vec<AnyExprId>>,
     type_expr_map: FxHashMap<ExprSource, TypeExprId>,
     type_expr_map_back: ArenaMap<TypeExprId, ExprSource>,
     term_map: FxHashMap<ExprSource, TermId>,
@@ -1678,6 +1680,12 @@ pub struct BodySourceMap {
 }
 
 impl BodySourceMap {
+    pub(crate) fn macro_arg_var_ids(&self, expr: InFile<&ast::Expr>) -> Option<&[AnyExprId]> {
+        self.macro_arg_var_ids
+            .get(&InFileAstPtr::from_infile(expr))
+            .map(Vec::as_slice)
+    }
+
     pub fn expr_id(&self, expr: InFile<&ast::Expr>) -> Option<ExprId> {
         self.expr_map.get(&InFileAstPtr::from_infile(expr)).copied()
     }

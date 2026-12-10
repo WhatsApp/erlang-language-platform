@@ -77,6 +77,12 @@ fn find_definitions(
     syntax: &SyntaxNode,
     position: FilePosition,
 ) -> RenameResult<Vec<SymbolDefinition>> {
+    if let Some(var) = algo::find_node_at_offset::<ast::Var>(syntax, position.offset)
+        && sema.has_multiple_var_copies(InFile::new(position.file_id, &var))
+    {
+        rename_error!("Cannot rename a variable copied by a top-level macro");
+    }
+
     // Try to find a macro name and classify it to resolve definitions (including across includes)
     if let Some(macro_name) = algo::find_node_at_offset::<ast::MacroName>(syntax, position.offset)
         && let Some(token) = macro_name.syntax().first_token()
@@ -339,6 +345,20 @@ pub(crate) mod tests {
                 }
             }
         };
+    }
+
+    #[test]
+    fn top_level_macro_argument_variable_rename_refuses_multiple_copies() {
+        check_rename(
+            "Renamed",
+            r#"
+//- /src/main.erl
+-module(main).
+-define(P(E), p(a, E) -> ok; p(b, E) -> ok).
+?P(~X).
+"#,
+            "error: Cannot rename a variable copied by a top-level macro",
+        );
     }
 
     fn find_new_file_id<'a>(
