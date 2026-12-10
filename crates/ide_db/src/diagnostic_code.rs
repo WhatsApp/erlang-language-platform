@@ -248,6 +248,8 @@ pub enum DiagnosticCode {
     ManualIntegerRangeCheck,
     #[strum(props(code = "W0098"))]
     UnusedCallback,
+    #[strum(props(code = "W0099"))]
+    CannotInterpretCtCallback,
 
     // Wrapper for erlang service diagnostic codes
     ErlangService(String),

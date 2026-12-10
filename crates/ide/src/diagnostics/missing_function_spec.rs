@@ -174,6 +174,7 @@ mod tests {
             .disable(DiagnosticCode::UnreachableTest)
             .disable(DiagnosticCode::RedundantCtCallback)
             .disable(DiagnosticCode::CannotEvaluateCTCallbacks)
+            .disable(DiagnosticCode::CannotInterpretCtCallback)
             .disable(DiagnosticCode::UnusedInclude)
             .disable(DiagnosticCode::UnnecessaryFunctionArg)
             .disable(DiagnosticCode::UnusedCallback);

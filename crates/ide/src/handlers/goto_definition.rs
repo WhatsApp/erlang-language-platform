@@ -4218,7 +4218,7 @@ foo() ->
             -module(main_SUITE).
 
             -export([all/0, groups/0]).
-            all() -> [{group, [], my_group}].
+            all() -> [{group, my_group}].
             groups() -> [{my_group, [], [my_tes~tcase]}].
             my_testcase(_Config) ->
          %% ^^^^^^^^^^^
@@ -4237,7 +4237,7 @@ foo() ->
             -module(main_SUITE).
 
             -export([all/0, groups/0]).
-            all() -> [{group, [], my_group}].
+            all() -> [{group, my_group}].
             groups() -> [{my_group, [], [my_tes~tcase]}].
          //- /src/my_testcase.erl
             -module(my_testcase).

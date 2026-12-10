@@ -48,7 +48,9 @@ pub struct DroppedEntry<E> {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum CallbackResult<T, E> {
-    NotAList,
+    NotAList {
+        range: Option<FileRange>,
+    },
     Entries {
         value: T,
         dropped: Vec<DroppedEntry<E>>,
@@ -72,7 +74,10 @@ impl<T: Default, E: Copy> CallbackResult<T, E> {
                     })
                     .collect(),
             },
-            Err(NotAList) => CallbackResult::NotAList,
+            // The whole callback is the term at the empty path.
+            Err(NotAList) => CallbackResult::NotAList {
+                range: locate(&TermPath::new()),
+            },
         }
     }
 }

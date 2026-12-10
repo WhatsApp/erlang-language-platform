@@ -35,7 +35,6 @@ use eetf::Term;
 use elp_base_db::FileId;
 use elp_base_db::FileRange;
 use elp_erlang_service::common_test;
-use elp_erlang_service::common_test::TermPath;
 use elp_syntax::AstNode;
 use elp_syntax::ast;
 use hir::AnyExprId;
@@ -202,7 +201,7 @@ struct LiteralCallback {
 }
 
 impl LiteralCallback {
-    fn range_at(&self, path: &TermPath) -> Option<FileRange> {
+    fn range_at(&self, path: &[usize]) -> Option<FileRange> {
         let expr_id =
             path.iter()
                 .try_fold(self.expr_id, |expr_id, &index| match &self.body[expr_id] {
@@ -389,7 +388,9 @@ mod tests {
         render_value: impl FnOnce(&T) -> String,
     ) -> String {
         match callback {
-            CallbackResult::NotAList => "<not a list>".to_string(),
+            CallbackResult::NotAList { range } => {
+                format!("<not a list> {}", render_source(*range, db))
+            }
             CallbackResult::Entries { value, dropped } if dropped.is_empty() => render_value(value),
             CallbackResult::Entries { value, dropped } => format!(
                 "{} dropped: {}",
@@ -686,7 +687,7 @@ groups() -> [{g, [a, {b, c, d, e}]}].
     #[test]
     fn non_list_callback_reports_the_conversion_error() {
         check(
-            "all: <not a list> | groups: []",
+            "all: <not a list> `not_a_list` | groups: []",
             r#"
 -module(my_SUITE).
 -export([all/0]).

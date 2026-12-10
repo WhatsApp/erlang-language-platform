@@ -116,6 +116,7 @@ mod binary_string_to_sigil;
 mod boolean_precedence;
 mod bound_variable;
 mod cannot_evaluate_ct_callbacks;
+mod cannot_interpret_ct_callback;
 mod could_be_a_string_literal;
 mod cross_node_eval;
 mod debugging_function;
@@ -2539,6 +2540,7 @@ const GENERIC_LINTERS: &[&dyn GenericDiagnostics] = &[
     &module_mismatch::LINTER,
     &meck_missing_no_link_in_init_per_suite::LINTER,
     &cannot_evaluate_ct_callbacks::LINTER,
+    &cannot_interpret_ct_callback::LINTER,
     &unreachable_test::LINTER,
     &avoid_any_type::LINTER,
     &avoid_type_defs_in_header::LINTER,
