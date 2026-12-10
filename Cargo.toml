@@ -30,13 +30,13 @@ repository = "https://github.com/WhatsApp/erlang-language-platform"
 
 [workspace.dependencies]
 always-assert = "0.2.0"
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 ast-grep-config = "=0.40.1"
 ast-grep-core = "=0.40.1"
 buck-resources = "1"
 byteorder = "1.5"
-clap = { version = "4.6.2", features = ["derive", "env", "string", "unicode", "wrap_help"] }
-clap_complete = { version = "4.6.11", features = ["unstable-dynamic"] }
+clap = { version = "4.6.10", features = ["derive", "env", "string", "unicode", "wrap_help"] }
+clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 codespan-reporting = { version = "0.13.1", features = ["termcolor"] }
 cov-mark = "2.2.0"
 crossbeam-channel = "0.5.17"
