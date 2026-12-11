@@ -1439,14 +1439,17 @@ f(A) -> A * ?M.
 
     #[test]
     fn expanded_w0039_generated_sections_and_severity_follow_legacy_gates() {
-        let source = r#"%% @partially-generated
+        let source = concat!(
+            "%% \x40partially-generated",
+            r#"
 -module(main).
 -define(M, 1 + 2).
 g(A) -> A * ?M.
 % BEGIN MANUAL SECTION
 f(A) -> A * ?M.
 % END MANUAL SECTION
-"#;
+"#
+        );
         let (db, fixture) = ExpandedDatabase::with_fixture(source);
         let mut lint = LintConfig::default();
         lint.linters.insert(
