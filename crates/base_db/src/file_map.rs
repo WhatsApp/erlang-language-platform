@@ -15,6 +15,7 @@ use std::sync::RwLock;
 use std::sync::RwLockReadGuard;
 use std::sync::RwLockWriteGuard;
 
+use fxhash::FxHashMap;
 use fxhash::FxHasher;
 use indexmap::IndexSet;
 use vfs::FileId;
@@ -30,8 +31,15 @@ use crate::SourceDatabase;
 /// whether the file exists: a deleted file keeps its id and its `File`.
 #[derive(Default)]
 pub struct FileMap {
+    data: RwLock<FileMapData>,
+}
+
+#[derive(Default)]
+struct FileMapData {
     /// A path's index is its `FileId`.
-    paths: RwLock<Paths>,
+    paths: Paths,
+    /// Maps every known spelling of a path to its `FileId`.
+    path_to_file_id: FxHashMap<VfsPath, FileId>,
 }
 
 type Paths = IndexSet<VfsPath, BuildHasherDefault<FxHasher>>;
@@ -40,28 +48,69 @@ impl FileMap {
     /// The id of `path`. A new path gets an id and a `File` that doesn't exist
     /// yet.
     pub fn intern(&self, db: &dyn SourceDatabase, path: VfsPath) -> FileId {
-        if let Some(index) = self.paths().get_index_of(&path) {
-            return id_at(index);
+        if let Some(file_id) = self.data().path_to_file_id.get(&path).copied() {
+            return file_id;
         }
-        let mut paths = self.paths_mut();
-        let (index, new) = paths.insert_full(path.clone());
+
+        // Do filesystem work outside the lock.
+        let canonical_path = canonicalize_path(&path);
+        let mut data = self.data_mut();
+
+        // Another thread may have interned this spelling while we canonicalized it.
+        if let Some(file_id) = data.path_to_file_id.get(&path).copied() {
+            return file_id;
+        }
+
+        // Reuse an existing ID if another spelling resolves to the same file.
+        if let Some(file_id) = canonical_path
+            .as_ref()
+            .and_then(|canonical_path| data.path_to_file_id.get(canonical_path))
+            .copied()
+        {
+            data.path_to_file_id.insert(path, file_id);
+            return file_id;
+        }
+
+        let (index, new) = data.paths.insert_full(path.clone());
         let file_id = id_at(index);
+
         if new {
             // Under the lock, so the id is not handed out before its `File`
             // exists. Creating an input doesn't wait for snapshots.
-            File::create(db, file_id, path, None);
+            File::create(db, file_id, path.clone(), None);
         }
+
+        data.path_to_file_id.insert(path, file_id);
+        if let Some(canonical_path) = canonical_path {
+            data.path_to_file_id.insert(canonical_path, file_id);
+        }
+
         file_id
     }
 
     /// The id of `path`, if interned, whether or not the file exists.
     pub fn file_id(&self, path: &VfsPath) -> Option<FileId> {
-        self.paths().get_index_of(path).map(id_at)
+        if let Some(file_id) = self.data().path_to_file_id.get(path).copied() {
+            return Some(file_id);
+        }
+
+        let canonical_path = canonicalize_path(path)?;
+        let mut data = self.data_mut();
+
+        // Another thread may have populated the alias while we canonicalized it.
+        if let Some(file_id) = data.path_to_file_id.get(path).copied() {
+            return Some(file_id);
+        }
+
+        let file_id = data.path_to_file_id.get(&canonical_path).copied()?;
+        data.path_to_file_id.insert(path.clone(), file_id);
+        Some(file_id)
     }
 
     /// The files that exist, in id order.
     pub fn existing_files(&self, db: &dyn SourceDatabase) -> Vec<(FileId, VfsPath)> {
-        self.paths()
+        self.data()
+            .paths
             .iter()
             .enumerate()
             .map(|(index, path)| (id_at(index), path))
@@ -71,19 +120,25 @@ impl FileMap {
     }
 
     pub fn existing_count(&self, db: &dyn SourceDatabase) -> usize {
-        let len = self.paths().len();
+        let len = self.data().paths.len();
         (0..len)
             .filter(|index| db.file(id_at(*index)).exists(db))
             .count()
     }
 
-    fn paths(&self) -> RwLockReadGuard<'_, Paths> {
-        self.paths.read().unwrap_or_else(PoisonError::into_inner)
+    fn data(&self) -> RwLockReadGuard<'_, FileMapData> {
+        self.data.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn paths_mut(&self) -> RwLockWriteGuard<'_, Paths> {
-        self.paths.write().unwrap_or_else(PoisonError::into_inner)
+    fn data_mut(&self) -> RwLockWriteGuard<'_, FileMapData> {
+        self.data.write().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn canonicalize_path(path: &VfsPath) -> Option<VfsPath> {
+    let path = path.as_path()?;
+    let canonical_path = dunce::canonicalize(path).ok()?;
+    Some(VfsPath::new_real_path(canonical_path.to_str()?.to_owned()))
 }
 
 fn id_at(index: usize) -> FileId {
@@ -93,7 +148,7 @@ fn id_at(index: usize) -> FileId {
 impl fmt::Debug for FileMap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FileMap")
-            .field("n_files", &self.paths().len())
+            .field("n_files", &self.data().paths.len())
             .finish()
     }
 }
@@ -114,6 +169,38 @@ mod tests {
     fn set_exists(db: &mut TestDB, file_id: FileId, exists: bool) {
         let contents = exists.then(|| (Arc::from(""), LineEndings::Unix));
         db.file(file_id).set_contents(db, contents);
+    }
+
+    #[test]
+    fn case_mismatched_paths_share_a_file_id_on_case_insensitive_filesystems() {
+        use std::fs;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let actual_dir = temp_dir.path().join("ElpCaseSegmentXYZ");
+        fs::create_dir(&actual_dir).unwrap();
+
+        let mismatched_dir = temp_dir.path().join("elpcasesegmentxyz");
+        if !mismatched_dir.exists() {
+            return;
+        }
+
+        let actual_file = actual_dir.join("test.erl");
+        fs::write(&actual_file, "").unwrap();
+
+        let mismatched_file = mismatched_dir.join("test.erl");
+        let actual_path = path(actual_file.to_str().unwrap());
+        let mismatched_path = path(mismatched_file.to_str().unwrap());
+
+        let db = TestDB::default();
+        let file_map = FileMap::default();
+
+        let file_id = file_map.intern(&db, actual_path.clone());
+        assert_eq!(&actual_path, db.file(file_id).path(&db));
+        assert_eq!(Some(file_id), file_map.file_id(&mismatched_path));
+        assert_eq!(file_id, file_map.intern(&db, mismatched_path));
+
+        // An alias must not allocate another FileId.
+        assert_eq!(1, file_map.data().paths.len());
     }
 
     #[test]
@@ -173,5 +260,25 @@ mod tests {
         }
 
         assert_eq_expected!(1, file_map.existing_count(&db));
+    }
+
+    #[test]
+    fn a_missing_file_keeps_its_id_when_created() {
+        use std::fs;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("created_later.erl");
+        let file = path(file_path.to_str().unwrap());
+
+        let db = TestDB::default();
+        let file_map = FileMap::default();
+
+        let file_id = file_map.intern(&db, file.clone());
+        assert_eq!(Some(file_id), file_map.file_id(&file));
+
+        fs::write(&file_path, "").unwrap();
+
+        assert_eq!(Some(file_id), file_map.file_id(&file));
+        assert_eq!(file_id, file_map.intern(&db, file));
     }
 }
