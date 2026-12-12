@@ -14,15 +14,19 @@ use std::hash::Hash;
 use std::ops::Range;
 
 use imara_diff::Algorithm;
-use imara_diff::Sink;
-use imara_diff::diff;
-use imara_diff::intern::InternedInput;
-use imara_diff::intern::Interner;
-use imara_diff::intern::Token;
+use imara_diff::Diff;
+use imara_diff::InternedInput;
+use imara_diff::Interner;
+use imara_diff::Token;
 
 pub fn diff_from_textedit(before: &str, after: &str) -> (Vec<DiffRange>, Option<String>) {
     let input = InternedInput::new(before, after);
-    let (unified, diff_range) = diff(Algorithm::Histogram, &input, DiffRangeBuilder::new(&input));
+    let diff = Diff::compute(Algorithm::Histogram, &input);
+    let mut builder = DiffRangeBuilder::new(&input);
+    for hunk in diff.hunks() {
+        builder.process_change(hunk.before, hunk.after);
+    }
+    let (unified, diff_range) = builder.finish();
     (diff_range, Some(unified))
 }
 
@@ -102,8 +106,10 @@ where
 
     fn print_tokens(&mut self, tokens: &[Token], prefix: char) {
         for &token in tokens {
-            writeln!(&mut self.buffer, "{prefix}{}", self.interner[token])
-                .expect("write to string");
+            write!(&mut self.buffer, "{prefix}{}", self.interner[token]).expect("write to string");
+            if !self.buffer.ends_with('\n') {
+                self.buffer.push('\n');
+            }
         }
     }
 
@@ -145,13 +151,11 @@ where
     }
 }
 
-impl<W, T> Sink for DiffRangeBuilder<'_, W, T>
+impl<W, T> DiffRangeBuilder<'_, W, T>
 where
     W: Write,
     T: Hash + Eq + Display,
 {
-    type Out = (W, Vec<DiffRange>);
-
     fn process_change(&mut self, before: Range<u32>, after: Range<u32>) {
         if before.start - self.pos > 6 {
             self.flush();
@@ -169,7 +173,7 @@ where
         self.print_tokens(&self.after[after.start as usize..after.end as usize], '+');
     }
 
-    fn finish(mut self) -> Self::Out {
+    fn finish(mut self) -> (W, Vec<DiffRange>) {
         self.flush();
         (self.dst, self.out)
     }
