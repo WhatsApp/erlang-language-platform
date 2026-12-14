@@ -570,7 +570,7 @@ dependencies = [
  "include_dir",
  "indexmap 2.14.2",
  "indicatif",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "lsp-server",
  "parking_lot 0.13.0",
@@ -718,7 +718,7 @@ dependencies = [
  "glob",
  "hir",
  "imara-diff",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "rayon",
  "regex",
@@ -744,7 +744,7 @@ dependencies = [
  "expect-test",
  "fxhash",
  "hir",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "regex",
  "stdx",
@@ -782,7 +782,7 @@ dependencies = [
  "fxhash",
  "hir",
  "indexmap 2.14.2",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "memchr",
  "parking_lot 0.13.0",
@@ -844,7 +844,7 @@ dependencies = [
  "fxhash",
  "glob",
  "indexmap 2.14.2",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "log",
  "num-traits",
  "parking_lot 0.13.0",
@@ -866,7 +866,7 @@ name = "elp_syntax"
 version = "1.1.0"
 dependencies = [
  "expect-test",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "num-derive",
  "num-traits",
  "regex",
@@ -1165,7 +1165,7 @@ dependencies = [
  "fxhash",
  "htmlentity",
  "indexmap 2.14.2",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "la-arena",
  "log",
  "regex",
@@ -1468,9 +1468,9 @@ dependencies = [
 
 [[package]]
 name = "itertools"
-version = "0.15.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
 dependencies = [
  "either",
 ]
