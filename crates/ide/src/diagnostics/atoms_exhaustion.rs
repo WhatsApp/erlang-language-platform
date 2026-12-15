@@ -89,6 +89,8 @@ pub static LINTER: AtomsExhaustionLinter = AtomsExhaustionLinter;
 #[cfg(test)]
 mod tests {
 
+    use crate::DiagnosticsConfig;
+    use crate::diagnostics::DiagnosticCode;
     use crate::tests;
 
     #[test]
@@ -133,6 +135,50 @@ mod tests {
    -module(erlang).
    -export([binary_to_atom/1]).
    binary_to_atom(_) -> ok.
+            "#,
+        )
+    }
+
+    #[test]
+    fn test_binary_to_atom_in_cast_macros() {
+        tests::check_diagnostics_with_config(
+            DiagnosticsConfig::default().disable(DiagnosticCode::UncheckedCast),
+            r#"
+//- /src/value_decoder.erl
+-module(value_decoder).
+-export([decode/2]).
+-define(CHECKED_CAST(Expr, Type), (Expr :: Type)).
+-define(UNCHECKED_CAST(Expr, Type), (Expr :> Type)).
+
+decode(checked, Text) -> decode_checked(Text);
+decode(unchecked, Text) -> decode_unchecked(Text).
+
+decode_checked(Text) when is_list(Text) ->
+    decode_checked(list_to_binary(Text));
+decode_checked(Text) when is_binary(Text) ->
+    ?CHECKED_CAST(binary_to_atom(string:lowercase(Text)), atom()).
+%%  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ warning: W0023: Risk of atoms exhaustion.
+%%                                                                | 💡 <suppression>
+
+decode_unchecked(Text) when is_list(Text) ->
+    decode_unchecked(list_to_binary(Text));
+decode_unchecked(Text) when is_binary(Text) ->
+    ?UNCHECKED_CAST(binary_to_atom(string:lowercase(Text)), atom()).
+%%  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ warning: W0023: Risk of atoms exhaustion.
+%%                                                                  | 💡 <suppression>
+
+//- /opt/lib/stdlib-3.17/src/erlang.erl otp_app:/opt/lib/stdlib-3.17
+-module(erlang).
+-export([binary_to_atom/1, is_binary/1, is_list/1, list_to_binary/1]).
+binary_to_atom(_) -> ok.
+is_binary(_) -> true.
+is_list(_) -> true.
+list_to_binary(_) -> <<>>.
+
+//- /opt/lib/stdlib-3.17/src/string.erl otp_app:/opt/lib/stdlib-3.17
+-module(string).
+-export([lowercase/1]).
+lowercase(Text) -> Text.
             "#,
         )
     }

@@ -446,6 +446,23 @@ foo(X) -> X.
     }
 
     #[test]
+    fn detects_passthrough_argument_in_checked_cast() {
+        check_diagnostics(
+            r#"
+            //- /src/test.erl
+            -module(test).
+            -export([wrap/0]).
+            -define(CHECKED_CAST(Expr, Type), (Expr :: Type)).
+
+            wrap() -> fun(X) -> erlang:abs(?CHECKED_CAST(X, dynamic())) end.
+            %%        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ information: W0071: A reference to `fun erlang:abs/1` can be taken directly.
+            %%                                                            | 💡 Replace with `fun erlang:abs/1`
+            %%                                                            | 💡 <suppression>
+            "#,
+        )
+    }
+
+    #[test]
     fn detects_remote_call_arity_2() {
         check_diagnostics(
             r#"

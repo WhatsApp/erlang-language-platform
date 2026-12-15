@@ -1544,6 +1544,86 @@ foo((ok), ()) ->
 }
 
 #[test]
+fn checked_cast_variable() {
+    check(
+        "foo(Value) -> (Value :: integer()).",
+        expect![[r#"
+            foo(Value) ->
+                Value.
+        "#]],
+    );
+}
+
+#[test]
+fn unchecked_cast_variable() {
+    check(
+        "foo(Value) -> (Value :> integer()).",
+        expect![[r#"
+            foo(Value) ->
+                Value.
+        "#]],
+    );
+}
+
+#[test]
+fn checked_cast_call() {
+    check(
+        "foo(Value) -> (identity((Value :: integer())) :: integer()).",
+        expect![[r#"
+            foo(Value) ->
+                identity(
+                    Value
+                ).
+        "#]],
+    );
+}
+
+#[test]
+fn unchecked_cast_call() {
+    check(
+        "foo(Value) -> (identity((Value :> integer())) :> integer()).",
+        expect![[r#"
+            foo(Value) ->
+                identity(
+                    Value
+                ).
+        "#]],
+    );
+}
+
+#[test]
+fn checked_cast_tuple() {
+    check(
+        "foo(Value) -> ({(Value :: integer()), identity(Value)} :: tuple()).",
+        expect![[r#"
+            foo(Value) ->
+                {
+                    Value,
+                    identity(
+                        Value
+                    )
+                }.
+        "#]],
+    );
+}
+
+#[test]
+fn unchecked_cast_tuple() {
+    check(
+        "foo(Value) -> ({(Value :> integer()), identity(Value)} :> tuple()).",
+        expect![[r#"
+            foo(Value) ->
+                {
+                    Value,
+                    identity(
+                        Value
+                    )
+                }.
+        "#]],
+    );
+}
+
+#[test]
 fn invalid_ann_type() {
     check(
         r#"

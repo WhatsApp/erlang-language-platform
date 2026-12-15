@@ -1176,7 +1176,16 @@ impl<'a> Ctx<'a> {
             ast::Expr::ExprMax(expr_max) => self.lower_expr_max(expr_max, expr),
             ast::Expr::AnnType(ann) => {
                 let _ = self.lower_optional_type_expr(ann.ty());
-                self.alloc_expr(Expr::Missing, Some(expr))
+                if ann
+                    .syntax()
+                    .parent()
+                    .and_then(ast::ParenExpr::cast)
+                    .is_some()
+                {
+                    self.lower_optional_expr(ann.var().and_then(|var| var.var()).map(Into::into))
+                } else {
+                    self.alloc_expr(Expr::Missing, Some(expr))
+                }
             }
             ast::Expr::BinaryOpExpr(binary_op) => {
                 let lhs = self.lower_optional_expr(binary_op.lhs());

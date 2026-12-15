@@ -299,6 +299,26 @@ mod tests {
     }
 
     #[test]
+    fn detects_constant_value_in_dynamic_cast() {
+        check_diagnostics(
+            r#"
+         //- /src/map_comprehension_to_from_keys.erl
+         -module(map_comprehension_to_from_keys).
+         -define(UNCHECKED_CAST(Expr, Type), (Expr :> Type)).
+         -define(DYNAMIC_CAST(Expr), ?UNCHECKED_CAST(Expr, dynamic())).
+
+         keys(Keys) -> #{K => ?DYNAMIC_CAST({}) || K <- Keys}.
+         %%            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ weak: W0096: Map comprehension can be replaced with a call to maps:from_keys/2.
+         %%                                                 | 💡 Rewrite to use maps:from_keys/2
+         %%                                                 | 💡 <suppression>
+
+         keys_as_values(Keys) -> #{K => ?DYNAMIC_CAST(K) || K <- Keys}.
+         computed_values(Keys) -> #{K => ?DYNAMIC_CAST(make_ref()) || K <- Keys}.
+            "#,
+        )
+    }
+
+    #[test]
     fn detects_signed_number_and_binary_values() {
         check_diagnostics(
             r#"
