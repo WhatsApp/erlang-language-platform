@@ -12,8 +12,8 @@
 //!
 //! warn on code of the form `maps:from_list([{K,V} || {K,V} <- L])` and suggest `#{K => V || {K, V} <- L]}`
 //!
-//! warn on the multi-valued form `maps:from_list([{K1,V1}, {K2,V2} || X <- L])` and suggest
-//! `#{K1 => V1, K2 => V2 || X <- L}`
+//! on OTP 29 and later, also warn on the multi-valued form
+//! `maps:from_list([{K1,V1}, {K2,V2} || X <- L])` and suggest `#{K1 => V1, K2 => V2 || X <- L}`
 
 use std::sync::LazyLock;
 
@@ -22,6 +22,7 @@ use elp_ide_db::elp_base_db::FileId;
 use elp_ide_db::source_change::SourceChangeBuilder;
 use elp_ide_ssr::Match;
 use elp_ide_ssr::SubId;
+use elp_project_model::otp::Otp;
 use elp_syntax::AstNode;
 use elp_syntax::TextRange;
 use hir::AnyExprId;
@@ -83,7 +84,7 @@ impl SsrPatternsLinter for UnnecessaryMapFromListAroundComprehensionLinter {
     fn patterns(&self) -> &'static [(String, Self::Context)] {
         static PATTERNS: LazyLock<Vec<(String, (Template, GeneratorStrictness))>> = LazyLock::new(
             || {
-                vec![
+                let mut patterns = vec![
                     (
                         format!(
                             "ssr: maps:from_list([{{{KEY_VAR},{VALUE_VAR}}} || {BINDING_VAR} <- {GENERATOR_VAR}, {CONDS_GLOB}])."
@@ -96,19 +97,24 @@ impl SsrPatternsLinter for UnnecessaryMapFromListAroundComprehensionLinter {
                         ),
                         (Template::Single, GeneratorStrictness::Strict),
                     ),
-                    (
-                        format!(
-                            "ssr: maps:from_list([{PAIRS_GLOB} || {BINDING_VAR} <- {GENERATOR_VAR}, {CONDS_GLOB}])."
+                ];
+                if Otp::supports_multi_valued_comprehensions() {
+                    patterns.extend([
+                        (
+                            format!(
+                                "ssr: maps:from_list([{PAIRS_GLOB} || {BINDING_VAR} <- {GENERATOR_VAR}, {CONDS_GLOB}])."
+                            ),
+                            (Template::Multi, GeneratorStrictness::NonStrict),
                         ),
-                        (Template::Multi, GeneratorStrictness::NonStrict),
-                    ),
-                    (
-                        format!(
-                            "ssr: maps:from_list([{PAIRS_GLOB} || {BINDING_VAR} <:- {GENERATOR_VAR}, {CONDS_GLOB}])."
+                        (
+                            format!(
+                                "ssr: maps:from_list([{PAIRS_GLOB} || {BINDING_VAR} <:- {GENERATOR_VAR}, {CONDS_GLOB}])."
+                            ),
+                            (Template::Multi, GeneratorStrictness::Strict),
                         ),
-                        (Template::Multi, GeneratorStrictness::Strict),
-                    ),
-                ]
+                    ]);
+                }
+                patterns
             },
         );
 
@@ -260,6 +266,7 @@ static CONDS_GLOB: &str = "_@@Conds";
 #[cfg(test)]
 mod tests {
 
+    use elp_project_model::otp::Otp;
     use expect_test::Expect;
     use expect_test::expect;
 
@@ -279,6 +286,20 @@ mod tests {
     #[track_caller]
     fn check_fix(fixture_before: &str, fixture_after: Expect) {
         tests::check_fix(fixture_before, fixture_after)
+    }
+
+    #[track_caller]
+    fn check_multi_valued_diagnostics(fixture: &str) {
+        if Otp::supports_multi_valued_comprehensions() {
+            check_diagnostics(fixture)
+        }
+    }
+
+    #[track_caller]
+    fn check_multi_valued_fix(fixture_before: &str, fixture_after: Expect) {
+        if Otp::supports_multi_valued_comprehensions() {
+            check_fix(fixture_before, fixture_after)
+        }
     }
 
     #[test]
@@ -443,7 +464,7 @@ mod tests {
 
     #[test]
     fn detects_unnecessary_maps_from_list_around_multi_valued_comprehension() {
-        check_diagnostics(
+        check_multi_valued_diagnostics(
             r#"
          //- /src/unnecessary_maps_from_list_around_comprehension.erl
          -module(unnecessary_maps_from_list_around_comprehension).
@@ -458,8 +479,23 @@ mod tests {
     }
 
     #[test]
+    fn ignores_multi_valued_comprehension_before_otp_29() {
+        if !Otp::supports_multi_valued_comprehensions() {
+            check_diagnostics(
+                r#"
+         //- /src/unnecessary_maps_from_list_around_comprehension.erl
+         -module(unnecessary_maps_from_list_around_comprehension).
+
+         % elp:ignore W0017 (undefined_function)
+         fn(List) -> maps:from_list([{K, V}, {V, K} || {K,V} <- List]).
+            "#,
+            )
+        }
+    }
+
+    #[test]
     fn ignores_multi_valued_comprehension_when_an_element_is_not_syntactically_a_pair() {
-        check_diagnostics(
+        check_multi_valued_diagnostics(
             r#"
          //- /src/unnecessary_maps_from_list_around_comprehension.erl
          -module(unnecessary_maps_from_list_around_comprehension).
@@ -474,7 +510,7 @@ mod tests {
     fn ignores_multi_valued_comprehension_with_comment_in_a_pair() {
         // The fix rebuilds each pair from its key and value, so a comment
         // between them would be lost -- decline.
-        check_diagnostics(
+        check_multi_valued_diagnostics(
             r#"
          //- /src/unnecessary_maps_from_list_around_comprehension.erl
          -module(unnecessary_maps_from_list_around_comprehension).
@@ -488,7 +524,7 @@ mod tests {
 
     #[test]
     fn fixes_unnecessary_maps_from_list_around_multi_valued_comprehension() {
-        check_fix(
+        check_multi_valued_fix(
             r#"
          //- /src/unnecessary_maps_from_list_around_comprehension.erl
          -module(unnecessary_maps_from_list_around_comprehension).
@@ -507,7 +543,7 @@ mod tests {
 
     #[test]
     fn fixes_unnecessary_maps_from_list_around_multi_valued_comprehension_strict_with_guard() {
-        check_fix(
+        check_multi_valued_fix(
             r#"
          //- /src/unnecessary_maps_from_list_around_comprehension.erl
          -module(unnecessary_maps_from_list_around_comprehension).
@@ -526,7 +562,7 @@ mod tests {
 
     #[test]
     fn fixes_multi_valued_comprehension_preserving_comment_in_generator() {
-        check_fix(
+        check_multi_valued_fix(
             r#"
          //- /src/unnecessary_maps_from_list_around_comprehension.erl
          -module(unnecessary_maps_from_list_around_comprehension).
@@ -547,7 +583,7 @@ mod tests {
 
     #[test]
     fn fixes_multi_valued_comprehension_with_parenthesized_pair() {
-        check_fix(
+        check_multi_valued_fix(
             r#"
          //- /src/unnecessary_maps_from_list_around_comprehension.erl
          -module(unnecessary_maps_from_list_around_comprehension).
@@ -567,7 +603,7 @@ mod tests {
     #[test]
     fn ignores_multi_valued_comprehension_with_macro_element() {
         // The lint does not rewrite across a macro boundary.
-        check_diagnostics(
+        check_multi_valued_diagnostics(
             r#"
          //- /src/unnecessary_maps_from_list_around_comprehension.erl
          -module(unnecessary_maps_from_list_around_comprehension).
@@ -581,7 +617,7 @@ mod tests {
 
     #[test]
     fn ignores_multi_valued_comprehension_with_second_generator() {
-        check_diagnostics(
+        check_multi_valued_diagnostics(
             r#"
          //- /src/unnecessary_maps_from_list_around_comprehension.erl
          -module(unnecessary_maps_from_list_around_comprehension).
@@ -596,7 +632,7 @@ mod tests {
     fn ignores_multi_valued_comprehension_with_comment_between_filters() {
         // The fix copies each filter on its own, so a comment between two
         // filters would be lost -- decline.
-        check_diagnostics(
+        check_multi_valued_diagnostics(
             r#"
          //- /src/unnecessary_maps_from_list_around_comprehension.erl
          -module(unnecessary_maps_from_list_around_comprehension).
