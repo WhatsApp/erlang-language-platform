@@ -11,12 +11,23 @@
 //! Lint: unnecessary_map_from_list_around_comprehension
 //!
 //! warn on code of the form `maps:from_list([{K,V} || {K,V} <- L])` and suggest `#{K => V || {K, V} <- L]}`
+//!
+//! warn on the multi-valued form `maps:from_list([{K1,V1}, {K2,V2} || X <- L])` and suggest
+//! `#{K1 => V1, K2 => V2 || X <- L}`
 
 use std::sync::LazyLock;
 
 use elp_ide_db::DiagnosticCode;
 use elp_ide_db::elp_base_db::FileId;
 use elp_ide_db::source_change::SourceChangeBuilder;
+use elp_ide_ssr::Match;
+use elp_ide_ssr::SubId;
+use elp_syntax::AstNode;
+use elp_syntax::TextRange;
+use hir::AnyExprId;
+use hir::Body;
+use hir::Expr;
+use hir::ExprId;
 use hir::Semantic;
 use hir::fold::MacroStrategy;
 use hir::fold::ParenStrategy;
@@ -50,8 +61,17 @@ pub enum GeneratorStrictness {
     NonStrict,
 }
 
+/// What the list comprehension emits in each iteration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Template {
+    /// One `{Key, Value}` tuple.
+    Single,
+    /// Two or more `{Key, Value}` tuples, as a multi-valued comprehension.
+    Multi,
+}
+
 impl SsrPatternsLinter for UnnecessaryMapFromListAroundComprehensionLinter {
-    type Context = GeneratorStrictness;
+    type Context = (Template, GeneratorStrictness);
 
     fn strategy(&self) -> Strategy {
         Strategy {
@@ -61,53 +81,93 @@ impl SsrPatternsLinter for UnnecessaryMapFromListAroundComprehensionLinter {
     }
 
     fn patterns(&self) -> &'static [(String, Self::Context)] {
-        static PATTERNS: LazyLock<Vec<(String, GeneratorStrictness)>> = LazyLock::new(|| {
-            vec![
-                (
-                    format!(
-                        "ssr: maps:from_list([{{{KEY_VAR},{VALUE_VAR}}} || {BINDING_VAR} <- {GENERATOR_VAR}, {CONDS_GLOB}])."
+        static PATTERNS: LazyLock<Vec<(String, (Template, GeneratorStrictness))>> = LazyLock::new(
+            || {
+                vec![
+                    (
+                        format!(
+                            "ssr: maps:from_list([{{{KEY_VAR},{VALUE_VAR}}} || {BINDING_VAR} <- {GENERATOR_VAR}, {CONDS_GLOB}])."
+                        ),
+                        (Template::Single, GeneratorStrictness::NonStrict),
                     ),
-                    GeneratorStrictness::NonStrict,
-                ),
-                (
-                    format!(
-                        "ssr: maps:from_list([{{{KEY_VAR},{VALUE_VAR}}} || {BINDING_VAR} <:- {GENERATOR_VAR}, {CONDS_GLOB}])."
+                    (
+                        format!(
+                            "ssr: maps:from_list([{{{KEY_VAR},{VALUE_VAR}}} || {BINDING_VAR} <:- {GENERATOR_VAR}, {CONDS_GLOB}])."
+                        ),
+                        (Template::Single, GeneratorStrictness::Strict),
                     ),
-                    GeneratorStrictness::Strict,
-                ),
-            ]
-        });
+                    (
+                        format!(
+                            "ssr: maps:from_list([{PAIRS_GLOB} || {BINDING_VAR} <- {GENERATOR_VAR}, {CONDS_GLOB}])."
+                        ),
+                        (Template::Multi, GeneratorStrictness::NonStrict),
+                    ),
+                    (
+                        format!(
+                            "ssr: maps:from_list([{PAIRS_GLOB} || {BINDING_VAR} <:- {GENERATOR_VAR}, {CONDS_GLOB}])."
+                        ),
+                        (Template::Multi, GeneratorStrictness::Strict),
+                    ),
+                ]
+            },
+        );
 
         &PATTERNS
     }
 
     fn is_match_valid(
         &self,
-        _context: &Self::Context,
-        matched: &elp_ide_ssr::Match,
+        (template, _strictness): &Self::Context,
+        matched: &Match,
         ctx: &LinterContext,
     ) -> Option<bool> {
-        // A comment inside a placeholder is spliced verbatim into the fix, so
-        // only decline when a comment sits in the surrounding syntax the fix
-        // rewrites away.
-        if let Some(comments) = matched.comments_outside_placeholders(ctx.sema)
-            && !comments.is_empty()
-        {
-            return None;
-        }
-        Some(true)
+        let template_ranges = match template {
+            Template::Single => vec![
+                matched.placeholder_range(KEY_VAR)?,
+                matched.placeholder_range(VALUE_VAR)?,
+            ],
+            Template::Multi => {
+                let body = matched.matched_node_body.get_body(ctx.sema)?;
+                let Some(pairs) = template_pairs(&body, matched) else {
+                    return Some(false);
+                };
+                pairs
+                    .iter()
+                    .flat_map(|(key, value)| [*key, *value])
+                    .map(|id| Some(body.range_for_any(ctx.sema, AnyExprId::Expr(id))?.range))
+                    .collect::<Option<Vec<_>>>()?
+            }
+        };
+        Some(comments_are_kept(ctx.sema, matched, &template_ranges))
     }
 
     fn fixes(
         &self,
-        strictness: &Self::Context,
-        matched: &elp_ide_ssr::Match,
+        (template, strictness): &Self::Context,
+        matched: &Match,
         ctx: &LinterContext,
     ) -> Option<Vec<elp_ide_assists::Assist>> {
         let inefficient_comprehension_range = matched.range.range;
         let binding = matched.placeholder_text(ctx.sema, BINDING_VAR)?;
-        let key = matched.placeholder_text(ctx.sema, KEY_VAR)?;
-        let value = matched.placeholder_text(ctx.sema, VALUE_VAR)?;
+        let associations = match template {
+            Template::Single => {
+                let key = matched.placeholder_text(ctx.sema, KEY_VAR)?;
+                let value = matched.placeholder_text(ctx.sema, VALUE_VAR)?;
+                format!("{key} => {value}")
+            }
+            Template::Multi => {
+                let body = matched.matched_node_body.get_body(ctx.sema)?;
+                template_pairs(&body, matched)?
+                    .iter()
+                    .map(|(key, value)| {
+                        let key = body.text_for_any(ctx.sema, AnyExprId::Expr(*key))?;
+                        let value = body.text_for_any(ctx.sema, AnyExprId::Expr(*value))?;
+                        Some(format!("{key} => {value}"))
+                    })
+                    .collect::<Option<Vec<_>>>()?
+                    .join(", ")
+            }
+        };
         let generator = matched.placeholder_text(ctx.sema, GENERATOR_VAR)?;
         let conds = matched.placeholder_texts(ctx.sema, CONDS_GLOB)?;
 
@@ -122,7 +182,7 @@ impl SsrPatternsLinter for UnnecessaryMapFromListAroundComprehensionLinter {
             GeneratorStrictness::NonStrict => "<-",
         };
         let direct_comprehension =
-            format!("#{{ {key} => {value} || {binding} {arrow} {generator}{conds_str} }}");
+            format!("#{{ {associations} || {binding} {arrow} {generator}{conds_str} }}");
         builder.replace(inefficient_comprehension_range, direct_comprehension);
         let fixes = vec![fix(
             "unnecessary_map_from_list_around_comprehension",
@@ -134,6 +194,59 @@ impl SsrPatternsLinter for UnnecessaryMapFromListAroundComprehensionLinter {
     }
 }
 
+/// The key and value of each element of a multi-valued template, when every
+/// element is syntactically a `{Key, Value}` tuple. A single element is left to
+/// the `Template::Single` patterns.
+fn template_pairs(body: &Body, matched: &Match) -> Option<Vec<(ExprId, ExprId)>> {
+    let elements = matched.placeholder_glob_subids(PAIRS_GLOB)?;
+    if elements.len() < 2 {
+        return None;
+    }
+    // Look through parentheses but not into macros, as the patterns do.
+    let body = body.index_with_strategy(LINTER.strategy());
+    elements
+        .iter()
+        .map(|element| {
+            let SubId::AnyExprId(AnyExprId::Expr(expr_id)) = element else {
+                return None;
+            };
+            let Expr::Tuple { exprs } = &body[*expr_id] else {
+                return None;
+            };
+            let [key, value] = exprs.as_slice() else {
+                return None;
+            };
+            Some((*key, *value))
+        })
+        .collect()
+}
+
+/// Whether the fix keeps every comment in the match. The fix copies the keys,
+/// the values, the binding, the generator and each filter verbatim, and
+/// rebuilds the syntax around them, so a comment anywhere else would be lost.
+fn comments_are_kept(sema: &Semantic, matched: &Match, template_ranges: &[TextRange]) -> bool {
+    let kept: Vec<TextRange> = template_ranges
+        .iter()
+        .copied()
+        .chain(matched.placeholder_range(BINDING_VAR))
+        .chain(matched.placeholder_range(GENERATOR_VAR))
+        .chain(
+            matched
+                .placeholder_glob_ranges(sema, CONDS_GLOB)
+                .unwrap_or_default(),
+        )
+        .collect();
+    matched
+        .comments(sema)
+        .unwrap_or_default()
+        .iter()
+        .all(|comment| {
+            let range = comment.syntax().text_range();
+            kept.iter()
+                .any(|kept_range| kept_range.contains_range(range))
+        })
+}
+
 pub(crate) static LINTER: UnnecessaryMapFromListAroundComprehensionLinter =
     UnnecessaryMapFromListAroundComprehensionLinter;
 
@@ -141,6 +254,7 @@ static GENERATOR_VAR: &str = "_@Generator";
 static BINDING_VAR: &str = "_@Binding";
 static KEY_VAR: &str = "_@Key";
 static VALUE_VAR: &str = "_@Value";
+static PAIRS_GLOB: &str = "_@@Pairs";
 static CONDS_GLOB: &str = "_@@Conds";
 
 #[cfg(test)]
@@ -323,6 +437,189 @@ mod tests {
          % elp:ignore W0017 (undefined_function)
          fn(List) -> maps:from_list( % keep me
                                     [{K, V} || {K,V} <- List]).
+            "#,
+        )
+    }
+
+    #[test]
+    fn detects_unnecessary_maps_from_list_around_multi_valued_comprehension() {
+        check_diagnostics(
+            r#"
+         //- /src/unnecessary_maps_from_list_around_comprehension.erl
+         -module(unnecessary_maps_from_list_around_comprehension).
+
+         % elp:ignore W0017 (undefined_function)
+         fn(List) -> maps:from_list([{K, V}, {V, K} || {K,V} <- List]).
+         %%          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ weak: W0036: Unnecessary intermediate list allocated.
+         %%                                                          | 💡 Rewrite to construct the map directly from the comprehension
+         %%                                                          | 💡 <suppression>
+            "#,
+        )
+    }
+
+    #[test]
+    fn ignores_multi_valued_comprehension_when_an_element_is_not_syntactically_a_pair() {
+        check_diagnostics(
+            r#"
+         //- /src/unnecessary_maps_from_list_around_comprehension.erl
+         -module(unnecessary_maps_from_list_around_comprehension).
+
+         % elp:ignore W0017 (undefined_function)
+         fn(List) -> maps:from_list([{K, V}, Pair || {K,V} = Pair <- List]).
+            "#,
+        )
+    }
+
+    #[test]
+    fn ignores_multi_valued_comprehension_with_comment_in_a_pair() {
+        // The fix rebuilds each pair from its key and value, so a comment
+        // between them would be lost -- decline.
+        check_diagnostics(
+            r#"
+         //- /src/unnecessary_maps_from_list_around_comprehension.erl
+         -module(unnecessary_maps_from_list_around_comprehension).
+
+         % elp:ignore W0017 (undefined_function)
+         fn(List) -> maps:from_list([{K, % keep me
+                                      V}, {V, K} || {K,V} <- List]).
+            "#,
+        )
+    }
+
+    #[test]
+    fn fixes_unnecessary_maps_from_list_around_multi_valued_comprehension() {
+        check_fix(
+            r#"
+         //- /src/unnecessary_maps_from_list_around_comprehension.erl
+         -module(unnecessary_maps_from_list_around_comprehension).
+
+         % elp:ignore W0017 (undefined_function)
+         fn(List) -> maps:from_l~ist([{K, V}, {V, K} || {K,V} <- List]).
+         "#,
+            expect![[r#"
+                -module(unnecessary_maps_from_list_around_comprehension).
+
+                % elp:ignore W0017 (undefined_function)
+                fn(List) -> #{ K => V, V => K || {K,V} <- List }.
+            "#]],
+        )
+    }
+
+    #[test]
+    fn fixes_unnecessary_maps_from_list_around_multi_valued_comprehension_strict_with_guard() {
+        check_fix(
+            r#"
+         //- /src/unnecessary_maps_from_list_around_comprehension.erl
+         -module(unnecessary_maps_from_list_around_comprehension).
+
+         % elp:ignore W0017 (undefined_function)
+         fn(List) -> maps:from_l~ist([{K, V}, {V, K}, {K + V, V - K} || {K,V} <:- List, V > 8]).
+         "#,
+            expect![[r#"
+                -module(unnecessary_maps_from_list_around_comprehension).
+
+                % elp:ignore W0017 (undefined_function)
+                fn(List) -> #{ K => V, V => K, K + V => V - K || {K,V} <:- List, V > 8 }.
+            "#]],
+        )
+    }
+
+    #[test]
+    fn fixes_multi_valued_comprehension_preserving_comment_in_generator() {
+        check_fix(
+            r#"
+         //- /src/unnecessary_maps_from_list_around_comprehension.erl
+         -module(unnecessary_maps_from_list_around_comprehension).
+
+         % elp:ignore W0017 (undefined_function)
+         fn() -> maps:from_l~ist([{K, V}, {V, K} || {K,V} <- [{1, 2}, % keep me
+                                                              {3, 4}]]).
+         "#,
+            expect![[r#"
+                -module(unnecessary_maps_from_list_around_comprehension).
+
+                % elp:ignore W0017 (undefined_function)
+                fn() -> #{ K => V, V => K || {K,V} <- [{1, 2}, % keep me
+                                                                     {3, 4}] }.
+            "#]],
+        )
+    }
+
+    #[test]
+    fn fixes_multi_valued_comprehension_with_parenthesized_pair() {
+        check_fix(
+            r#"
+         //- /src/unnecessary_maps_from_list_around_comprehension.erl
+         -module(unnecessary_maps_from_list_around_comprehension).
+
+         % elp:ignore W0017 (undefined_function)
+         fn(List) -> maps:from_l~ist([({K, V}), {V, K} || {K,V} <- List]).
+         "#,
+            expect![[r#"
+                -module(unnecessary_maps_from_list_around_comprehension).
+
+                % elp:ignore W0017 (undefined_function)
+                fn(List) -> #{ K => V, V => K || {K,V} <- List }.
+            "#]],
+        )
+    }
+
+    #[test]
+    fn ignores_multi_valued_comprehension_with_macro_element() {
+        // The lint does not rewrite across a macro boundary.
+        check_diagnostics(
+            r#"
+         //- /src/unnecessary_maps_from_list_around_comprehension.erl
+         -module(unnecessary_maps_from_list_around_comprehension).
+         -define(PAIR(K, V), {K, V}).
+
+         % elp:ignore W0017 (undefined_function)
+         fn(List) -> maps:from_list([?PAIR(K, V), {V, K} || {K,V} <- List]).
+            "#,
+        )
+    }
+
+    #[test]
+    fn ignores_multi_valued_comprehension_with_second_generator() {
+        check_diagnostics(
+            r#"
+         //- /src/unnecessary_maps_from_list_around_comprehension.erl
+         -module(unnecessary_maps_from_list_around_comprehension).
+
+         % elp:ignore W0017 (undefined_function)
+         fn(Ks, Vs) -> maps:from_list([{K, V}, {V, K} || K <- Ks, V <- Vs]).
+            "#,
+        )
+    }
+
+    #[test]
+    fn ignores_multi_valued_comprehension_with_comment_between_filters() {
+        // The fix copies each filter on its own, so a comment between two
+        // filters would be lost -- decline.
+        check_diagnostics(
+            r#"
+         //- /src/unnecessary_maps_from_list_around_comprehension.erl
+         -module(unnecessary_maps_from_list_around_comprehension).
+
+         % elp:ignore W0017 (undefined_function)
+         fn(List) -> maps:from_list([{K, V}, {V, K} || {K,V} <- List, K > 1, % keep me
+                                                        V > 2]).
+            "#,
+        )
+    }
+
+    #[test]
+    fn ignores_unnecessary_maps_from_list_with_comment_between_filters() {
+        // The fix copies each filter on its own, so a comment between two
+        // filters would be lost -- decline.
+        check_diagnostics(
+            r#"
+         //- /src/unnecessary_maps_from_list_around_comprehension.erl
+         -module(unnecessary_maps_from_list_around_comprehension).
+
+         % elp:ignore W0017 (undefined_function)
+         fn(List) -> maps:from_list([{K, V} || {K,V} <- List, K > 1, % keep me
+                                                V > 2]).
             "#,
         )
     }
