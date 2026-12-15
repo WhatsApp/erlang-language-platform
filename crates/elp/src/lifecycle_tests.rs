@@ -396,6 +396,40 @@ fn a_disk_change_does_not_replace_an_open_document() {
 }
 
 #[test]
+fn a_dirty_open_document_wins_over_disk_with_different_path_case() {
+    let project = TestProject::new(&[
+        ("src/a.erl", "-module(a).\ndisk() -> ok.\n"),
+        ("src/b.erl", "-module(b).\ndisk() -> ok.\n"),
+    ]);
+    let (a, b) = (project.path("src/a.erl"), project.path("src/b.erl"));
+    let client_a = project.path("SRC/A.erl");
+
+    // This regression only applies to case-insensitive filesystems.
+    if dunce::canonicalize(client_a.as_path()).is_err() {
+        return;
+    }
+
+    let mut server = TestServer::start(&project);
+    server.open(&client_a, "-module(a).\nopened() -> ok.\n");
+
+    let symbols = server.wait_for("loading", |server| server.symbols(&a));
+    assert_eq_expected!(vec!["opened/0"], symbols);
+
+    project.write("src/a.erl", "-module(a).\nchanged() -> ok.\n");
+    project.write("src/b.erl", "-module(b).\nchanged() -> ok.\n");
+    server.files_changed(&[(&a, FileChangeType::Changed), (&b, FileChangeType::Changed)]);
+
+    // Wait until the loader has processed the other file as a synchronization point.
+    server.wait_for("b to change", |server| {
+        server
+            .symbols(&b)
+            .filter(|symbols| symbols == &["changed/0"])
+    });
+
+    assert_eq_expected!(Some(vec!["opened/0".to_string()]), server.symbols(&a));
+}
+
+#[test]
 fn closing_a_document_falls_back_to_disk() {
     let project = TestProject::new(&[("src/a.erl", "-module(a).\ndisk() -> ok.\n")]);
     let mut server = TestServer::start(&project);

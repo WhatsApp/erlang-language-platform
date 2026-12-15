@@ -611,7 +611,8 @@ impl Server {
                 };
                 let version = convert::vfs_path(&uri)
                     .ok()
-                    .and_then(|path| self.mem_docs.read().get(&path).cloned())
+                    .and_then(|path| self.file_map.file_id(&path))
+                    .and_then(|file_id| self.mem_docs.read().get(&file_id).cloned())
                     .map(|d| d.version);
                 if version.is_none() {
                     // File is not in mem_docs, clear all but
@@ -726,11 +727,14 @@ impl Server {
                 if let Ok(path) = convert::abs_path(&params.text_document.uri) {
                     let vfs_path = VfsPath::from(path.clone());
                     let bytes = params.text_document.text.into_bytes();
+                    let file_id = this
+                        .file_map
+                        .intern(this.analysis_host.raw_database(), vfs_path.clone());
                     let already_exists = this
                         .mem_docs
                         .write()
                         .insert(
-                            vfs_path.clone(),
+                            file_id,
                             DocumentData::new(params.text_document.version, bytes.clone()),
                         )
                         .is_err();
@@ -739,9 +743,6 @@ impl Server {
                         log::error!("duplicate DidOpenTextDocument: {vfs_path}");
                     }
 
-                    let file_id = this
-                        .file_map
-                        .intern(this.analysis_host.raw_database(), vfs_path.clone());
                     this.pending_changes.insert(vfs_path, Some(bytes));
                     // Make a list of files that are freshly opened so
                     // diagnostics are generated for them, even if their
@@ -764,8 +765,12 @@ impl Server {
                         .text_document_identifier
                         .uri,
                 ) {
+                    let Some(file_id) = this.file_map.file_id(&path) else {
+                        tracing::error!(?path, "DidChangeTextDocument for an unknown file");
+                        return Ok(());
+                    };
                     let mut mem_docs = this.mem_docs.write();
-                    let Some(DocumentData { version, data }) = mem_docs.get_mut(&path) else {
+                    let Some(DocumentData { version, data }) = mem_docs.get_mut(&file_id) else {
                         tracing::error!(?path, "unexpected DidChangeTextDocument");
                         return Ok(());
                     };
@@ -790,7 +795,10 @@ impl Server {
                 let analysis = this.snapshot().analysis;
                 let mut diagnostics = Vec::new();
                 if let Ok(path) = convert::vfs_path(&uri) {
-                    if this.mem_docs.write().remove(&path).is_err() {
+                    let file_id = this.file_map.file_id(&path);
+                    if file_id
+                        .is_none_or(|file_id| this.mem_docs.write().remove(&file_id).is_err())
+                    {
                         tracing::error!("orphan DidCloseTextDocument: {}", path);
                         log::error!("unexpected DidCloseTextDocument: {path}");
                     }
@@ -799,7 +807,7 @@ impl Server {
                         this.vfs_loader.handle.invalidate(path.to_path_buf());
                     }
 
-                    if let Some(file_id) = this.file_map.file_id(&path)
+                    if let Some(file_id) = file_id
                         && analysis.file_exists(file_id)
                     {
                         Arc::make_mut(&mut this.diagnostics)
@@ -844,8 +852,9 @@ impl Server {
                     // Note: we only receive DidSaveTextDocument notifications for files that pass the filter
                     // in the TextDocumentRegistrationOptions setting at the beginning of main_loop.
                     let opened = convert::vfs_path(&change.uri)
-                        .map(|vfs_path| this.mem_docs.read().contains(&vfs_path))
-                        .unwrap_or(false);
+                        .ok()
+                        .and_then(|vfs_path| this.file_map.file_id(&vfs_path))
+                        .is_some_and(|file_id| this.mem_docs.read().contains(&file_id));
                     if opened {
                         this.eqwalizer_and_erlang_service_diagnostics_requested = true;
                         this.native_diagnostics_requested = true;
@@ -869,8 +878,9 @@ impl Server {
                     seen.insert(change.uri.clone(), change.kind);
                     if let Ok(path) = convert::abs_path(&change.uri) {
                         let opened = convert::vfs_path(&change.uri)
-                            .map(|vfs_path| this.mem_docs.read().contains(&vfs_path))
-                            .unwrap_or(false);
+                            .ok()
+                            .and_then(|vfs_path| this.file_map.file_id(&vfs_path))
+                            .is_some_and(|file_id| this.mem_docs.read().contains(&file_id));
                         log::info!(target: FILE_WATCH_LOGGER_NAME, "DidChangeWatchedFiles:{}:{}", opened, path);
                         // We process config changes here, because we do not register to receive
                         // DidSaveTextDocument notifiactions for these kinds of files
@@ -1008,7 +1018,10 @@ impl Server {
     fn on_loader_loaded(&mut self, files: Vec<(AbsPathBuf, Option<Vec<u8>>)>, changed: bool) {
         for (path, contents) in files {
             let path = VfsPath::from(path);
-            let opened = self.mem_docs.read().contains(&path);
+            let opened = self
+                .file_map
+                .file_id(&path)
+                .is_some_and(|file_id| self.mem_docs.read().contains(&file_id));
             if changed {
                 log::info!(target: FILE_WATCH_LOGGER_NAME, "VFS change:{}:{}", opened, path);
             }
@@ -1180,15 +1193,7 @@ impl Server {
     }
 
     fn opened_documents(&self) -> Vec<FileId> {
-        self.mem_docs
-            .read()
-            .iter()
-            .map(|path| {
-                self.file_map
-                    .file_id(path)
-                    .expect("an open document should be interned")
-            })
-            .collect()
+        self.mem_docs.read().iter().copied().collect()
     }
 
     fn update_native_diagnostics(&mut self, trigger: DiagnosticsTrigger) {

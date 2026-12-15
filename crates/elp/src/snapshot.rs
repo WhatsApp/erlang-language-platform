@@ -154,7 +154,8 @@ impl Snapshot {
 
     pub(crate) fn uri_file_version(&self, uri: &Uri) -> Option<i32> {
         let path = convert::vfs_path(uri).ok()?;
-        self.mem_docs.read().get(&path).map(|v| v.version)
+        let file_id = self.file_map.file_id(&path)?;
+        self.mem_docs.read().get(&file_id).map(|v| v.version)
     }
 
     pub(crate) fn line_endings(&self, id: FileId) -> LineEndings {
