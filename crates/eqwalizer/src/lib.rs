@@ -443,8 +443,13 @@ fn get_module_diagnostics(
         .ok_or(anyhow::Error::msg(format!(
             "no eqWAlizer handle for module {module}"
         )))?;
+    let is_test = db
+        .module_index(project)
+        .file_for_module(&ModuleName::new(&module))
+        .and_then(|file_id| db.is_test_suite_or_test_helper(file_id))
+        .unwrap_or(false);
     let mut handle = handle_mutex.lock();
-    handle.send(&MsgToEqWAlizer::ELPEnteringModule, db)?;
+    handle.send(&MsgToEqWAlizer::ELPEnteringModule { is_test }, db)?;
     match serve_eqwalizer(&mut handle, db, project, |msg, handle| match msg {
         MsgFromEqWAlizer::ValidateType { ty } => {
             log::debug!("received from eqwalizer: ValidateType");

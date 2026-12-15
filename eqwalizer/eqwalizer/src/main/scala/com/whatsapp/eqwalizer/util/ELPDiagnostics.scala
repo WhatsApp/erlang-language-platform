@@ -16,7 +16,7 @@ import com.whatsapp.eqwalizer.ast.{InvalidDiagnostics, Pos, Show}
 import com.whatsapp.eqwalizer.ast.stub.Db
 import com.whatsapp.eqwalizer.io.Ipc
 import com.whatsapp.eqwalizer.tc.TcDiagnostics.{RedundantFixme, TypeError}
-import com.whatsapp.eqwalizer.tc.{Options, TcDiagnostics, TypeInfo, noOptions}
+import com.whatsapp.eqwalizer.tc.{Options, TcDiagnostics, TypeInfo}
 import com.github.plokhotnyuk.jsoniter_scala.core.*
 import com.github.plokhotnyuk.jsoniter_scala.macros.{CodecMakerConfig, JsonCodecMaker}
 import com.whatsapp.eqwalizer.util.Diagnostic.Diagnostic
@@ -46,13 +46,11 @@ object ELPDiagnostics {
 
   def getDiagnosticsIpc(modules: Iterable[String]): Unit =
     try {
-      for { module <- modules } {
-        if (Ipc.shouldEqwalize(module)) {
-          Ipc.sendEqwalizingStart(module)
-          val diagnostics = getDiagnostics(module, noOptions)
-          Ipc.sendEqwalizingDone(module)
-          Ipc.finishEqwalization(Map(module -> diagnostics), Db.getLoadedModules().toList, TypeInfo.toIpc())
-        }
+      for { module <- modules; isTest <- Ipc.enteringModule(module) } {
+        Ipc.sendEqwalizingStart(module)
+        val diagnostics = getDiagnostics(module, Options(isTestModule = isTest))
+        Ipc.sendEqwalizingDone(module)
+        Ipc.finishEqwalization(Map(module -> diagnostics), Db.getLoadedModules().toList, TypeInfo.toIpc())
       }
       Ipc.sendDone(Map.empty, Map.empty)
     } catch {
