@@ -33,6 +33,7 @@ final class Elab(pipelineContext: PipelineContext) {
   private lazy val typeInfo = pipelineContext.typeInfo
   private lazy val diagnosticsInfo = pipelineContext.diagnosticsInfo
   private lazy val instantiate = pipelineContext.instantiate
+  private lazy val isTestModule = pipelineCtx.options.isTestModule
   private implicit val pipelineCtx: PipelineContext = pipelineContext
 
   def checkFun(f: FunDecl, spec: FunSpec): Unit = {
@@ -50,6 +51,7 @@ final class Elab(pipelineContext: PipelineContext) {
           Set.empty,
           resTy,
           checkCoverage = true,
+          checkCoverageInTest = true,
         )
       )
   }
@@ -78,6 +80,7 @@ final class Elab(pipelineContext: PipelineContext) {
       expected: Type = AnyType,
       checkReachability: Boolean = false,
       checkCoverage: Boolean = false,
+      checkCoverageInTest: Boolean = false,
   ): (Type, Env) = {
     val patVars = Vars.clausePatVars(clause)
     val env1 = util.enterScope(env0, patVars)
@@ -92,7 +95,7 @@ final class Elab(pipelineContext: PipelineContext) {
     val env5 = util.exitScope(env0, env4, exportedVars)
     if (subtype.gradualSubType(eType, NoneType)) (NoneType, env5.map { case (name, _) => name -> NoneType })
     else {
-      if (hasEmptyType && checkCoverage)
+      if (hasEmptyType && checkCoverage && (!isTestModule || checkCoverageInTest))
         diagnosticsInfo.add(ClauseNotCovered(clause.pos))
       (eType, env5)
     }
