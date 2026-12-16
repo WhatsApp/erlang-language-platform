@@ -48,6 +48,32 @@ fn parse_good_text(query: &str, expect: Expect) {
 }
 
 #[test]
+fn ssr_anonymous_single_occurrences_are_independent_and_uncaptured() {
+    assert_matches(
+        "ssr: audit:emit(_@_, _@_).",
+        "run() -> {audit:emit(first, different), audit:emit(same, same)}.",
+        &[
+            ("audit:emit(first, different)", &[]),
+            ("audit:emit(same, same)", &[]),
+        ],
+    );
+    assert_matches(
+        "ssr: {_@_, _@_}.",
+        "run({First, Different}) -> ok.",
+        &[("{First, Different}", &[])],
+    );
+}
+
+#[test]
+fn ssr_named_single_occurrences_still_enforce_equality() {
+    assert_matches(
+        "ssr: audit:emit(_@A, _@A).",
+        "run() -> {audit:emit(first, different), audit:emit(same, same)}.",
+        &[("audit:emit(same, same)", &[("_@A", &["same", "same"])])],
+    );
+}
+
+#[test]
 fn ssr_where_rejects_unbound_placeholders_in_all_operands() {
     for condition in [
         "_@Typo == nonexistent",
@@ -74,9 +100,10 @@ fn ssr_where_rejects_unbound_placeholders_in_all_operands() {
 }
 
 #[test]
-fn ssr_where_rejects_replacement_only_bindings() {
+fn ssr_where_rejects_replacement_only_and_anonymous_bindings() {
     for query in [
         "ssr: f(_@A) ==>> f(_@Typo) where is_atom(_@Typo).",
+        "ssr: f(_@_) where is_atom(_@_).",
         "ssr: f(_@A) where '@Typo' == nonexistent.",
         "ssr: f(_@A) where _@A == '@Typo'.",
         "ssr: f(_@A) where is_atom('@Typo').",

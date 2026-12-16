@@ -64,6 +64,7 @@ use hir::fold::FoldCtx;
 use hir::fold::MacroStrategy;
 use hir::fold::ParenStrategy;
 use hir::fold::ParentId;
+use hir::known;
 
 use crate::Condition;
 use crate::Conjunction;
@@ -129,6 +130,10 @@ impl SsrPlaceholder {
 
     pub fn is_glob(&self) -> bool {
         matches!(self.kind, PlaceholderKind::Glob)
+    }
+
+    pub(crate) fn is_anonymous(&self) -> bool {
+        self.kind == PlaceholderKind::Single && self.as_name() == *known::SSR_ANONYMOUS
     }
 
     pub(crate) fn from_expr(expr: &Expr) -> Option<Self> {
@@ -238,7 +243,7 @@ impl PlaceholderCache {
         bound.extend(self.placeholders_in_subtree(body, AnyExprId::Pat(ssr_body.pattern.pat)));
         for guard in where_clause.iter().flatten() {
             for placeholder in self.placeholders_in_subtree(body, AnyExprId::Expr(*guard)) {
-                if !bound.contains(&placeholder) {
+                if placeholder.is_anonymous() || !bound.contains(&placeholder) {
                     return Err(crate::SsrError::new(format!(
                         "Invalid `where` condition: placeholder `{}` is not bound by the search pattern",
                         placeholder.as_name()
@@ -1024,6 +1029,9 @@ impl<'a> Matcher<'a> {
                     // placeholder probably can't fail range
                     // validation, but just to be safe...
                     self.validate_range(&original_range)?;
+                    if placeholder.is_anonymous() {
+                        return Ok(true);
+                    }
 
                     // If there is already a match for the same
                     // placeholder, fail if they are not compatible.

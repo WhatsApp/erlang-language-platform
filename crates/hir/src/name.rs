@@ -254,6 +254,10 @@ pub mod known {
         };
     }
 
+    /// The anonymous single-node SSR placeholder; its spelling is not a Rust identifier.
+    pub static SSR_ANONYMOUS: std::sync::LazyLock<super::Name> =
+        std::sync::LazyLock::new(|| super::Name::new_inline("_@_"));
+
     known_names!(
         // predefined macros
         FILE,
