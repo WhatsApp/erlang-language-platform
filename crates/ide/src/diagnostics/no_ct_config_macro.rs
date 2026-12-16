@@ -85,6 +85,12 @@ impl SsrPatternsLinter for NoCtConfigMacroLinter {
         &PATTERNS
     }
 
+    fn restrict_fixes_to_written_source(&self) -> bool {
+        // This fix edits only the written callee and does not splice captures.
+        // A parameterized macro can source its captures from the use site.
+        false
+    }
+
     fn fixes(
         &self,
         _context: &Self::Context,

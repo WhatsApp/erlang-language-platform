@@ -547,6 +547,25 @@ fn ssr_atom_placeholder_distinct_ranges() {
 }
 
 #[test]
+fn ssr_single_capture_reads_text_from_included_macro_definition() {
+    assert_matches(
+        "ssr: audit:emit(_@Event, _@Payload).",
+        r#"
+//- /include/audit.hrl include_path:/include
+-define(SEND(Payload), audit:emit(header_event, Payload)).
+//- /src/m.erl
+-module(m).
+-include("audit.hrl").
+run() -> ~?SEND(payload).
+"#,
+        &[(
+            "?SEND(payload)",
+            &[("_@Event", &["header_event"]), ("_@Payload", &["payload"])],
+        )],
+    );
+}
+
+#[test]
 fn ssr_atom_placeholder_from_macro() {
     // A macro expanding to a record name should be matched correctly
     // because the ExprId tracks through the macro expansion.

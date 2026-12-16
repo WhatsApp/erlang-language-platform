@@ -1145,6 +1145,12 @@ pub(crate) trait SsrPatternsLinter: Linter {
         Some(true)
     }
 
+    /// Whole-match rewrites normally require written source and local captures.
+    /// A linter that independently validates its precise edit can opt out.
+    fn restrict_fixes_to_written_source(&self) -> bool {
+        true
+    }
+
     /// Calculate fixes for a specific match
     fn fixes(
         &self,
@@ -1203,9 +1209,12 @@ impl<T: SsrPatternsLinter> SsrPatternsDiagnostics for T {
         &self,
         ctx: &LinterContext,
         severity: LintSeverity,
-        _linter_config: &SsrPatternsLinterConfig,
+        linter_config: &SsrPatternsLinterConfig,
         include_fixes: bool,
     ) -> Vec<Diagnostic> {
+        let restrict_fixes = linter_config
+            .restrict_fixes_to_written_source
+            .unwrap_or_else(|| self.restrict_fixes_to_written_source());
         let mut res = Vec::new();
         for (pattern, context) in self.patterns() {
             let strategy = self.strategy();
@@ -1217,9 +1226,12 @@ impl<T: SsrPatternsLinter> SsrPatternsDiagnostics for T {
                 }
                 if Some(true) == self.is_match_valid(context, matched, ctx) {
                     let message = self.pattern_description(context);
-                    let fixes = include_fixes
-                        .then(|| self.fixes(context, matched, ctx))
-                        .flatten();
+                    let can_fix = include_fixes
+                        && (!restrict_fixes
+                            || matched
+                                .written_replacement_range(ctx.sema, ctx.file_id, strategy.macros)
+                                .is_some());
+                    let fixes = can_fix.then(|| self.fixes(context, matched, ctx)).flatten();
                     let categories = self.add_categories(context);
                     let range = match self.range(ctx, matched) {
                         None => matched.range.range,
@@ -1878,6 +1890,7 @@ pub struct ErlangServiceConfig {
 }
 
 #[derive(Deserialize, Serialize, Default, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct FunctionCallLinterConfig {
     include: Option<Vec<FunctionMatch>>,
     exclude: Option<Vec<FunctionMatch>>,
@@ -1911,12 +1924,18 @@ impl FunctionCallLinterConfig {
 }
 
 #[derive(Deserialize, Serialize, Default, Debug, Clone)]
-pub struct SsrPatternsLinterConfig {}
+#[serde(deny_unknown_fields)]
+pub struct SsrPatternsLinterConfig {
+    restrict_fixes_to_written_source: Option<bool>,
+}
 
 impl SsrPatternsLinterConfig {
-    /// Merges this SsrPatternsLinterConfig with another (trivial since it's empty).
-    pub fn merge(self, _other: SsrPatternsLinterConfig) -> SsrPatternsLinterConfig {
-        self
+    pub fn merge(self, other: SsrPatternsLinterConfig) -> SsrPatternsLinterConfig {
+        SsrPatternsLinterConfig {
+            restrict_fixes_to_written_source: other
+                .restrict_fixes_to_written_source
+                .or(self.restrict_fixes_to_written_source),
+        }
     }
 }
 
@@ -1928,8 +1947,8 @@ pub enum LinterTraitConfig {
 }
 
 impl LinterTraitConfig {
-    /// Merges this LinterTraitConfig with another. Only merges if both are the same variant.
-    /// If variants differ, returns the other config.
+    /// Merges this LinterTraitConfig with another. An empty overlay leaves
+    /// the base alone; a nonempty overlay of a different kind takes precedence.
     pub fn merge(self, other: LinterTraitConfig) -> LinterTraitConfig {
         match (self, other) {
             (
@@ -1940,8 +1959,19 @@ impl LinterTraitConfig {
                 LinterTraitConfig::SsrPatternsLinterConfig(self_config),
                 LinterTraitConfig::SsrPatternsLinterConfig(other_config),
             ) => LinterTraitConfig::SsrPatternsLinterConfig(self_config.merge(other_config)),
-            // If variants differ, other takes precedence
+            (base, overlay) if overlay.is_empty() => base,
             (_, other) => other,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::FunctionCallLinterConfig(config) => {
+                config.include.is_none() && config.exclude.is_none()
+            }
+            Self::SsrPatternsLinterConfig(config) => {
+                config.restrict_fixes_to_written_source.is_none()
+            }
         }
     }
 }
@@ -3786,6 +3816,129 @@ mod tests {
     use crate::tests::check_diagnostics_with_config_and_ad_hoc;
     use crate::tests::check_diagnostics_with_config_and_extra;
     use crate::tests::check_specific_fix;
+
+    #[test]
+    fn ssr_whole_match_fixes_require_written_source() {
+        for (code, expression) in [
+            ("W0028", "length(lists:flatten([[X], [b]]))"),
+            ("W0029", "hd(lists:reverse([a, X]))"),
+            ("W0033", "lists:zip(lists:seq(2, length([a, X])), [a, X])"),
+            (
+                "W0035",
+                "lists:foldl(fun({K, V}, Acc) -> Acc#{K => V} end, #{}, [{a, X}])",
+            ),
+            ("W0056", "lists:reverse([X, a]) ++ [b]"),
+            (
+                "W0065",
+                "case length([a, X]) of 0 -> empty; _ -> non_empty end",
+            ),
+            ("W0069", "X and true"),
+            ("W0070", "[A + 1 || A <- [B * 2 || B <- [X, 2]]]"),
+            ("W0072", "string:lowercase(binary:encode_hex(<<X>>))"),
+            // @fb-only: ("WA034", "ct_helper:setup_many([], [{key, X}])"),
+        ] {
+            let config = DiagnosticsConfig::default()
+                .configure_diagnostics(&LintConfig::default(), &[code.to_owned()], &[])
+                .unwrap()
+                .set_experimental(true);
+            let fixture_header = format!(
+                "//- /include/macros.hrl include_path:/include\n-define(HEADER(X), {expression}).\n\
+                 //- /src/probe.erl\n-module(probe).\n-include(\"macros.hrl\").\n\
+                 -define(LOCAL(X), {expression}).\n"
+            );
+            for (body, expected_fix) in [
+                ("?HEADER(X)", false),
+                ("?LOCAL(X)", false),
+                (expression, true),
+            ] {
+                let source = format!("{fixture_header}~probe(X) -> {body}.\n");
+                let (db, fixture) = RootDatabase::with_fixture(&source);
+                let diags = native_diagnostics(
+                    &db,
+                    &config,
+                    &DiagnosticsTrigger::Cli,
+                    &Vec::new(),
+                    fixture.file_id(),
+                );
+                let [diag] = diags.normal.as_slice() else {
+                    panic!(
+                        "expected one {code} diagnostic for {body}, got {:?}",
+                        diags.normal
+                    );
+                };
+                let has_rewrite = diag.fixes.iter().flatten().any(|fix| {
+                    fix.group != Some(GroupLabel::ignore())
+                        && fix.group != Some(GroupLabel::fixme())
+                });
+                assert!(
+                    has_rewrite == expected_fix,
+                    "{code} on {body}: rewrite = {has_rewrite}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ssr_linter_config_can_override_written_source_fix_restriction() {
+        let source = r#"
+//- /include/macros.hrl include_path:/include
+-define(REVERSE(X), lists:reverse([X, a]) ++ [b]).
+//- /src/probe.erl
+-module(probe).
+-include("macros.hrl").
+~probe(Actual) -> ?REVERSE(Actual).
+"#;
+        let (db, fixture) = RootDatabase::with_fixture(source);
+        for (restrict, expected_rewrite) in [(true, false), (false, true)] {
+            let lint_config: LintConfig = toml::from_str(&format!(
+                "[linters.lists_reverse_append]\nrestrict_fixes_to_written_source = {restrict}"
+            ))
+            .unwrap();
+            let config = DiagnosticsConfig::default()
+                .configure_diagnostics(&lint_config, &["W0056".to_owned()], &[])
+                .unwrap();
+            let diags = native_diagnostics(
+                &db,
+                &config,
+                &DiagnosticsTrigger::Cli,
+                &Vec::new(),
+                fixture.file_id(),
+            );
+            let [diag] = diags.normal.as_slice() else {
+                panic!("expected one W0056 diagnostic, got {:?}", diags.normal);
+            };
+            let has_rewrite = diag
+                .fixes
+                .iter()
+                .flatten()
+                .any(|fix| fix.id.0 == "lists_reverse_append");
+            assert_eq_expected!(expected_rewrite, has_rewrite);
+        }
+    }
+
+    #[test]
+    fn ssr_fix_restriction_survives_layered_lint_config() {
+        let code = DiagnosticCode::ListsReverseAppend;
+        let base: LintConfig = toml::from_str(
+            "[linters.lists_reverse_append]\nrestrict_fixes_to_written_source = false",
+        )
+        .unwrap();
+        let common: LintConfig =
+            toml::from_str("[linters.lists_reverse_append]\nenabled = true").unwrap();
+        let override_restriction: LintConfig = toml::from_str(
+            "[linters.lists_reverse_append]\nrestrict_fixes_to_written_source = true",
+        )
+        .unwrap();
+        let merged = base.merge(common);
+        assert_eq_expected!(Some(true), merged.get_is_enabled_override(&code));
+        let restriction = |config: &LintConfig| {
+            config
+                .get_ssr_patterns_linter_config(&code)
+                .and_then(|config| config.restrict_fixes_to_written_source)
+        };
+        assert_eq_expected!(Some(false), restriction(&merged));
+        assert_eq_expected!(Some(true), restriction(&merged.merge(override_restriction)));
+    }
 
     #[test]
     fn syntax_error() {

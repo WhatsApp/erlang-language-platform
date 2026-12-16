@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::iter;
 
+use elp_ide_db::elp_base_db::FileId;
 use elp_ide_db::elp_base_db::FileRange;
 use elp_syntax::AstNode;
 use elp_syntax::TextRange;
@@ -261,6 +262,40 @@ impl Match {
     /// a match inside a macro expansion, the matched node otherwise.
     pub fn call_site_range(&self) -> FileRange {
         self.macro_call_range.unwrap_or(self.range)
+    }
+
+    /// The range a whole-match quick-fix may replace with spliced capture text.
+    /// Matching and reading captures do not require this provenance check.
+    pub fn written_replacement_range(
+        &self,
+        sema: &Semantic,
+        file_id: FileId,
+        macros: MacroStrategy,
+    ) -> Option<FileRange> {
+        let target = self.range;
+        if target.file_id != file_id || self.macro_call_range.is_some() {
+            return None;
+        }
+        let body = self.matched_node_body.get_body(sema)?;
+        // An expanded root can still carry the raw MacroCall ID and invocation range.
+        if macros == MacroStrategy::Expand && body.is_macro(self.matched_node.any_expr_id()?) {
+            return None;
+        }
+        let is_inside_target = |origin: FileRange| {
+            origin.file_id == target.file_id && target.range.contains_range(origin.range)
+        };
+        self.placeholder_values
+            .values()
+            .all(|binding| match binding {
+                PlaceholderMatch::Single { range, .. } => is_inside_target(*range),
+                PlaceholderMatch::Glob { code_ids, .. } => code_ids.iter().all(|code_id| {
+                    code_id
+                        .any_expr_id()
+                        .and_then(|id| body.range_for_any(sema, id))
+                        .is_some_and(is_inside_target)
+                }),
+            })
+            .then_some(target)
     }
 
     /// Return any comments on the match
@@ -611,7 +646,7 @@ fn text_of_code_subid(code_id: &SubId, sema: &Semantic, body: &Body) -> Option<S
         _ => {
             let any_expr_id = code_id.any_expr_id()?;
             let src: InFileAstPtr<ast::Expr> = body.get_body_map(sema)?.any(any_expr_id)?;
-            Some(src.to_node(&sema.parse(body.origin.file_id()))?.to_string())
+            Some(src.to_node(&sema.parse(src.file_id()))?.to_string())
         }
     }
 }
