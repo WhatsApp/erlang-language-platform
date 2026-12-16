@@ -110,6 +110,14 @@ pub struct Ssr {
     )]
     pub format: Format,
 
+    #[arg(
+        long,
+        hide = true,
+        conflicts_with_all = ["ast_grep", "ast_grep_rules", "dump_config"],
+        help = "Include expanded expression captures and searched-file records in SSR JSON"
+    )]
+    pub expand_captures: bool,
+
     /// Search with ast-grep patterns (`$NAME`, `$$$NAME`) instead of SSR patterns.
     /// They match the source as written: macros are not expanded.
     #[arg(
@@ -258,6 +266,15 @@ pub fn run_ssr_command(
     let memory_start = MemoryUsage::now();
 
     let is_ast_grep = args.ast_grep || !args.ast_grep_rules.is_empty();
+    if args.expand_captures
+        && (!matches!(args.format, Format::Json | Format::ImplicitJson)
+            || matches!(
+                args.macro_strategy,
+                Some(MacroStrategyArg::NoExpand | MacroStrategyArg::VisibleExpand)
+            ))
+    {
+        bail!("--expand-captures requires JSON output and --macros expand");
+    }
     if args.rewrite.is_some() && !is_ast_grep {
         bail!("--rewrite needs --ast-grep or --ast-grep-rule: SSR patterns have no rewrites");
     }
@@ -385,11 +402,12 @@ fn ssr_diagnostics_config(args: &Ssr) -> Result<DiagnosticsConfig> {
     // Build the diagnostics config. Derive the filter from the code itself so
     // it cannot drift from `DiagnosticCode::as_code`.
     let ssr_match_code = DiagnosticCode::AdHoc("ssr-match".to_string()).as_code();
-    let diagnostics_config = DiagnosticsConfig::default()
+    let mut diagnostics_config = DiagnosticsConfig::default()
         .configure_diagnostics(&lint_config, &[ssr_match_code], &[])?
         .set_include_generated(args.include_generated)
         .set_experimental(false)
         .set_use_cli_severity(false);
+    diagnostics_config.ssr_expanded_captures = args.expand_captures;
     Ok(diagnostics_config)
 }
 
@@ -465,7 +483,7 @@ fn run_ssr(
                 panic!("Module {} does not belong to app {}", name.as_str(), app)
             }
             if let Some(diag) = do_parse_one(&analysis, searcher, file_id, &name, args)? {
-                match_count = 1;
+                match_count = usize::from(!diag.2.is_empty());
                 print_single_result(cli, loaded, &diag, args, use_color, &mut next_match_index)?;
             }
         }
@@ -509,7 +527,21 @@ fn do_parse_all_streaming(
     // Collect modules into an owned vector
     let mut modules: Vec<_> = module_index
         .iter_own()
-        .map(|(name, file_id)| (name.as_str().to_string(), file_id))
+        .flat_map(|(name, file_id)| {
+            let duplicates = if !args.expand_captures {
+                None
+            } else {
+                module_index.duplicates(name)
+            };
+            std::iter::once(file_id)
+                .chain(
+                    duplicates
+                        .into_iter()
+                        .flatten()
+                        .filter(move |id| *id != file_id),
+                )
+                .map(move |id| (name.as_str().to_string(), id))
+        })
         .collect();
 
     // Sort biggest modules first to reduce long-tail in parallel processing
@@ -529,7 +561,7 @@ fn do_parse_all_streaming(
             do_parse_one(db, &searcher_clone, file_id, module_name, &args_clone)
         },
         |result| {
-            *match_count += 1;
+            *match_count += usize::from(!result.2.is_empty());
             print_single_result(cli, loaded, &result, args, use_color, next_match_index)
         },
     )
@@ -594,14 +626,17 @@ fn print_single_result(
     let (name, file_id, diags) = result;
 
     if args.is_format_machine_readable() {
+        let vfs_path = &loaded.file_path(*file_id);
+        let analysis = loaded.analysis();
+        let root_path = analysis
+            .project_root(*file_id)?
+            .with_context(|| format!("No project root for {vfs_path}"))?;
+        let relative_path = reporting::get_relative_path(&root_path, vfs_path);
+        if args.expand_captures {
+            let coverage = serde_json::json!({"kind": "searched_file", "path": relative_path});
+            writeln!(cli, "{coverage}")?;
+        }
         for diag in diags {
-            let vfs_path = &loaded.file_path(*file_id);
-            let analysis = loaded.analysis();
-            let root_path = &analysis
-                .project_root(*file_id)
-                .unwrap_or_else(|_err| panic!("could not find the project root"))
-                .unwrap_or_else(|| panic!("could not find the project root"));
-            let relative_path = reporting::get_relative_path(root_path, vfs_path);
             print_diagnostic_line(
                 diag,
                 &analysis,
@@ -803,7 +838,7 @@ fn do_parse_one(
         }
     };
 
-    if !diagnostics.is_empty() {
+    if !diagnostics.is_empty() || args.expand_captures {
         let res = (name.to_string(), file_id, diagnostics);
         Ok(Some(res))
     } else {
@@ -1173,6 +1208,60 @@ mod tests {
             audit:emit(header_two, literal)
         end).
     "#;
+
+    #[test]
+    fn ssr_json_resolves_selected_values_and_attests_no_match_files() {
+        let mut loaded = fixture::load_result(
+            r#"
+            //- /app_a/src/probe.erl app:app_a include_path:/app_a/include
+            -module(probe).
+            -include("probe.hrl").
+            run() -> ?LOG(?EVENT).
+            //- /app_a/src/no_hits.erl app:app_a
+            -module(no_hits).
+            run() -> ok.
+            //- /app_a/include/probe.hrl app:app_a
+            -define(EVENT, expanded_event).
+            -define(LOG(E), audit:emit(audit:table(pii, E), [{interop_safe, allowed}])).
+        "#,
+        );
+        let args = crate::args::Args::try_parse_from([
+            "elp",
+            "search",
+            "--format=json",
+            "--expand-captures",
+            "audit:emit(_@Table, _@Options)",
+        ])
+        .expect("resolved capture arguments should parse");
+        let Some(crate::args::Command::Search(args)) = args.command else {
+            panic!("expected search command");
+        };
+        let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+        let mut cli = Fake::default();
+        run_ssr(&mut cli, &mut loaded, &searcher, &args, false).unwrap();
+        let (stdout, stderr) = cli.to_strings();
+        assert_eq_expected!("", stderr);
+        let rows: Vec<serde_json::Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(rows.iter().any(|row| row["kind"] == "searched_file"
+            && row["path"].as_str().unwrap().ends_with("no_hits.erl")));
+        let row = rows.iter().find(|row| row.get("ssr").is_some()).unwrap();
+        assert!(row["path"].as_str().unwrap().ends_with("probe.erl"));
+        let captures = row["ssr"]["captures"].as_array().unwrap();
+        let capture = |name| captures.iter().find(|c| c["name"] == name).unwrap();
+        let expected_table = serde_json::json!({"kind": "remote_call", "module": "audit", "function": "table", "args": [{"kind":"atom", "value":"pii"}, {"kind":"atom", "value":"expanded_event"}]});
+        assert_eq_expected!(expected_table, capture("_@Table")["expanded"]);
+        let expected_options = serde_json::json!({"kind": "list", "tail": null, "items": [{"kind":"tuple", "items":[{"kind":"atom", "value":"interop_safe"}, {"kind":"atom", "value":"allowed"}]}]});
+        assert_eq_expected!(expected_options, capture("_@Options")["expanded"]);
+        assert!(
+            capture("_@Table")["origin"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("probe.hrl")
+        );
+    }
 
     #[test]
     fn ssr_json_atom_and_header_capture_origins() {

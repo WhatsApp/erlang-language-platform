@@ -572,7 +572,12 @@ impl MatchSsr {
                 let extra = DiagnosticExtra::Ssr {
                     pattern_label: pattern.label.clone(),
                     placeholders,
-                    ssr: Some(SsrMatchInfo::from_match(sema, &matched, match_index)),
+                    ssr: Some(SsrMatchInfo::from_match(
+                        sema,
+                        &matched,
+                        match_index,
+                        config.ssr_expanded_captures,
+                    )),
                 };
                 match_index += 1;
 

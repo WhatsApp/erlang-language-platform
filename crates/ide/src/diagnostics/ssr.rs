@@ -10,7 +10,17 @@
 
 use elp_ide_db::elp_base_db::FileRange;
 use elp_ide_ssr::Match;
+use elp_ide_ssr::SubId;
+use hir::AnyExprId;
+use hir::CallTarget;
+use hir::Expr;
+use hir::ExprId;
+use hir::FoldBody;
+use hir::Literal;
 use hir::Semantic;
+use hir::Strategy;
+use hir::fold::MacroStrategy;
+use hir::fold::ParenStrategy;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -25,11 +35,16 @@ pub struct SsrMatchInfo {
 }
 
 impl SsrMatchInfo {
-    pub(super) fn from_match(sema: &Semantic, matched: &Match, match_index: usize) -> Self {
+    pub(super) fn from_match(
+        sema: &Semantic,
+        matched: &Match,
+        match_index: usize,
+        expanded_captures: bool,
+    ) -> Self {
         Self {
             match_index,
             origin: ssr_source_range(sema, matched.range),
-            captures: collect_ssr_captures(sema, matched),
+            captures: collect_ssr_captures(sema, matched, expanded_captures),
         }
     }
 }
@@ -54,6 +69,29 @@ pub struct SsrCapture {
     pub origin: Option<SsrSourceRange>,
     /// Expanded order; one element for a single capture, zero for an empty glob.
     pub elements: Vec<SsrCaptureElement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<SsrExpandedValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SsrExpandedValue {
+    Atom {
+        value: String,
+    },
+    Tuple {
+        items: Vec<Self>,
+    },
+    List {
+        items: Vec<Self>,
+        tail: Option<Box<Self>>,
+    },
+    RemoteCall {
+        module: String,
+        function: String,
+        args: Vec<Self>,
+    },
+    Unsupported,
 }
 
 /// The placeholder's namespace and cardinality.
@@ -90,8 +128,18 @@ fn ssr_source_range(sema: &Semantic, range: FileRange) -> SsrSourceRange {
     }
 }
 
-fn collect_ssr_captures(sema: &Semantic, matched: &Match) -> Vec<SsrCapture> {
+fn collect_ssr_captures(
+    sema: &Semantic,
+    matched: &Match,
+    expanded_captures: bool,
+) -> Vec<SsrCapture> {
     let body = matched.matched_node_body.get_body(sema);
+    let expanded_body = body.as_ref().filter(|_| expanded_captures).map(|body| {
+        body.index_with_strategy(Strategy {
+            macros: MacroStrategy::Expand,
+            parens: ParenStrategy::InvisibleParens,
+        })
+    });
     let mut captures: Vec<_> = matched
         .capture_bindings()
         .map(|(name, binding)| SsrCapture {
@@ -115,6 +163,14 @@ fn collect_ssr_captures(sema: &Semantic, matched: &Match) -> Vec<SsrCapture> {
                     origin: range.map(|range| ssr_source_range(sema, range)),
                 })
                 .collect(),
+            expanded: expanded_body
+                .as_ref()
+                .and_then(|body| match binding.code_id() {
+                    Some(SubId::AnyExprId(AnyExprId::Expr(id))) => {
+                        Some(expanded_value(body, *id, 24))
+                    }
+                    _ => None,
+                }),
         })
         .collect();
     captures.sort();
@@ -130,4 +186,48 @@ fn collect_ssr_captures(sema: &Semantic, matched: &Match) -> Vec<SsrCapture> {
         previous_name = Some(&capture.name);
     }
     captures
+}
+
+fn expanded_value(body: &FoldBody<'_>, id: ExprId, depth: usize) -> SsrExpandedValue {
+    if depth == 0 {
+        return SsrExpandedValue::Unsupported;
+    }
+    let child = |id| expanded_value(body, id, depth - 1);
+    let children = |ids: &[ExprId]| ids.iter().copied().map(child).collect();
+    match &body[id] {
+        Expr::Literal(Literal::Atom(atom)) => SsrExpandedValue::Atom {
+            value: atom.as_name().to_string(),
+        },
+        Expr::Tuple { exprs } => SsrExpandedValue::Tuple {
+            items: children(exprs),
+        },
+        Expr::List { exprs, tail } => SsrExpandedValue::List {
+            items: children(exprs),
+            tail: tail.map(|id| Box::new(child(id))),
+        },
+        Expr::Call { target, args } => expanded_call(body, target, args, depth - 1),
+        _ => SsrExpandedValue::Unsupported,
+    }
+}
+
+fn expanded_call(
+    body: &FoldBody<'_>,
+    target: &CallTarget<ExprId>,
+    args: &[ExprId],
+    depth: usize,
+) -> SsrExpandedValue {
+    let CallTarget::Remote { module, name, .. } = target else {
+        return SsrExpandedValue::Unsupported;
+    };
+    let (Some(module), Some(function)) = (body[*module].as_atom(), body[*name].as_atom()) else {
+        return SsrExpandedValue::Unsupported;
+    };
+    SsrExpandedValue::RemoteCall {
+        module: module.as_name().to_string(),
+        function: function.as_name().to_string(),
+        args: args
+            .iter()
+            .map(|&id| expanded_value(body, id, depth))
+            .collect(),
+    }
 }

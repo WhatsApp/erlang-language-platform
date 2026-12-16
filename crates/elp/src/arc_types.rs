@@ -361,6 +361,7 @@ mod tests {
                     kind: SsrCaptureKind::Glob,
                     occurrence: 0,
                     origin: None,
+                    expanded: None,
                     elements: vec![SsrCaptureElement {
                         text: None,
                         origin: None,

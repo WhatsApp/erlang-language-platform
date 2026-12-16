@@ -1526,6 +1526,7 @@ pub struct DiagnosticsConfig {
     pub include_fixes: bool,
     pub use_cli_severity: bool,
     pub recursive: bool,
+    pub ssr_expanded_captures: bool,
     /// Used in `elp lint` to request erlang service diagnostics if
     /// needed.
     pub request_erlang_service_diagnostics: bool,
@@ -1545,6 +1546,7 @@ impl Default for DiagnosticsConfig {
             include_fixes: true,
             use_cli_severity: false,
             recursive: false,
+            ssr_expanded_captures: false,
             request_erlang_service_diagnostics: false,
         }
     }
