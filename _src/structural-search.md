@@ -106,6 +106,19 @@ Globs also work in maps, where a glob entry absorbs the unmatched fields:
 #{_@@_ => _}                    %% just absorb the extras
 ```
 
+For maps and records, SSR can try another field when a candidate's key or value
+doesn't match. A `where` condition on a map key can also rule out candidates.
+For example, this pattern matches `#{alpha => 1, beta => 2}`, binding `_@Key`
+to `beta`, `_@Value` to `2`, and the globs to the remaining key and value:
+
+```erlang
+#{_@Key => _@Value, _@@RestKeys => _@@RestValues} where _@Key == beta
+```
+
+SSR returns at most one match per map or record, not one per possible field
+assignment. The field search is bounded, and a `where` clause that depends on
+several bindings can still cause a valid assignment to be missed.
+
 Rules and limitations for globs:
 
 - **At most two globs per sequence, with at least one fixed element between
