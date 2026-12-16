@@ -324,7 +324,7 @@ impl Match {
         let placeholder_ranges: Vec<TextRange> = self
             .placeholder_values
             .values()
-            .map(|pm| pm.range())
+            .filter_map(|pm| pm.range())
             .collect();
         Some(
             comments
@@ -358,7 +358,7 @@ impl Match {
                     let pm = self.placeholder_values.get(sub_id)?;
                     let body = body.as_ref()?;
                     let text = pm.text(sema, body)?;
-                    Some((name.clone(), text, pm.file_range()))
+                    Some((name.clone(), text, pm.file_range()?))
                 })
             })
     }
@@ -368,9 +368,8 @@ impl Match {
 ///
 /// `Single` corresponds to a `_@Name` placeholder bound to one HIR node.
 /// `Glob` corresponds to a `_@@Name` glob placeholder bound to a (possibly
-/// empty) contiguous slice of sibling HIR nodes within a sequence — added
-/// in support of Erlang-Merl-style sequence matching. Only `Single` is
-/// constructed today; `Glob` is introduced by later commits.
+/// empty) slice of sibling HIR nodes within a sequence. Their expanded order
+/// need not correspond to a contiguous source range.
 #[derive(Debug, Clone)]
 pub enum PlaceholderMatch {
     Single {
@@ -381,10 +380,11 @@ pub enum PlaceholderMatch {
         inner_matches: SsrMatches,
     },
     Glob {
-        /// Range spanning the matched slice. Empty range positioned at
+        /// Contiguous source range, when the elements have ordered,
+        /// non-overlapping origins in one file. Empty range positioned at
         /// the insertion point when the glob matched zero elements.
-        range: FileRange,
-        /// The code nodes that matched the glob, in source order.
+        range: Option<FileRange>,
+        /// The code nodes that matched the glob, in expanded element order.
         code_ids: Vec<SubId>,
         /// More matches, found within the glob's bound elements.
         inner_matches: SsrMatches,
@@ -400,15 +400,16 @@ impl PlaceholderMatch {
         }
     }
 
-    /// The file range covered by this placeholder.
-    pub fn file_range(&self) -> FileRange {
+    /// The contiguous file range covered by this placeholder, if representable.
+    pub fn file_range(&self) -> Option<FileRange> {
         match self {
-            Self::Single { range, .. } | Self::Glob { range, .. } => *range,
+            Self::Single { range, .. } => Some(*range),
+            Self::Glob { range, .. } => *range,
         }
     }
 
-    pub fn range(&self) -> TextRange {
-        self.file_range().range
+    pub fn range(&self) -> Option<TextRange> {
+        Some(self.file_range()?.range)
     }
 
     /// The single code node bound to this placeholder, if it is a
@@ -456,7 +457,7 @@ impl PlaceholderMatch {
     /// Per-element source texts. For a `Single` placeholder this returns
     /// a one-element vector (or empty if the binding has no source range,
     /// e.g. a synthetic node). For a `Glob` placeholder it returns one
-    /// entry per bound element, in source order — empty for an empty
+    /// entry per bound element, in expanded element order — empty for an empty
     /// glob match.
     pub fn texts(&self, sema: &Semantic, body: &Body) -> Vec<String> {
         match self {
@@ -1257,7 +1258,7 @@ impl<'a> Matcher<'a> {
         };
         if let Phase::Second(matches_out) = phase {
             let range = self.glob_range(glob_codes, prefix_codes, suffix_codes);
-            self.validate_range(&range)?;
+            self.validate_glob_ranges(glob_codes, range.as_ref())?;
 
             // Cross-occurrence equivalence: if this glob was already
             // bound in another sequence (e.g. `[_@@X, sep, _@@X]`), the
@@ -1312,10 +1313,40 @@ impl<'a> Matcher<'a> {
         Ok(())
     }
 
-    /// Bind a glob placeholder to remaining unmatched map keys. Unlike
-    /// `bind_glob` (which computes a contiguous source range from
-    /// ordered prefix/suffix neighbours), map entries are unordered so
-    /// the range spans from the earliest to the latest key.
+    fn validate_glob_ranges(
+        &self,
+        codes: &[SubId],
+        aggregate: Option<&FileRange>,
+    ) -> Result<(), MatchFailed> {
+        for code in codes {
+            if let Some(origin) = self.get_code_range(code) {
+                self.validate_range(&origin)?;
+            }
+        }
+        if let Some(range) = aggregate {
+            self.validate_range(range)?;
+        }
+        Ok(())
+    }
+
+    /// Map entries are unordered; only combine ranges from a single origin.
+    fn map_glob_range(&self, glob_codes: &[SubId]) -> Option<FileRange> {
+        let Some((first, rest)) = glob_codes.split_first() else {
+            return Some(self.default_glob_range());
+        };
+        let mut aggregate = self.get_code_range(first)?;
+        let macro_origin = self.macro_call_range(&aggregate);
+        for code in rest {
+            let next = self.get_code_range(code)?;
+            if next.file_id != aggregate.file_id || self.macro_call_range(&next) != macro_origin {
+                return None;
+            }
+            aggregate.range = aggregate.range.cover(next.range);
+        }
+        Some(aggregate)
+    }
+
+    /// Bind a glob placeholder to the remaining unmatched map keys or values.
     fn bind_map_glob(
         &self,
         phase: &mut Phase<'_>,
@@ -1326,25 +1357,8 @@ impl<'a> Matcher<'a> {
             fail_match!("internal: glob pattern is not in the placeholder cache");
         };
         if let Phase::Second(matches_out) = phase {
-            let range = if glob_codes.is_empty() {
-                self.default_glob_range()
-            } else {
-                let ranges: Vec<FileRange> = glob_codes
-                    .iter()
-                    .filter_map(|c| self.get_code_range(c))
-                    .collect();
-                if let (Some(first), Some(_last)) = (ranges.first(), ranges.last()) {
-                    let start = ranges.iter().map(|r| r.range.start()).min().unwrap();
-                    let end = ranges.iter().map(|r| r.range.end()).max().unwrap();
-                    FileRange {
-                        file_id: first.file_id,
-                        range: TextRange::new(start, end),
-                    }
-                } else {
-                    self.default_glob_range()
-                }
-            };
-            self.validate_range(&range)?;
+            let range = self.map_glob_range(&glob_codes);
+            self.validate_glob_ranges(&glob_codes, range.as_ref())?;
 
             let existing_ids = match &placeholder.source {
                 PlaceholderSource::Var(var) => matches_out.placeholders_by_var.get(var),
@@ -1428,49 +1442,44 @@ impl<'a> Matcher<'a> {
         true
     }
 
-    /// Compute the file range covered by a glob match.
-    ///
-    /// - Non-empty: span from the first element's start to the last
-    ///   element's end.
-    /// - Empty glob with a following suffix element: an empty range
-    ///   anchored at the suffix element's start.
-    /// - Empty glob with no suffix but a preceding prefix element: an
-    ///   empty range anchored at the prefix element's end.
-    /// - Empty glob with neither prefix nor suffix (the glob is the
-    ///   entire sequence): a degenerate empty range — commit 5 may
-    ///   refine this to the parent's bracket position.
+    /// Compute the contiguous file range covered by a glob match, if its
+    /// origins are in one file and remain ordered and non-overlapping.
+    /// Empty globs retain the prefix/suffix insertion point.
     fn glob_range(
         &self,
         glob_codes: &[SubId],
         prefix_codes: &[SubId],
         suffix_codes: &[SubId],
-    ) -> FileRange {
-        if !glob_codes.is_empty() {
-            let first = self.get_code_range(&glob_codes[0]);
-            let last = self.get_code_range(&glob_codes[glob_codes.len() - 1]);
-            return match (first, last) {
-                (Some(f), Some(l)) if f.file_id == l.file_id => FileRange {
-                    file_id: f.file_id,
-                    range: TextRange::new(f.range.start(), l.range.end()),
-                },
-                (Some(f), _) => f,
-                (_, Some(l)) => l,
-                _ => self.default_glob_range(),
-            };
+    ) -> Option<FileRange> {
+        if let Some(first_code) = glob_codes.first() {
+            let first = self.get_code_range(first_code)?;
+            let origin = self.macro_call_range(&first);
+            let mut range = first;
+            for code in &glob_codes[1..] {
+                let next = self.get_code_range(code)?;
+                if next.file_id != range.file_id
+                    || next.range.start() < range.range.end()
+                    || self.macro_call_range(&next) != origin
+                {
+                    return None;
+                }
+                range.range = TextRange::new(range.range.start(), next.range.end());
+            }
+            return Some(range);
         }
         if let Some(first_suffix) = suffix_codes.first().and_then(|c| self.get_code_range(c)) {
-            return FileRange {
+            return Some(FileRange {
                 file_id: first_suffix.file_id,
                 range: TextRange::empty(first_suffix.range.start()),
-            };
+            });
         }
         if let Some(last_prefix) = prefix_codes.last().and_then(|c| self.get_code_range(c)) {
-            return FileRange {
+            return Some(FileRange {
                 file_id: last_prefix.file_id,
                 range: TextRange::empty(last_prefix.range.end()),
-            };
+            });
         }
-        self.default_glob_range()
+        Some(self.default_glob_range())
     }
 
     fn default_glob_range(&self) -> FileRange {
@@ -3012,8 +3021,8 @@ mod tests {
         assert!(!m.is_glob());
         assert_eq!(m.code_id(), Some(&code_id));
         assert_eq!(m.code_ids(), None);
-        assert_eq!(m.file_range(), dummy_range());
-        assert_eq!(m.range(), dummy_range().range);
+        assert_eq!(m.file_range(), Some(dummy_range()));
+        assert_eq!(m.range(), Some(dummy_range().range));
         assert_eq!(m.inner_matches().matches.len(), 0);
     }
 
@@ -3026,7 +3035,7 @@ mod tests {
             SubId::Constant("b".to_string()),
         ];
         let m = PlaceholderMatch::Glob {
-            range: dummy_range(),
+            range: Some(dummy_range()),
             code_ids: code_ids.clone(),
             inner_matches: SsrMatches::default(),
         };
@@ -3034,7 +3043,7 @@ mod tests {
         assert!(m.is_glob());
         assert_eq!(m.code_id(), None);
         assert_eq!(m.code_ids(), Some(code_ids.as_slice()));
-        assert_eq!(m.file_range(), dummy_range());
+        assert_eq!(m.file_range(), Some(dummy_range()));
     }
 
     #[test]

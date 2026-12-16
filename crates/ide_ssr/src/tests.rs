@@ -16,6 +16,7 @@ use elp_ide_db::elp_base_db::FileRange;
 use elp_ide_db::elp_base_db::RangeOrOffset;
 use elp_ide_db::elp_base_db::assert_eq_expected;
 use elp_ide_db::elp_base_db::fixture::WithFixture;
+use elp_syntax::TextRange;
 use expect_test::Expect;
 use expect_test::expect;
 use hir::Semantic;
@@ -2615,6 +2616,87 @@ fn ssr_glob_lc_three_globs_rejected() {
 // -----------------------------------------------------------------
 
 #[test]
+fn ssr_probe_mixed_origin_map_glob_has_no_aggregate_range() {
+    let fixture = r#"
+//- /src/main.erl include_path:/include
+-module(main).
+-include("map.hrl").
+
+% This comment places the caller arguments beyond the end of the short header.
+run() -> ?MAKE_MAP(caller_key, caller_value).
+//- /include/map.hrl
+-define(MAKE_MAP(K, V), #{header_key => V, K => header_value}).
+"#;
+    let (db, files, _) = RootDatabase::with_many_files(fixture);
+    let sema = Semantic::new(&db);
+    let mut observations = Vec::new();
+    for macros in [
+        MacroStrategy::Expand,
+        MacroStrategy::ExpandButIncludeMacroCall,
+    ] {
+        let pattern = SsrRule::parse_str(&db, "ssr: #{_@@Keys => _@@Vals}.").unwrap();
+        let mut finder = MatchFinder::in_context(
+            &sema,
+            Strategy {
+                macros,
+                parens: ParenStrategy::InvisibleParens,
+            },
+            SsrSearchScope::FunctionsOnly(files[0]),
+        );
+        finder.add_search_pattern(pattern);
+        let matches = finder.matches().flattened();
+        let [matched] = matches.matches.as_slice() else {
+            panic!(
+                "expected one map match under {macros:?}, got {}",
+                matches.matches.len()
+            );
+        };
+        let body = matched.matched_node_body.get_body(&sema).unwrap();
+        for (name, expected_files, expected_text) in [
+            (
+                "_@@Keys",
+                [files[1], files[0]],
+                ["header_key", "caller_key"],
+            ),
+            (
+                "_@@Vals",
+                [files[0], files[1]],
+                ["caller_value", "header_value"],
+            ),
+        ] {
+            let binding = matched.get_placeholder_glob_match(name).unwrap();
+            let origins: Vec<_> = binding
+                .code_ids()
+                .unwrap()
+                .iter()
+                .map(|id| {
+                    body.range_for_any(&sema, id.any_expr_id().unwrap())
+                        .unwrap()
+                })
+                .collect();
+            let origin_files: Vec<_> = origins.iter().map(|origin| origin.file_id).collect();
+            let expected_files = expected_files.to_vec();
+            let expected_text = expected_text.map(str::to_owned).to_vec();
+            assert_eq_expected!(expected_files, origin_files, "{macros:?} {name}");
+            assert_eq_expected!(
+                expected_text,
+                binding.texts(&sema, &body),
+                "{macros:?} {name}"
+            );
+            observations.push((macros, name, origins, binding.file_range()));
+        }
+    }
+    assert!(
+        observations
+            .iter()
+            .all(|(_, _, _, aggregate)| aggregate.is_none()),
+        "caller file {:?}, header file {:?}; mixed-origin aggregates: {observations:#?}",
+        files[0],
+        files[1],
+    );
+}
+
+#[test]
 fn ssr_glob_match_map_rest_keys_only() {
     assert_matches(
         "ssr: #{tag => error, _@@_ => _}.",
@@ -4022,4 +4104,173 @@ fn ssr_when_or_mixed_literal_and_kind() {
     assert_matches(pat, "fn() -> f(42).", &[("f(42)", &[("_@A", &["42"])])]);
     // bar is an atom but not foo, and not an integer.
     assert_matches(pat, "fn() -> f(bar).", &[]);
+}
+
+#[track_caller]
+fn assert_glob_macro_origins(fixture: &str, expected_texts: &[&str], contiguous: bool) {
+    for macros in [
+        MacroStrategy::Expand,
+        MacroStrategy::ExpandButIncludeMacroCall,
+    ] {
+        let (db, files, _) = RootDatabase::with_many_files(fixture);
+        let sema = Semantic::new(&db);
+        let pattern = SsrRule::parse_str(&db, "ssr: audit:emit(_@@Args).").unwrap();
+        let strategy = Strategy {
+            macros,
+            parens: ParenStrategy::InvisibleParens,
+        };
+        let mut finder =
+            MatchFinder::in_context(&sema, strategy, SsrSearchScope::FunctionsOnly(files[0]));
+        finder.add_search_pattern(pattern);
+        let matches = finder.matches().flattened();
+        assert_eq_expected!(1, matches.matches.len(), "strategy: {macros:?}");
+        let matched = &matches.matches[0];
+        let expected_texts = Some(expected_texts.iter().map(|s| s.to_string()).collect());
+        assert_eq_expected!(
+            expected_texts,
+            matched.placeholder_glob_texts(&sema, "_@@Args")
+        );
+        let elements = matched.placeholder_glob_subids("_@@Args").unwrap();
+        let body = matched.matched_node_body.get_body(&sema).unwrap();
+        let origins: Vec<FileRange> = elements
+            .iter()
+            .map(|id| {
+                body.range_for_any(&sema, id.any_expr_id().unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let expected_ranges = Some(origins.iter().map(|origin| origin.range).collect());
+        assert_eq_expected!(
+            expected_ranges,
+            matched.placeholder_glob_ranges(&sema, "_@@Args")
+        );
+        let range = matched.placeholder_glob_range("_@@Args");
+        if contiguous {
+            let expected_range = Some(TextRange::new(
+                origins.first().unwrap().range.start(),
+                origins.last().unwrap().range.end(),
+            ));
+            assert_eq_expected!(expected_range, range);
+        } else {
+            assert_eq_expected!(None, range, "non-contiguous origins: {origins:?}");
+            assert_eq_expected!(None, matched.placeholder_ranges("_@@Args"));
+            let binding = matched.get_placeholder_glob_match("_@@Args").unwrap();
+            assert_eq_expected!(None, binding.file_range());
+        }
+    }
+}
+
+#[test]
+fn ssr_glob_macro_origins_reordered() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl
+-module(main).
+-define(SWAP(A, B), audit:emit(B, A)).
+run() -> ?SWAP(first, second).
+"#,
+        &["second", "first"],
+        false,
+    );
+}
+
+#[test]
+fn ssr_glob_macro_origins_reordered_middle() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl
+-module(main).
+-define(SWAP(A, B, C, D), audit:emit(A, C, B, D)).
+run() -> ?SWAP(first, second, third, fourth).
+"#,
+        &["first", "third", "second", "fourth"],
+        false,
+    );
+}
+
+#[test]
+fn ssr_glob_macro_origins_repeated() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl
+-module(main).
+-define(REPEAT(A), audit:emit(A, A)).
+run() -> ?REPEAT(first).
+"#,
+        &["first", "first"],
+        false,
+    );
+}
+
+#[test]
+fn ssr_glob_macro_origins_cross_file_middle() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl include_path:/include
+-module(main).
+-include("emit.hrl").
+run() -> ?EMIT(first).
+//- /include/emit.hrl
+-define(EMIT(A), audit:emit(begin_tag, A, end_tag)).
+"#,
+        &["begin_tag", "first", "end_tag"],
+        false,
+    );
+}
+
+#[test]
+fn ssr_glob_macro_origins_mixed_same_file() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl
+-module(main).
+-define(EMIT(A), audit:emit(begin_tag, A)).
+run() -> ?EMIT(first).
+"#,
+        &["begin_tag", "first"],
+        false,
+    );
+}
+
+#[test]
+fn ssr_glob_macro_origins_cross_file_endpoints() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl include_path:/include
+-module(main).
+-include("emit.hrl").
+run() -> ?EMIT(first).
+//- /include/emit.hrl
+-define(EMIT(A), audit:emit(A, end_tag)).
+"#,
+        &["first", "end_tag"],
+        false,
+    );
+}
+
+#[test]
+fn ssr_glob_macro_origins_ordered_arguments() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl
+-module(main).
+-define(EMIT(A, B), audit:emit(A, B)).
+run() -> ?EMIT(first, second).
+"#,
+        &["first", "second"],
+        true,
+    );
+}
+
+#[test]
+fn ssr_glob_macro_origins_ordinary_arguments() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl
+-module(main).
+run() -> audit:emit(first, second).
+"#,
+        &["first", "second"],
+        true,
+    );
 }

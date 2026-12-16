@@ -823,8 +823,8 @@ impl Match {
         if pm.is_glob() { Some(pm) } else { None }
     }
 
-    /// The code-side `SubId`s bound by a glob placeholder, in source
-    /// order. Returns `None` for non-glob placeholders or unmatched
+    /// The code-side `SubId`s bound by a glob placeholder, in expanded
+    /// element order. Returns `None` for non-glob placeholders or unmatched
     /// names.
     pub fn placeholder_glob_subids(&self, placeholder_name: &str) -> Option<Vec<SubId>> {
         Some(
@@ -834,7 +834,7 @@ impl Match {
         )
     }
 
-    /// Per-element source texts of a glob binding, in source order.
+    /// Per-element source texts of a glob binding, in expanded element order.
     /// Empty vector for an empty glob.
     pub fn placeholder_glob_texts(
         &self,
@@ -846,11 +846,13 @@ impl Match {
         Some(pm.texts(sema, &body))
     }
 
-    /// The overall byte range spanning the glob's matched elements. For
+    /// The overall byte range spanning the glob's matched elements, when
+    /// their source origins form an ordered, non-overlapping range in one file.
+    /// Returns `None` when no contiguous range represents the binding. For
     /// an empty glob this is an empty range anchored where the elements
     /// would have appeared (see `Matcher::glob_range`).
     pub fn placeholder_glob_range(&self, placeholder_name: &str) -> Option<TextRange> {
-        Some(self.get_placeholder_glob_match(placeholder_name)?.range())
+        self.get_placeholder_glob_match(placeholder_name)?.range()
     }
 
     /// Per-element byte ranges of a glob binding. Empty vector for an
@@ -901,12 +903,12 @@ impl Match {
 
     pub fn placeholder_ranges(&self, placeholder_name: &str) -> Option<Vec<TextRange>> {
         let placeholder_matches = self.get_placeholder_matches(placeholder_name)?;
-        Some(placeholder_matches.iter().map(|pm| pm.range()).collect())
+        placeholder_matches.iter().map(|pm| pm.range()).collect()
     }
 
     pub fn placeholder_range(&self, placeholder_name: &str) -> Option<TextRange> {
         let placeholder_match = self.get_placeholder_match(placeholder_name)?;
-        Some(placeholder_match.range())
+        placeholder_match.range()
     }
 
     pub fn placeholder_is_string(
