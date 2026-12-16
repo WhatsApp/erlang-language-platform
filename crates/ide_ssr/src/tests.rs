@@ -48,6 +48,86 @@ fn parse_good_text(query: &str, expect: Expect) {
 }
 
 #[test]
+fn ssr_where_rejects_unbound_placeholders_in_all_operands() {
+    for condition in [
+        "_@Typo == nonexistent",
+        "_@Typo =:= nonexistent",
+        "_@Typo /= nonexistent",
+        "_@Typo =/= nonexistent",
+        "is_atom(_@Typo)",
+        "is_var(_@Typo)",
+        "is_call(_@Typo)",
+        "not is_atom((_@Typo))",
+        "not (_@Typo == nonexistent)",
+        "_@A == _@Typo",
+        "nonexistent == _@Typo",
+        "is_atom(_@A); is_integer(_@Typo)",
+        "is_atom(_@A), is_integer(_@Typo)",
+    ] {
+        let query = format!("ssr: audit:emit(_@A, _@B) where {condition}.");
+        let error = parse_error_text(&query);
+        assert!(
+            error.contains("`_@Typo` is not bound by the search pattern"),
+            "{query}: {error}"
+        );
+    }
+}
+
+#[test]
+fn ssr_where_rejects_replacement_only_bindings() {
+    for query in [
+        "ssr: f(_@A) ==>> f(_@Typo) where is_atom(_@Typo).",
+        "ssr: f(_@A) where '@Typo' == nonexistent.",
+        "ssr: f(_@A) where _@A == '@Typo'.",
+        "ssr: f(_@A) where is_atom('@Typo').",
+    ] {
+        let error = parse_error_text(query);
+        assert!(
+            error.contains("is not bound by the search pattern"),
+            "{query}: {error}"
+        );
+    }
+}
+
+#[test]
+fn ssr_where_valid_constraints_still_filter_matches() {
+    assert_matches(
+        "ssr: audit:emit(_@A, _@B) where _@A == first, is_atom(_@B).",
+        "run() -> {audit:emit(first, different), audit:emit(same, same)}.",
+        &[(
+            "audit:emit(first, different)",
+            &[("_@A", &["first"]), ("_@B", &["different"])],
+        )],
+    );
+    assert_matches(
+        "ssr: audit:emit(_@A, _@B) where _@A == nonexistent.",
+        "run() -> {audit:emit(first, different), audit:emit(same, same)}.",
+        &[],
+    );
+}
+
+#[test]
+fn ssr_where_accepts_semantic_atom_bindings_including_record_names() {
+    assert_matches(
+        "ssr: #'@Record'{'@Field' = _@Value} where '@Record' == foo, is_atom('@Field').",
+        "run() -> {#foo{key = one}, #bar{key = two}}.",
+        &[(
+            "#foo{key = one}",
+            &[
+                ("@Field", &["key"]),
+                ("@Record", &["foo"]),
+                ("_@Value", &["one"]),
+            ],
+        )],
+    );
+    let error = parse_error_text("ssr: #'@Record'{key = _@Value} where _@Record == foo.");
+    assert!(
+        error.contains("`_@Record` is not bound by the search pattern"),
+        "{error}"
+    );
+}
+
+#[test]
 fn parser_empty_query() {
     assert_eq!(parse_error_text(""), "Parse error: Could not lower rule");
 }

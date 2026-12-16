@@ -131,6 +131,14 @@ impl SsrPlaceholder {
         matches!(self.kind, PlaceholderKind::Glob)
     }
 
+    pub(crate) fn from_expr(expr: &Expr) -> Option<Self> {
+        match expr {
+            Expr::Var(var) => Self::from_var(*var),
+            Expr::Literal(Literal::Atom(atom)) => Self::from_atom(*atom),
+            _ => None,
+        }
+    }
+
     pub fn as_name(&self) -> Name {
         match &self.source {
             PlaceholderSource::Var(var) => var.as_name(),
@@ -181,6 +189,64 @@ impl PlaceholderCache {
             }
         }
         PlaceholderCache { placeholders }
+    }
+
+    /// Placeholders reachable through the same semantic children used by matching.
+    fn placeholders_in_subtree(
+        &self,
+        body: &FoldBody,
+        root: AnyExprId,
+    ) -> FxHashSet<SsrPlaceholder> {
+        let mut placeholders = FxHashSet::default();
+        let mut pending = vec![SubId::AnyExprId(root)];
+        while let Some(node) = pending.pop() {
+            match node {
+                SubId::AnyExprId(id) => {
+                    if let Some(placeholder) = self.get_placeholder(&id) {
+                        placeholders.insert(placeholder.clone());
+                        continue;
+                    }
+                    match PatternIterator::new_any_expr(&body.get_any(id)) {
+                        PatternIterator::List(list) => pending.extend(list),
+                        PatternIterator::Map(map) => {
+                            pending.extend(map.prefix);
+                            for (key, values) in map.children {
+                                pending.push(key);
+                                pending.extend(values);
+                            }
+                        }
+                        PatternIterator::Leaf => {}
+                    }
+                }
+                SubId::Var(var) => placeholders.extend(SsrPlaceholder::from_var(var)),
+                SubId::Atom(atom) => placeholders.extend(SsrPlaceholder::from_atom(atom)),
+                _ => {}
+            }
+        }
+        placeholders
+    }
+
+    pub(crate) fn validate_where_bindings(
+        &self,
+        ssr_body: &hir::SsrBody,
+        body: &FoldBody,
+    ) -> Result<(), crate::SsrError> {
+        let Some(where_clause) = &ssr_body.where_clause else {
+            return Ok(());
+        };
+        let mut bound = self.placeholders_in_subtree(body, AnyExprId::Expr(ssr_body.pattern.expr));
+        bound.extend(self.placeholders_in_subtree(body, AnyExprId::Pat(ssr_body.pattern.pat)));
+        for guard in where_clause.iter().flatten() {
+            for placeholder in self.placeholders_in_subtree(body, AnyExprId::Expr(*guard)) {
+                if !bound.contains(&placeholder) {
+                    return Err(crate::SsrError::new(format!(
+                        "Invalid `where` condition: placeholder `{}` is not bound by the search pattern",
+                        placeholder.as_name()
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Check if a pattern AnyExprId is a placeholder.
@@ -856,11 +922,10 @@ impl<'a> Matcher<'a> {
                 PlaceholderSource::Var(var) => the_match.placeholders_by_var.get(var),
                 PlaceholderSource::Atom(atom) => the_match.placeholders_by_atom.get(atom),
             }) else {
-                // The condition refers to a placeholder name that
-                // doesn't appear in the pattern. Match-time silence
-                // mirrors the lowering convention used for `_@X == lit`
-                // on a non-pattern placeholder — see `condition_from_expr`.
-                continue;
+                fail_match!(
+                    "where clause: placeholder `{}` has no binding",
+                    placeholder.as_name()
+                );
             };
             for subid in subids {
                 let Some(pm) = the_match.placeholder_values.get(subid) else {

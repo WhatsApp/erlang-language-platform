@@ -329,6 +329,7 @@ impl SsrRule {
             // mis-matching.
             let placeholder_cache = matching::PlaceholderCache::build(&body);
             matching::validate_glob_usage(&ssr_body, &body, &placeholder_cache)?;
+            placeholder_cache.validate_where_bindings(&ssr_body, &body)?;
             Ok(SsrRule {
                 parsed_rule: ssr_body.clone(),
                 conditions,
@@ -419,8 +420,7 @@ fn condition_from_expr(
 ) -> Option<(SsrPlaceholder, Condition)> {
     match &body[*cond] {
         Expr::BinaryOp { lhs, rhs, op } => {
-            let var = body[*lhs].as_var()?;
-            let ssr_placeholder = SsrPlaceholder::from_var(var)?;
+            let ssr_placeholder = SsrPlaceholder::from_expr(&body[*lhs])?;
             match op {
                 ast::BinaryOp::CompOp(CompOp::Eq { strict: _, negated }) => {
                     let Some(lit_rhs) =
@@ -453,7 +453,7 @@ fn condition_from_expr(
             if args.len() != 1 {
                 return None;
             }
-            let placeholder_arg = body[args[0]].as_var().and_then(SsrPlaceholder::from_var)?;
+            let placeholder_arg = SsrPlaceholder::from_expr(&body[args[0]])?;
             let kind = call_target_to_node_kind(body, source_map, target, error)?;
             Some((placeholder_arg, Condition::Kind(kind)))
         }
