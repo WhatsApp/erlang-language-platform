@@ -1259,6 +1259,9 @@ impl<'a> Matcher<'a> {
         if let Phase::Second(matches_out) = phase {
             let range = self.glob_range(glob_codes, prefix_codes, suffix_codes);
             self.validate_glob_ranges(glob_codes, range.as_ref())?;
+            if placeholder.as_name() == Name::from_erlang_service("_@@_") {
+                return Ok(());
+            }
 
             // Cross-occurrence equivalence: if this glob was already
             // bound in another sequence (e.g. `[_@@X, sep, _@@X]`), the
@@ -1359,6 +1362,9 @@ impl<'a> Matcher<'a> {
         if let Phase::Second(matches_out) = phase {
             let range = self.map_glob_range(&glob_codes);
             self.validate_glob_ranges(&glob_codes, range.as_ref())?;
+            if placeholder.as_name() == Name::from_erlang_service("_@@_") {
+                return Ok(());
+            }
 
             let existing_ids = match &placeholder.source {
                 PlaceholderSource::Var(var) => matches_out.placeholders_by_var.get(var),

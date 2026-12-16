@@ -2184,12 +2184,25 @@ fn ssr_glob_match_call_args_with_fixed_prefix() {
 
 #[test]
 fn ssr_glob_match_anonymous_glob() {
-    // `_@@_` is an anonymous glob — it binds (per the same single-binding
-    // semantics as `_@_`), but the binding is uninteresting.
     assert_matches(
         "ssr: {_@@_, _@Last}.",
         "f() -> {a, b, c}.",
-        &[("{a, b, c}", &[("_@@_", &["a", "b"]), ("_@Last", &["c"])])],
+        &[("{a, b, c}", &[("_@Last", &["c"])])],
+    );
+}
+
+#[test]
+fn ssr_repeated_anonymous_globs_are_independent() {
+    assert_matches(
+        "ssr: {[_@@_], [_@@_]}.",
+        "f() -> {[], [a, b]}.",
+        &[("{[], [a, b]}", &[])],
+    );
+    assert_matches("ssr: {[_@@Xs], [_@@Xs]}.", "f() -> {[], [a, b]}.", &[]);
+    assert_matches(
+        "ssr: #{_@@_ => _@@_}.",
+        "f() -> #{key => value}.",
+        &[("#{key => value}", &[])],
     );
 }
 
@@ -2701,10 +2714,7 @@ fn ssr_glob_match_map_rest_keys_only() {
     assert_matches(
         "ssr: #{tag => error, _@@_ => _}.",
         "f() -> #{tag => error, reason => timeout, code => 42}.",
-        &[(
-            "#{tag => error, reason => timeout, code => 42}",
-            &[("_@@_", &["reason", "code"])],
-        )],
+        &[("#{tag => error, reason => timeout, code => 42}", &[])],
     );
 }
 
@@ -2715,10 +2725,7 @@ fn ssr_glob_match_map_rest_keys_only_unordered() {
     assert_matches(
         "ssr: #{tag => error, _@@_ => _}.",
         "f() -> #{reason => timeout, tag => error, code => 42}.",
-        &[(
-            "#{reason => timeout, tag => error, code => 42}",
-            &[("_@@_", &["reason", "code"])],
-        )],
+        &[("#{reason => timeout, tag => error, code => 42}", &[])],
     );
 }
 
@@ -2742,7 +2749,7 @@ fn ssr_glob_match_map_rest_empty() {
     assert_matches(
         "ssr: #{tag => error, _@@_ => _}.",
         "f() -> #{tag => error}.",
-        &[("#{tag => error}", &[("_@@_", &[])])],
+        &[("#{tag => error}", &[])],
     );
 }
 
@@ -2760,7 +2767,7 @@ fn ssr_glob_match_map_only_glob() {
     assert_matches(
         "ssr: #{_@@_ => _}.",
         "f() -> #{a => 1, b => 2}.",
-        &[("#{a => 1, b => 2}", &[("_@@_", &["a", "b"])])],
+        &[("#{a => 1, b => 2}", &[])],
     );
 }
 
@@ -2783,10 +2790,7 @@ fn ssr_glob_match_map_values_only() {
         "f() -> #{tag => error, reason => timeout, code => 42}.",
         &[(
             "#{tag => error, reason => timeout, code => 42}",
-            &[
-                ("_@@Vals", &["timeout", "42"]),
-                ("_@@_", &["reason", "code"]),
-            ],
+            &[("_@@Vals", &["timeout", "42"])],
         )],
     );
 }
@@ -2934,10 +2938,7 @@ fn ssr_glob_match_map_update_rest() {
     assert_matches(
         "ssr: _@M#{tag := error, _@@_ := _}.",
         "f(M) -> M#{tag := error, reason := timeout}.",
-        &[(
-            "M#{tag := error, reason := timeout}",
-            &[("_@@_", &["reason"]), ("_@M", &["M"])],
-        )],
+        &[("M#{tag := error, reason := timeout}", &[("_@M", &["M"])])],
     );
 }
 
@@ -2946,10 +2947,7 @@ fn ssr_glob_match_map_update_rest_named_last() {
     assert_matches(
         "ssr: _@M#{_@@_ := _, tag := error}.",
         "f(M) -> M#{tag := error, reason := timeout}.",
-        &[(
-            "M#{tag := error, reason := timeout}",
-            &[("_@@_", &["reason"]), ("_@M", &["M"])],
-        )],
+        &[("M#{tag := error, reason := timeout}", &[("_@M", &["M"])])],
     );
 }
 
@@ -2958,7 +2956,7 @@ fn ssr_glob_match_map_update_rest_empty() {
     assert_matches(
         "ssr: _@M#{tag := error, _@@_ := _}.",
         "f(M) -> M#{tag := error}.",
-        &[("M#{tag := error}", &[("_@@_", &[]), ("_@M", &["M"])])],
+        &[("M#{tag := error}", &[("_@M", &["M"])])],
     );
 }
 

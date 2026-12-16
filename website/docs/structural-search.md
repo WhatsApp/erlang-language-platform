@@ -64,7 +64,8 @@ Placeholders are how you say "match anything here". They are written using a
 |---|---|---|
 | `_@Name` | Any single expression or pattern | Bound to `Name`; reuse the name to require equality (see below) |
 | `_@_` | Anything | Anonymous wildcard — matches but binds nothing |
-| `_@@Name` | Zero or more sibling elements | A **glob**; see [Globs](#globs) |
+| `_@@Name` | Zero or more sibling elements | A named [glob](#globs); repeated occurrences require equal sequences |
+| `_@@_` | Zero or more sibling elements | Anonymous [glob](#globs) — each occurrence is independent and binds nothing |
 | `@Name` | An atom | Atom placeholder, used where only an atom is syntactically valid |
 
 ### Reusing a placeholder requires equality
