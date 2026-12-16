@@ -3195,6 +3195,35 @@ fn ssr_map_impossible_entry_fails_without_searching() {
 }
 
 #[test]
+fn ssr_map_fields_must_share_a_where_alternative() {
+    // The first structural assignment binds (a, c), but those fields
+    // are admitted by different alternatives. Both (a, d) and (b, c)
+    // are valid; the matcher only needs to return the first of them.
+    for extra in [0, 64] {
+        let mut alternatives: Vec<_> = (0..extra).map(|i| format!("_@K1 == unused{i}")).collect();
+        alternatives.extend(["_@K1 == a, _@K2 == d".into(), "_@K1 == b, _@K2 == c".into()]);
+        let pattern = format!(
+            "ssr: #{{_@K1 => 1, _@K2 => 2, _@@Keys => _@@Values}} where {}.",
+            alternatives.join("; ")
+        );
+        assert_matches(
+            &pattern,
+            "f() -> #{a => 1, b => 1, c => 2, d => 2}.",
+            &[(
+                "#{a => 1, b => 1, c => 2, d => 2}",
+                &[
+                    ("_@@Keys", &["b", "c"]),
+                    ("_@@Values", &["1", "2"]),
+                    ("_@K1", &["a"]),
+                    ("_@K2", &["d"]),
+                ],
+            )],
+        );
+        assert_matches(&pattern, "f() -> #{a => 1, c => 2}.", &[]);
+    }
+}
+
+#[test]
 fn ssr_map_two_guarded_placeholder_keys() {
     // Both placeholder keys are guarded, and the assignment that
     // satisfies both is not the one either would pick on its own.

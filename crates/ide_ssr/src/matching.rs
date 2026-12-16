@@ -327,10 +327,61 @@ struct MapSearch<'a> {
     entries: &'a [(&'a SubId, &'a Vec<SubId>)],
     /// Code fields available to bind, in source order.
     code_keys: &'a [(&'a SubId, &'a Vec<SubId>)],
-    /// Per entry, the indices into `code_keys` it could bind on its own.
-    candidates: Vec<Vec<usize>>,
+    /// Per entry, the code fields that could bind it and their viable guards.
+    candidates: Vec<Vec<MapCandidate>>,
     /// Entry indices, most-constrained first.
     order: Vec<usize>,
+}
+
+struct MapCandidate {
+    code_index: usize,
+    alternatives: GuardAlternatives,
+}
+
+/// Alternatives of the rule's `where` clause not ruled out by this choice.
+/// Unguarded fields use `All`; typical guards fit in one word.
+#[derive(Clone)]
+enum GuardAlternatives {
+    All,
+    Inline(u64),
+    Wide(Vec<u64>),
+}
+
+impl GuardAlternatives {
+    fn empty(count: usize) -> Self {
+        if count <= 64 {
+            Self::Inline(0)
+        } else {
+            Self::Wide(vec![0; count.div_ceil(64)])
+        }
+    }
+
+    fn insert(&mut self, index: usize) {
+        match self {
+            Self::All => {}
+            Self::Inline(bits) => *bits |= 1 << index,
+            Self::Wide(words) => words[index / 64] |= 1 << (index % 64),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::All => false,
+            Self::Inline(bits) => *bits == 0,
+            Self::Wide(words) => words.iter().all(|&word| word == 0),
+        }
+    }
+
+    fn intersect(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::All, masks) | (masks, Self::All) => masks.clone(),
+            (Self::Inline(a), Self::Inline(b)) => Self::Inline(a & b),
+            (Self::Wide(a), Self::Wide(b)) => {
+                Self::Wide(a.iter().zip(b).map(|(a, b)| a & b).collect())
+            }
+            _ => unreachable!("guard masks belong to the same rule"),
+        }
+    }
 }
 
 /// What the `where` clause managed to say about a candidate field.
@@ -1774,7 +1825,7 @@ impl<'a> Matcher<'a> {
             assignment: vec![usize::MAX; entries.len()],
             budget,
         };
-        if self.extend_map_assignment(phase, &search, &mut state, 0) {
+        if self.extend_map_assignment(phase, &search, &mut state, &GuardAlternatives::All, 0) {
             Ok(state.assignment)
         } else if state.budget == 0 {
             fail_match!("gave up assigning map fields");
@@ -1792,20 +1843,25 @@ impl<'a> Matcher<'a> {
         entries: &[(&SubId, &Vec<SubId>)],
         code_keys: &[(&SubId, &Vec<SubId>)],
         budget: &mut usize,
-    ) -> Result<Vec<Vec<usize>>, MatchFailed> {
+    ) -> Result<Vec<Vec<MapCandidate>>, MatchFailed> {
         let mut candidates = Vec::with_capacity(entries.len());
         for entry in entries {
             let mut viable = Vec::new();
             let mut undecided = Vec::new();
-            for (index, code) in code_keys.iter().enumerate() {
+            for (code_index, code) in code_keys.iter().enumerate() {
                 if *budget == 0 {
                     fail_match!("gave up collecting map field candidates");
                 }
                 *budget -= 1;
-                match self.probe_map_entry(entry, code) {
-                    Ok(GuardVerdict::Admitted) => viable.push(index),
-                    Ok(GuardVerdict::Undecided) => undecided.push(index),
-                    Err(_) => {}
+                if let Ok((verdict, alternatives)) = self.probe_map_entry(entry, code) {
+                    let candidate = MapCandidate {
+                        code_index,
+                        alternatives,
+                    };
+                    match verdict {
+                        GuardVerdict::Admitted => viable.push(candidate),
+                        GuardVerdict::Undecided => undecided.push(candidate),
+                    }
                 }
             }
             // A candidate the `where` clause could not rule on is tried
@@ -1843,6 +1899,7 @@ impl<'a> Matcher<'a> {
         phase: &mut Phase<'_>,
         search: &MapSearch<'_>,
         state: &mut MapSearchState,
+        alternatives: &GuardAlternatives,
         depth: usize,
     ) -> bool {
         let Some(&entry_index) = search.order.get(depth) else {
@@ -1855,7 +1912,8 @@ impl<'a> Matcher<'a> {
             // nothing to restore.
             Phase::First => None,
         };
-        for &code_index in &search.candidates[entry_index] {
+        for candidate in &search.candidates[entry_index] {
+            let code_index = candidate.code_index;
             if state.used[code_index] {
                 continue;
             }
@@ -1864,13 +1922,17 @@ impl<'a> Matcher<'a> {
             }
             state.budget -= 1;
 
+            let viable = alternatives.intersect(&candidate.alternatives);
+            if viable.is_empty() {
+                continue;
+            }
             let bound = self
                 .attempt_match_map_entry(phase, entry, &search.code_keys[code_index])
                 .is_ok();
             if bound {
                 state.used[code_index] = true;
                 state.assignment[entry_index] = code_index;
-                if self.extend_map_assignment(phase, search, state, depth + 1) {
+                if self.extend_map_assignment(phase, search, state, &viable, depth + 1) {
                     return true;
                 }
                 state.assignment[entry_index] = usize::MAX;
@@ -1889,16 +1951,16 @@ impl<'a> Matcher<'a> {
         &self,
         entry: &(&SubId, &Vec<SubId>),
         code: &(&SubId, &Vec<SubId>),
-    ) -> Result<GuardVerdict, MatchFailed> {
+    ) -> Result<(GuardVerdict, GuardAlternatives), MatchFailed> {
         let mut phase = Phase::First;
         self.attempt_match_map_key(&mut phase, entry.0, code.0)?;
-        let verdict = self.check_map_key_conditions(entry.0, code.0)?;
+        let guards = self.check_map_key_conditions(entry.0, code.0)?;
         self.attempt_match_pattern_lists(
             &mut phase,
             entry.1.clone().into(),
             code.1.clone().into(),
         )?;
-        Ok(verdict)
+        Ok(guards)
     }
 
     fn attempt_match_map_entry(
@@ -1924,35 +1986,27 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    /// Reject a candidate code key that no alternative of the `where`
-    /// clause could accept. This only steers the search: the clause is
-    /// still evaluated in full by `check_where_disjunction` once every
-    /// placeholder in the rule is bound, so a candidate admitted here
-    /// can still be rejected later.
-    ///
-    /// Only conditions the candidate settles on its own are consulted —
-    /// `is_<kind>(_@X)` and `_@X == literal`. A relational condition
-    /// compares the key against another placeholder, whose binding this
-    /// probe does not hold, so it can neither admit nor reject; it
-    /// leaves its alternative undecided, and the candidate is admitted
-    /// on the strength of the alternatives that could be settled.
+    /// Keep every alternative that could still accept this key. Intersecting
+    /// these sets across fields prevents mixing choices that only work under
+    /// different alternatives. The complete match still checks the guard.
     fn check_map_key_conditions(
         &self,
         pattern: &SubId,
         code: &SubId,
-    ) -> Result<GuardVerdict, MatchFailed> {
+    ) -> Result<(GuardVerdict, GuardAlternatives), MatchFailed> {
         if self.rule.conditions.is_empty() {
-            return Ok(GuardVerdict::Admitted);
+            return Ok((GuardVerdict::Admitted, GuardAlternatives::All));
         }
         let Some(placeholder) = self.get_placeholder_for_node(pattern) else {
-            return Ok(GuardVerdict::Admitted);
+            return Ok((GuardVerdict::Admitted, GuardAlternatives::All));
         };
-        let mut undecided = false;
-        for conjunction in &self.rule.conditions {
+        let mut alternatives = GuardAlternatives::empty(self.rule.conditions.len());
+        let mut verdict = GuardVerdict::Undecided;
+        for (index, conjunction) in self.rule.conditions.iter().enumerate() {
             let Some(conditions) = conjunction.get(placeholder.as_ref()) else {
-                // This alternative says nothing about the key, so it
-                // could still accept this candidate.
-                return Ok(GuardVerdict::Admitted);
+                alternatives.insert(index);
+                verdict = GuardVerdict::Admitted;
+                continue;
             };
             let mut relational = false;
             let mut rejected = false;
@@ -1964,20 +2018,17 @@ impl<'a> Matcher<'a> {
                     break;
                 }
             }
-            if rejected {
-                continue;
-            }
-            if relational {
-                undecided = true;
-            } else {
-                return Ok(GuardVerdict::Admitted);
+            if !rejected {
+                alternatives.insert(index);
+                if !relational {
+                    verdict = GuardVerdict::Admitted;
+                }
             }
         }
-        if undecided {
-            Ok(GuardVerdict::Undecided)
-        } else {
+        if alternatives.is_empty() {
             fail_match!("map key rejected by the `where` clause");
         }
+        Ok((verdict, alternatives))
     }
 
     fn attempt_match_leaf(
