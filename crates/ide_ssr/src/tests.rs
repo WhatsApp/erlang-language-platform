@@ -2932,8 +2932,8 @@ fn ssr_map_duplicate_keys_are_distinct_entries() {
             &[("_@@Keys", &["a", "a"]), ("_@@Vals", &["1", "2"])],
         )],
     );
-    // A literal entry takes the first occurrence with a matching key,
-    // and the glob absorbs the rest.
+    // A literal entry takes the occurrence whose value it matches, and
+    // the glob absorbs the other.
     assert_matches(
         "ssr: #{a => 1, _@@Keys => _@@Vals}.",
         "f() -> #{a => 1, a => 2}.",
@@ -2942,13 +2942,16 @@ fn ssr_map_duplicate_keys_are_distinct_entries() {
             &[("_@@Keys", &["a"]), ("_@@Vals", &["2"])],
         )],
     );
-    // The literal commits on the key alone, so a value that only the
-    // second occurrence satisfies does not match: `a => 2` takes the
-    // `a => 1` entry, then `1` fails against `2`.
+    // Backtracking picks the occurrence by value, not just by key: the
+    // literal skips past `a => 1` to take `a => 2`, leaving the first
+    // occurrence to the glob.
     assert_matches(
         "ssr: #{a => 2, _@@Keys => _@@Vals}.",
         "f() -> #{a => 1, a => 2}.",
-        &[],
+        &[(
+            "#{a => 1, a => 2}",
+            &[("_@@Keys", &["a"]), ("_@@Vals", &["1"])],
+        )],
     );
     // Without a glob the second entry is unmatched, so the whole map
     // fails.
@@ -3036,28 +3039,14 @@ fn ssr_glob_map_cross_occurrence_non_equivalent_does_not_match() {
     );
 }
 
-/// TODO: a map pattern with a placeholder key plus a glob entry
-/// commits to the first structurally-matching code entry and never
-/// backtracks. A placeholder matches anything, and the
-/// `where` guard is only checked once the whole match is assembled, so
-/// a guard failure kills the match instead of trying the next entry.
-/// Only the entry the placeholder happened to bind can ever satisfy the
-/// guard; the remaining keys silently report no match.
-///
-/// Once fixed, each of the three guards below should match the map,
-/// binding `_@K`/`_@Val` to the named entry and the glob to the other
-/// two entries.
-///
-/// The guard is the clearest way to see the defect, but not its only
-/// form: first-fit fails whenever the first entry a pattern entry
-/// happens to fit is not the one that lets the rest of the pattern
-/// match. The tests below this one pin the other forms.
+/// A placeholder key matches anything, so a guarded key can only be
+/// found if the matcher reconsiders its first choice. Each guard below
+/// picks out its own entry, and the glob absorbs the other two.
 #[test]
-fn ssr_glob_map_placeholder_key_with_guard_binds_one_entry() {
+fn ssr_glob_map_placeholder_key_with_guard_matches_each_key() {
     let code = "f() -> #{alpha => A, beta => B, gamma => C}.";
     let whole = "#{alpha => A, beta => B, gamma => C}";
 
-    // The placeholder binds the first entry, so this guard succeeds.
     assert_matches(
         "ssr: #{_@K => _@Val, _@@KK => _@@VV} where _@K == alpha.",
         code,
@@ -3071,50 +3060,41 @@ fn ssr_glob_map_placeholder_key_with_guard_binds_one_entry() {
             ],
         )],
     );
-
-    // The other two entries are unreachable. Expected once fixed:
-    //     &[(
-    //         whole,
-    //         &[
-    //             ("_@@KK", &["alpha", "gamma"]),
-    //             ("_@@VV", &["A", "C"]),
-    //             ("_@K", &["beta"]),
-    //             ("_@Val", &["B"]),
-    //         ],
-    //     )],
     assert_matches(
         "ssr: #{_@K => _@Val, _@@KK => _@@VV} where _@K == beta.",
         code,
-        &[],
+        &[(
+            whole,
+            &[
+                ("_@@KK", &["alpha", "gamma"]),
+                ("_@@VV", &["A", "C"]),
+                ("_@K", &["beta"]),
+                ("_@Val", &["B"]),
+            ],
+        )],
     );
-    // Expected once fixed:
-    //     &[(
-    //         whole,
-    //         &[
-    //             ("_@@KK", &["alpha", "beta"]),
-    //             ("_@@VV", &["A", "B"]),
-    //             ("_@K", &["gamma"]),
-    //             ("_@Val", &["C"]),
-    //         ],
-    //     )],
     assert_matches(
         "ssr: #{_@K => _@Val, _@@KK => _@@VV} where _@K == gamma.",
         code,
-        &[],
+        &[(
+            whole,
+            &[
+                ("_@@KK", &["alpha", "beta"]),
+                ("_@@VV", &["A", "B"]),
+                ("_@K", &["gamma"]),
+                ("_@Val", &["C"]),
+            ],
+        )],
     );
 
-    // A guard naming a key the map does not have still fails, before
-    // and after the fix.
+    // A guard naming a key the map does not have still fails.
     assert_matches(
         "ssr: #{_@K => _@Val, _@@KK => _@@VV} where _@K == delta.",
         code,
         &[],
     );
 
-    // With distinct literal keys there is only ever one entry a pattern
-    // entry can fit, so first-fit is enough and every position works.
-    // `ssr_map_literal_key_backtracks_over_duplicate_keys` below shows
-    // that this is a property of the keys, not of literal keys as such.
+    // The literal-key form is unchanged at every position.
     assert_matches(
         "ssr: #{beta => _@Val, _@@KK => _@@VV}.",
         code,
@@ -3141,23 +3121,19 @@ fn ssr_glob_map_placeholder_key_with_guard_binds_one_entry() {
     );
 }
 
-/// TODO: the same first-fit defect without a guard: the placeholder
-/// key fits `alpha` first, but its value doesn't, and the entry is
-/// never reconsidered.
-///
-/// Expected once fixed:
-///     &[(
-///         "#{alpha => 1, beta => 42}",
-///         &[("_@@KK", &["alpha"]), ("_@@VV", &["1"]), ("_@K", &["beta"])],
-///     )],
 #[test]
 fn ssr_map_placeholder_key_backtracks_on_value_mismatch() {
+    // The placeholder key fits `alpha` first, but its value doesn't;
+    // the matcher has to reconsider and take `beta`.
     assert_matches(
         "ssr: #{_@K => 42, _@@KK => _@@VV}.",
         "f() -> #{alpha => 1, beta => 42}.",
-        &[],
+        &[(
+            "#{alpha => 1, beta => 42}",
+            &[("_@@KK", &["alpha"]), ("_@@VV", &["1"]), ("_@K", &["beta"])],
+        )],
     );
-    // No entry has the value, so the whole map fails either way.
+    // No entry has the value, so the whole map fails.
     assert_matches(
         "ssr: #{_@K => 42, _@@KK => _@@VV}.",
         "f() -> #{alpha => 1, beta => 2}.",
@@ -3165,42 +3141,35 @@ fn ssr_map_placeholder_key_backtracks_on_value_mismatch() {
     );
 }
 
-/// TODO: the same defect with a literal key: two entries share a key
-/// and only the second has the value the pattern wants, so first-fit on
-/// the key alone is not enough. Placeholders are not involved, which is
-/// why the defect is first-fit, not placeholder binding.
-///
-/// Expected once fixed:
-///     &[("#{a => 2, a => 1}", &[("_@@KK", &["a"]), ("_@@VV", &["2"])])],
 #[test]
 fn ssr_map_literal_key_backtracks_over_duplicate_keys() {
+    // Two entries share a key and only the second has the value the
+    // pattern wants, so first-fit on the key alone is not enough.
     assert_matches(
         "ssr: #{a => 1, _@@KK => _@@VV}.",
         "f() -> #{a => 2, a => 1}.",
-        &[],
+        &[("#{a => 2, a => 1}", &[("_@@KK", &["a"]), ("_@@VV", &["2"])])],
     );
 }
 
-/// TODO: the same defect across entries: `_@V` spans two entries, so
-/// the placeholder key can only take a field whose value matches what
-/// the literal key already bound. First-fit takes `beta` and stops.
-///
-/// Expected once fixed:
-///     &[(
-///         "#{alpha => 1, beta => 2, gamma => 1}",
-///         &[
-///             ("_@@KK", &["beta"]),
-///             ("_@@VV", &["2"]),
-///             ("_@K", &["gamma"]),
-///             ("_@V", &["1", "1"]),
-///         ],
-///     )],
 #[test]
 fn ssr_map_repeated_placeholder_across_entries() {
+    // `_@V` spans two entries, so the placeholder key can only take a
+    // field whose value matches what the literal key already bound.
+    // Probing an entry on its own cannot see that, so the choice is
+    // only rejected once the assignment is replayed for real.
     assert_matches(
         "ssr: #{alpha => _@V, _@K => _@V, _@@KK => _@@VV}.",
         "f() -> #{alpha => 1, beta => 2, gamma => 1}.",
-        &[],
+        &[(
+            "#{alpha => 1, beta => 2, gamma => 1}",
+            &[
+                ("_@@KK", &["beta"]),
+                ("_@@VV", &["2"]),
+                ("_@K", &["gamma"]),
+                ("_@V", &["1", "1"]),
+            ],
+        )],
     );
     // No other field shares the value, so there is nothing to bind.
     assert_matches(
@@ -3210,48 +3179,147 @@ fn ssr_map_repeated_placeholder_across_entries() {
     );
 }
 
-/// TODO: the same defect with two guarded keys: the assignment that
-/// satisfies both guards is not the one either key would pick on its
-/// own, so first-fit cannot reach it.
-///
-/// Expected once fixed:
-///     &[(
-///         "#{alpha => A, beta => B, gamma => C}",
-///         &[
-///             ("_@@KK", &["beta"]),
-///             ("_@@VV", &["B"]),
-///             ("_@K1", &["gamma"]),
-///             ("_@K2", &["alpha"]),
-///             ("_@V1", &["C"]),
-///             ("_@V2", &["A"]),
-///         ],
-///     )],
 #[test]
-fn ssr_map_two_guarded_placeholder_keys() {
+fn ssr_map_impossible_entry_fails_without_searching() {
+    // `_@K3` can match no field, which is discovered while collecting
+    // candidates — before any assignment is attempted. Behavioural
+    // check only; the point is that it does not walk 100 x 99 x 98
+    // combinations to find out.
+    let fields: Vec<String> = (0..100).map(|i| format!("f{i} => {i}")).collect();
+    let code = format!("f() -> #{{{}}}.", fields.join(", "));
     assert_matches(
-        "ssr: #{_@K1 => _@V1, _@K2 => _@V2, _@@KK => _@@VV} where _@K1 == gamma, _@K2 == alpha.",
-        "f() -> #{alpha => A, beta => B, gamma => C}.",
+        "ssr: #{_@K1 => _@V1, _@K2 => _@V2, _@K3 => 999999, _@@KK => _@@VV}.",
+        &code,
         &[],
     );
 }
 
-/// TODO: the same defect for records: record fields are assigned by
-/// the same code as map entries, with `'@K'` — the atom placeholder,
-/// since a field name must be an atom — in place of a placeholder key.
-/// `'@K'` fits `k1` first, its value does not match, and the field is
-/// never reconsidered.
+#[test]
+fn ssr_map_two_guarded_placeholder_keys() {
+    // Both placeholder keys are guarded, and the assignment that
+    // satisfies both is not the one either would pick on its own.
+    assert_matches(
+        "ssr: #{_@K1 => _@V1, _@K2 => _@V2, _@@KK => _@@VV} where _@K1 == gamma, _@K2 == alpha.",
+        "f() -> #{alpha => A, beta => B, gamma => C}.",
+        &[(
+            "#{alpha => A, beta => B, gamma => C}",
+            &[
+                ("_@@KK", &["beta"]),
+                ("_@@VV", &["B"]),
+                ("_@K1", &["gamma"]),
+                ("_@K2", &["alpha"]),
+                ("_@V1", &["C"]),
+                ("_@V2", &["A"]),
+            ],
+        )],
+    );
+}
+
+/// The other form of per-placeholder condition. A kind guard picks out
+/// its entry exactly as an equality guard does, and the glob absorbs
+/// the rest.
+#[test]
+fn ssr_map_placeholder_key_with_kind_guard() {
+    let code = "f() -> #{alpha => A, 42 => B}.";
+    let whole = "#{alpha => A, 42 => B}";
+
+    assert_matches(
+        "ssr: #{_@K => _@Val, _@@KK => _@@VV} where is_integer(_@K).",
+        code,
+        &[(
+            whole,
+            &[
+                ("_@@KK", &["alpha"]),
+                ("_@@VV", &["A"]),
+                ("_@K", &["42"]),
+                ("_@Val", &["B"]),
+            ],
+        )],
+    );
+    assert_matches(
+        "ssr: #{_@K => _@Val, _@@KK => _@@VV} where is_atom(_@K).",
+        code,
+        &[(
+            whole,
+            &[
+                ("_@@KK", &["42"]),
+                ("_@@VV", &["B"]),
+                ("_@K", &["alpha"]),
+                ("_@Val", &["A"]),
+            ],
+        )],
+    );
+    // No entry is of the kind asked for.
+    assert_matches(
+        "ssr: #{_@K => _@Val, _@@KK => _@@VV} where is_tuple(_@K).",
+        code,
+        &[],
+    );
+}
+
+/// A relational guard — one comparing the key against another
+/// placeholder rather than against a literal — is not pushed into the
+/// field search. The search has no binding for the other side, so it
+/// can neither admit nor reject on that basis, and must not treat the
+/// condition as failed.
 ///
-/// Expected once fixed:
+/// Relational conditions are unimplemented, so a rule resting entirely
+/// on one still does not match. Expected once they land:
 ///     &[(
-///         "#foo{k1 = 1, k2 = 42}",
-///         &[("@K", &["k2"]), ("@K2", &["k1"]), ("_@V2", &["1"])],
+///         "#{alpha => alpha, beta => 2}",
+///         &[
+///             ("_@@KK", &["beta"]),
+///             ("_@@VV", &["2"]),
+///             ("_@K", &["alpha"]),
+///             ("_@Val", &["alpha"]),
+///         ],
 ///     )],
+#[test]
+fn ssr_map_placeholder_key_relational_guard_not_pushed_down() {
+    assert_matches(
+        "ssr: #{_@K => _@Val, _@@KK => _@@VV} where _@K == _@Val.",
+        "f() -> #{alpha => alpha, beta => 2}.",
+        &[],
+    );
+}
+
+/// The reason a relational condition may not simply be skipped. Here it
+/// shares a `where` clause with a decidable alternative that does pick
+/// an entry. Reading the relational alternative as "accepts anything"
+/// would let `alpha` into the search ahead of `beta` and lose the
+/// match; reading it as "rejects everything" happens to work today only
+/// because relational conditions never match. Neither is right, so the
+/// alternative it appears in is left undecided and tried last.
+#[test]
+fn ssr_map_relational_alternative_beside_a_decidable_one() {
+    assert_matches(
+        "ssr: #{_@K => _@Val, _@@KK => _@@VV} where _@K == beta ; _@K == _@Val.",
+        "f() -> #{alpha => 1, beta => 2}.",
+        &[(
+            "#{alpha => 1, beta => 2}",
+            &[
+                ("_@@KK", &["alpha"]),
+                ("_@@VV", &["1"]),
+                ("_@K", &["beta"]),
+                ("_@Val", &["2"]),
+            ],
+        )],
+    );
+}
+
+/// Record fields are assigned by the same code as map entries, with
+/// `'@K'` — the atom placeholder, since a field name must be an atom —
+/// in place of a placeholder key. `'@K'` fits `k1` first, its value
+/// does not match, so the search has to reconsider and take `k2`.
 #[test]
 fn ssr_record_placeholder_field_backtracks_on_value_mismatch() {
     assert_matches(
         "ssr: #foo{'@K' = 42, '@K2' = _@V2}.",
         "fn() -> X = #foo{k1 = 1, k2 = 42}, X.",
-        &[],
+        &[(
+            "#foo{k1 = 1, k2 = 42}",
+            &[("@K", &["k2"]), ("@K2", &["k1"]), ("_@V2", &["1"])],
+        )],
     );
     // No field has the value, so the whole record fails either way.
     assert_matches(

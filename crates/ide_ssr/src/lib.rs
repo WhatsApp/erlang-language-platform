@@ -42,16 +42,13 @@
 // template-side support).
 //
 // Map and record entries are unordered in Erlang, but SSR visits them
-// in source order — a node yields at most one match, never one per
-// possible assignment. Literal (non-placeholder) key entries are
-// assigned first, then placeholder-key entries in source order over
-// the entries that remain. In both passes a pattern entry commits to
-// the first candidate whose *key* matches; if that entry's value then
-// fails to match, the map match fails rather than retrying a later
-// entry. So a placeholder key (`#{_@K => _@V, _@@Rest => _}`) takes
-// the first *unclaimed* entry irrespective of any further constraints
-// on it (e.g. a `where` guard), and a repeated key
-// (`#{a => 1, a => 2}`) is two entries, not one.
+// in source order and keeps the first assignment of pattern entries to
+// code entries that succeeds — a node yields at most one match, never
+// one per possible assignment. A pattern whose key is a placeholder
+// (`#{_@K => _@V, _@@Rest => _}`) therefore binds the first entry that
+// lets the rest of the pattern match, including its `where` clause,
+// rather than the first entry the key alone happens to fit. A repeated
+// key (`#{a => 1, a => 2}`) is two entries, not one.
 //
 // ```erlang
 // // ssr: {a, _@@Rest} matches {a, b, c, d}; Rest binds to [b, c, d]
@@ -280,6 +277,25 @@ pub enum Condition {
     Literal(GuardLiteral),
     Not(Box<Condition>),
     Kind(NodeKind),
+}
+
+impl Condition {
+    /// Whether the condition compares its subject against another
+    /// placeholder rather than against a value the rule fixes. Such a
+    /// condition says nothing about a candidate node on its own: it
+    /// needs the other placeholder's binding, so only a caller holding
+    /// the whole match can evaluate it.
+    pub(crate) fn is_relational(&self) -> bool {
+        match self {
+            Condition::Literal(GuardLiteral::Var(var)) => SsrPlaceholder::from_var(*var).is_some(),
+            Condition::Literal(GuardLiteral::Literal(Literal::Atom(atom))) => {
+                SsrPlaceholder::from_atom(*atom).is_some()
+            }
+            Condition::Literal(GuardLiteral::Literal(_)) => false,
+            Condition::Not(condition) => condition.is_relational(),
+            Condition::Kind(_) => false,
+        }
+    }
 }
 
 /// HIR node kinds usable in `where is_<kind>(_@X)` guard clauses. The

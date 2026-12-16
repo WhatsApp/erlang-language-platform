@@ -301,6 +301,62 @@ macro_rules! fail_match {
     ($($args:tt)*) => {return Err(match_error!($($args)*))};
 }
 
+/// Steps allowed per (pattern field, code field) pair while searching
+/// for an assignment of a map or record pattern's fields. The search is
+/// worst-case combinatorial, so it needs a cap; deriving the cap from
+/// the problem size keeps it above what a legitimate search costs. Two
+/// placeholder-keyed fields over a 100-field map, for instance, is
+/// inherently ~n^2 = 10,000 steps and must not be cut off.
+const MAP_ASSIGNMENT_BUDGET_PER_PAIR: usize = 64;
+
+/// Absolute ceiling on the above, so a huge map cannot buy an
+/// unbounded search.
+const MAP_ASSIGNMENT_BUDGET_CEILING: usize = 1_000_000;
+
+fn map_assignment_budget(entries: usize, code_keys: usize) -> usize {
+    entries
+        .saturating_mul(code_keys)
+        .saturating_mul(MAP_ASSIGNMENT_BUDGET_PER_PAIR)
+        .max(code_keys)
+        .min(MAP_ASSIGNMENT_BUDGET_CEILING)
+}
+
+/// The fixed inputs of one map or record field-assignment search.
+struct MapSearch<'a> {
+    /// Pattern fields needing a code field, glob entry excluded.
+    entries: &'a [(&'a SubId, &'a Vec<SubId>)],
+    /// Code fields available to bind, in source order.
+    code_keys: &'a [(&'a SubId, &'a Vec<SubId>)],
+    /// Per entry, the indices into `code_keys` it could bind on its own.
+    candidates: Vec<Vec<usize>>,
+    /// Entry indices, most-constrained first.
+    order: Vec<usize>,
+}
+
+/// What the `where` clause managed to say about a candidate field.
+/// Rejection is an `Err`, so this only distinguishes the two ways a
+/// candidate can be admitted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardVerdict {
+    /// Every condition bearing on the candidate was evaluated, and the
+    /// candidate passed them all.
+    Admitted,
+    /// Some condition could not be evaluated here, so the candidate is
+    /// admitted only for want of a reason to reject it.
+    Undecided,
+}
+
+/// The mutable state carried down the search.
+struct MapSearchState {
+    /// Code fields already claimed by a shallower entry.
+    used: Vec<bool>,
+    /// Per entry, its chosen index into `code_keys`; `usize::MAX` until
+    /// the entry is reached.
+    assignment: Vec<usize>,
+    /// Remaining share of `MAP_ASSIGNMENT_BUDGET`.
+    budget: usize,
+}
+
 /// Information about a match that was found.
 #[derive(Debug, Clone)]
 pub struct Match {
@@ -738,19 +794,20 @@ fn subids_structurally_equivalent_with_cache(
     code: &AnyExprId,
     placeholder_cache: &PlaceholderCache,
 ) -> bool {
-    get_match(
-        false,
+    // Compare the fragments themselves. The enclosing rule's `where`
+    // clause needs the full match's bindings, which are not present here.
+    Matcher::new(
+        sema,
         rule,
+        None,
+        &[],
         pattern,
         &body.body.origin,
-        code,
-        &None,
-        &[],
-        sema,
         body,
         body,
         placeholder_cache,
     )
+    .attempt_match_node(&mut Phase::First, pattern, &SubId::AnyExprId(*code))
     .is_ok()
 }
 
@@ -1637,31 +1694,27 @@ impl<'a> Matcher<'a> {
             }
         }
 
-        let mut code_keys: Vec<(&SubId, &Vec<SubId>)> =
+        let code_keys: Vec<(&SubId, &Vec<SubId>)> =
             code_it.children.iter().map(|(k, v)| (k, v)).collect();
-        // Note: this is potentially n^2 in the number of fields
-        for p in non_placeholders {
-            if let Ok(index) = self.attempt_match_vec(phase, &p, &code_keys) {
-                code_keys.remove(index);
-            } else {
-                fail_match!("no non-placeholder match in child vector");
-            };
-        }
-        // We have dealt with the non-placeholders, which give an explicit match.
-        // Now we assign the placeholders in the order they appear,
-        // with the fields in the order they appear.
-        for p in placeholders {
-            if let Ok(index) = self.attempt_match_vec(phase, &p, &code_keys) {
-                code_keys.remove(index);
-            } else {
-                fail_match!("no placeholder match in child vector");
-            };
-        }
+
+        // Literal keys before placeholder keys, so that a tie in the
+        // candidate counts below resolves towards the more specific
+        // pattern entry.
+        let entries: Vec<(&SubId, &Vec<SubId>)> =
+            non_placeholders.into_iter().chain(placeholders).collect();
+        let assignment = self.solve_map_assignment(phase, &entries, &code_keys)?;
+
+        let unassigned: Vec<(&SubId, &Vec<SubId>)> = code_keys
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !assignment.contains(index))
+            .map(|(_, entry)| *entry)
+            .collect();
 
         if let Some(glob_entry) = globs.first() {
             // Bind the key if it is a glob placeholder.
             if self.is_glob_subid(glob_entry.0) {
-                let glob_keys: Vec<SubId> = code_keys.iter().map(|(k, _v)| (*k).clone()).collect();
+                let glob_keys: Vec<SubId> = unassigned.iter().map(|(k, _v)| (*k).clone()).collect();
                 self.bind_map_glob(phase, glob_entry.0, glob_keys)?;
             }
 
@@ -1669,42 +1722,261 @@ impl<'a> Matcher<'a> {
             if let Some(val_subid) = glob_entry.1.last()
                 && self.is_glob_subid(val_subid)
             {
-                let glob_vals: Vec<SubId> = code_keys
+                let glob_vals: Vec<SubId> = unassigned
                     .iter()
                     .filter_map(|(_k, v)| v.last().cloned())
                     .collect();
                 self.bind_map_glob(phase, val_subid, glob_vals)?;
             }
-        } else if !code_keys.is_empty() {
+        } else if !unassigned.is_empty() {
             fail_match!("unmatched fields");
         }
         Ok(())
     }
 
-    fn attempt_match_vec(
+    /// Assign every pattern entry to a distinct code entry, recording the
+    /// bindings into `phase`. Returns the chosen index into `code_keys`
+    /// for each entry of `entries`, positionally.
+    ///
+    /// Greedy first-fit is not enough here: a placeholder key matches
+    /// any key at all, so the first candidate always "works" locally
+    /// even when it dooms the rest of the map — a `where` guard on the
+    /// key, a value that fails to match, or another pattern entry left
+    /// with nothing to bind.
+    ///
+    /// Rather than probing during the walk, each entry's viable
+    /// candidates are computed once up front. That turns the common
+    /// failure — some entry matches nothing at all — into a linear scan
+    /// instead of an exhaustive walk, and lets the search take the
+    /// most-constrained entry first.
+    fn solve_map_assignment(
         &self,
         phase: &mut Phase<'_>,
-        pattern: &(&SubId, &Vec<SubId>),
-        codes: &[(&SubId, &Vec<SubId>)],
-    ) -> Result<usize, MatchFailed> {
-        if let Some((idx, rhs)) = codes.iter().enumerate().find_map(|(idx, (code, rhs))| {
-            if (if self.is_code_leaf(code) {
-                self.attempt_match_leaf(phase, pattern.0, code)
-            } else {
-                self.attempt_match_node(phase, pattern.0, code)
-            })
-            .is_ok()
-            {
-                Some((idx, *rhs))
-            } else {
-                None
-            }
-        }) {
-            // Now match the RHS too
-            self.attempt_match_pattern_lists(phase, pattern.1.clone().into(), rhs.clone().into())?;
-            Ok(idx)
+        entries: &[(&SubId, &Vec<SubId>)],
+        code_keys: &[(&SubId, &Vec<SubId>)],
+    ) -> Result<Vec<usize>, MatchFailed> {
+        let mut budget = map_assignment_budget(entries.len(), code_keys.len());
+        let candidates = self.map_entry_candidates(entries, code_keys, &mut budget)?;
+
+        // Fewest candidates first: an entry with one possible code field
+        // fixes that field before anything else gets to claim it.
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        order.sort_by_key(|&index| candidates[index].len());
+
+        let search = MapSearch {
+            entries,
+            code_keys,
+            candidates,
+            order,
+        };
+        let mut state = MapSearchState {
+            used: vec![false; code_keys.len()],
+            assignment: vec![usize::MAX; entries.len()],
+            budget,
+        };
+        if self.extend_map_assignment(phase, &search, &mut state, 0) {
+            Ok(state.assignment)
+        } else if state.budget == 0 {
+            fail_match!("gave up assigning map fields");
         } else {
-            fail_match!("nope");
+            fail_match!("no assignment of pattern fields to code fields");
+        }
+    }
+
+    /// For each pattern entry, the code entries it could bind if it were
+    /// the only entry in the pattern. Costs one probe per (entry, code)
+    /// pair. An entry with no candidate can never match, so the whole
+    /// map fails without any search at all.
+    fn map_entry_candidates(
+        &self,
+        entries: &[(&SubId, &Vec<SubId>)],
+        code_keys: &[(&SubId, &Vec<SubId>)],
+        budget: &mut usize,
+    ) -> Result<Vec<Vec<usize>>, MatchFailed> {
+        let mut candidates = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut viable = Vec::new();
+            let mut undecided = Vec::new();
+            for (index, code) in code_keys.iter().enumerate() {
+                if *budget == 0 {
+                    fail_match!("gave up collecting map field candidates");
+                }
+                *budget -= 1;
+                match self.probe_map_entry(entry, code) {
+                    Ok(GuardVerdict::Admitted) => viable.push(index),
+                    Ok(GuardVerdict::Undecided) => undecided.push(index),
+                    Err(_) => {}
+                }
+            }
+            // A candidate the `where` clause could not rule on is tried
+            // after the ones it positively admitted, so an alternative
+            // that could not be settled does not displace one that
+            // could.
+            viable.extend(undecided);
+            if viable.is_empty() {
+                fail_match!("no code field can match a pattern field");
+            }
+            candidates.push(viable);
+        }
+        Ok(candidates)
+    }
+
+    /// Depth-first walk over the pre-computed candidate lists, one
+    /// pattern entry per level, taking entries in `order`.
+    ///
+    /// Each level binds its entry for real before descending. That
+    /// matters for constraints spanning entries: a placeholder used by
+    /// two entries must bind equivalent code in both, which is only
+    /// checked where bindings are recorded, so `map_entry_candidates`
+    /// (which probes each entry alone) cannot see it. Binding as we go
+    /// rejects such a candidate at its own level instead of after a
+    /// whole assignment has been built.
+    ///
+    /// A failed or abandoned candidate must leave no bindings behind, so
+    /// the level snapshots the match once and restores it between
+    /// candidates.
+    ///
+    /// Worst case is still combinatorial in the number of pattern
+    /// entries, which is why `budget` caps the walk.
+    fn extend_map_assignment(
+        &self,
+        phase: &mut Phase<'_>,
+        search: &MapSearch<'_>,
+        state: &mut MapSearchState,
+        depth: usize,
+    ) -> bool {
+        let Some(&entry_index) = search.order.get(depth) else {
+            return true;
+        };
+        let entry = &search.entries[entry_index];
+        let saved = match phase {
+            Phase::Second(matches_out) => Some((**matches_out).clone()),
+            // Nothing is recorded in the first phase, so there is
+            // nothing to restore.
+            Phase::First => None,
+        };
+        for &code_index in &search.candidates[entry_index] {
+            if state.used[code_index] {
+                continue;
+            }
+            if state.budget == 0 {
+                return false;
+            }
+            state.budget -= 1;
+
+            let bound = self
+                .attempt_match_map_entry(phase, entry, &search.code_keys[code_index])
+                .is_ok();
+            if bound {
+                state.used[code_index] = true;
+                state.assignment[entry_index] = code_index;
+                if self.extend_map_assignment(phase, search, state, depth + 1) {
+                    return true;
+                }
+                state.assignment[entry_index] = usize::MAX;
+                state.used[code_index] = false;
+            }
+            if let (Phase::Second(matches_out), Some(saved)) = (&mut *phase, &saved) {
+                **matches_out = saved.clone();
+            }
+        }
+        false
+    }
+
+    /// Non-recording test of whether `entry` could bind `code`: the key,
+    /// then any `where`-clause conditions on the key, then the value.
+    fn probe_map_entry(
+        &self,
+        entry: &(&SubId, &Vec<SubId>),
+        code: &(&SubId, &Vec<SubId>),
+    ) -> Result<GuardVerdict, MatchFailed> {
+        let mut phase = Phase::First;
+        self.attempt_match_map_key(&mut phase, entry.0, code.0)?;
+        let verdict = self.check_map_key_conditions(entry.0, code.0)?;
+        self.attempt_match_pattern_lists(
+            &mut phase,
+            entry.1.clone().into(),
+            code.1.clone().into(),
+        )?;
+        Ok(verdict)
+    }
+
+    fn attempt_match_map_entry(
+        &self,
+        phase: &mut Phase<'_>,
+        entry: &(&SubId, &Vec<SubId>),
+        code: &(&SubId, &Vec<SubId>),
+    ) -> Result<(), MatchFailed> {
+        self.attempt_match_map_key(phase, entry.0, code.0)?;
+        self.attempt_match_pattern_lists(phase, entry.1.clone().into(), code.1.clone().into())
+    }
+
+    fn attempt_match_map_key(
+        &self,
+        phase: &mut Phase<'_>,
+        pattern: &SubId,
+        code: &SubId,
+    ) -> Result<(), MatchFailed> {
+        if self.is_code_leaf(code) {
+            self.attempt_match_leaf(phase, pattern, code)
+        } else {
+            self.attempt_match_node(phase, pattern, code)
+        }
+    }
+
+    /// Reject a candidate code key that no alternative of the `where`
+    /// clause could accept. This only steers the search: the clause is
+    /// still evaluated in full by `check_where_disjunction` once every
+    /// placeholder in the rule is bound, so a candidate admitted here
+    /// can still be rejected later.
+    ///
+    /// Only conditions the candidate settles on its own are consulted —
+    /// `is_<kind>(_@X)` and `_@X == literal`. A relational condition
+    /// compares the key against another placeholder, whose binding this
+    /// probe does not hold, so it can neither admit nor reject; it
+    /// leaves its alternative undecided, and the candidate is admitted
+    /// on the strength of the alternatives that could be settled.
+    fn check_map_key_conditions(
+        &self,
+        pattern: &SubId,
+        code: &SubId,
+    ) -> Result<GuardVerdict, MatchFailed> {
+        if self.rule.conditions.is_empty() {
+            return Ok(GuardVerdict::Admitted);
+        }
+        let Some(placeholder) = self.get_placeholder_for_node(pattern) else {
+            return Ok(GuardVerdict::Admitted);
+        };
+        let mut undecided = false;
+        for conjunction in &self.rule.conditions {
+            let Some(conditions) = conjunction.get(placeholder.as_ref()) else {
+                // This alternative says nothing about the key, so it
+                // could still accept this candidate.
+                return Ok(GuardVerdict::Admitted);
+            };
+            let mut relational = false;
+            let mut rejected = false;
+            for condition in conditions {
+                if condition.is_relational() {
+                    relational = true;
+                } else if self.check_condition(code, condition).is_err() {
+                    rejected = true;
+                    break;
+                }
+            }
+            if rejected {
+                continue;
+            }
+            if relational {
+                undecided = true;
+            } else {
+                return Ok(GuardVerdict::Admitted);
+            }
+        }
+        if undecided {
+            Ok(GuardVerdict::Undecided)
+        } else {
+            fail_match!("map key rejected by the `where` clause");
         }
     }
 
@@ -3121,6 +3393,16 @@ mod tests {
     use elp_syntax::TextRange;
 
     use super::*;
+
+    #[test]
+    fn map_assignment_budget_caps_oversized_maps() {
+        use elp_ide_db::elp_base_db::assert_eq_expected;
+
+        let expected_budget = MAP_ASSIGNMENT_BUDGET_CEILING;
+        let code_keys = MAP_ASSIGNMENT_BUDGET_CEILING + 1;
+        assert_eq_expected!(expected_budget, map_assignment_budget(1, code_keys));
+        assert_eq_expected!(expected_budget, map_assignment_budget(0, code_keys));
+    }
 
     fn dummy_range() -> FileRange {
         FileRange {
