@@ -8,6 +8,9 @@
  * above-listed licenses.
  */
 
+use std::any::Any;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str;
@@ -483,13 +486,11 @@ fn do_parse_all_streaming(
     loaded: &mut LoadResult,
     match_count: &mut usize,
 ) -> Result<()> {
-    let module_index = analysis.module_index(*project).unwrap();
+    let module_index = analysis
+        .module_index(*project)
+        .context("Could not enumerate modules for project search")?;
     let app_name = args.app.as_ref().map(|name| AppName(name.to_string()));
 
-    // Create a channel for streaming results
-    let (tx, rx) = unbounded();
-
-    // Spawn a thread to process modules in parallel and send results
     let analysis_clone = analysis.clone();
     let searcher_clone = searcher.clone();
     let args_clone = args.clone();
@@ -503,33 +504,72 @@ fn do_parse_all_streaming(
     // Sort biggest modules first to reduce long-tail in parallel processing
     sort_by_file_size_descending(analysis, &mut modules, |m| m.1);
 
-    thread::spawn(move || {
-        modules
-            .into_iter()
-            .par_bridge()
-            .map_with((analysis_clone, tx), |(db, tx), (module_name, file_id)| {
-                if !otp_file_to_ignore(db, file_id)
-                    && !matches!(db.file_app_type(file_id), Ok(Some(app_type)) if app_type.is_dep())
-                    && (app_name.is_none()
-                        || db.file_app_name(file_id).ok().as_ref() == Some(&app_name))
-                    && let Ok(Some(result)) =
-                        do_parse_one(db, &searcher_clone, file_id, &module_name, &args_clone)
-                {
-                    // Send result through channel
-                    let _ = tx.send(result);
+    search_modules_streaming(
+        modules,
+        analysis_clone,
+        move |db, module_name, file_id| {
+            let should_search = !otp_file_to_ignore(db, file_id)
+                && !matches!(db.file_app_type(file_id), Ok(Some(app_type)) if app_type.is_dep())
+                && (app_name.is_none()
+                    || db.file_app_name(file_id).ok().as_ref() == Some(&app_name));
+            if !should_search {
+                return Ok(None);
+            }
+            do_parse_one(db, &searcher_clone, file_id, module_name, &args_clone)
+        },
+        |result| {
+            *match_count += 1;
+            print_single_result(cli, loaded, &result, args, use_color)
+        },
+    )
+}
+
+fn search_modules_streaming<T, S>(
+    modules: Vec<(String, FileId)>,
+    state: S,
+    search: impl Fn(&mut S, &str, FileId) -> Result<Option<T>> + Send + Sync + 'static,
+    emit: impl FnMut(T) -> Result<()>,
+) -> Result<()>
+where
+    T: Send + 'static,
+    S: Clone + Send + 'static,
+{
+    let (tx, rx) = unbounded();
+    let producer = thread::spawn(move || {
+        modules.into_iter().par_bridge().try_for_each_with(
+            (state, tx),
+            |(state, tx), (module_name, file_id)| {
+                let result =
+                    catch_unwind(AssertUnwindSafe(|| search(state, &module_name, file_id)))
+                        .map_err(search_worker_panic)
+                        .and_then(|result| result)
+                        .with_context(|| {
+                            format!("Failed to search module '{module_name}' ({file_id:?})")
+                        })?;
+                if let Some(result) = result {
+                    tx.send(result)
+                        .map_err(|_| anyhow!("Project search output channel closed"))?;
                 }
-            })
-            .for_each(|_| {}); // Consume the iterator
-        // Channel is dropped here, signaling end of results
+                Ok(())
+            },
+        )
     });
 
-    // Process and print results as they arrive from the channel
-    for result in rx {
-        *match_count += 1;
-        print_single_result(cli, loaded, &result, args, use_color)?;
-    }
+    let output_result = rx.into_iter().try_for_each(emit);
+    let producer_result = producer
+        .join()
+        .map_err(search_worker_panic)
+        .and_then(|result| result);
+    output_result.and(producer_result)
+}
 
-    Ok(())
+fn search_worker_panic(payload: Box<dyn Any + Send>) -> anyhow::Error {
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("non-string panic payload");
+    anyhow!("Project search worker panicked: {message}")
 }
 
 fn print_single_result(
@@ -1061,9 +1101,210 @@ fn print_line_with_markers(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use clap::Parser;
+    use elp::build::fixture;
+    use elp::cli::Fake;
     use elp_ide::elp_ide_db::elp_base_db::assert_eq_expected;
 
     use super::*;
+
+    const STREAMING_FIXTURE: &str = r#"
+        //- /app_a/src/good.erl app:app_a
+        -module(good).
+        run() -> audit:emit(first, second).
+        //- /app_a/src/bad.erl app:app_a
+        -module(bad).
+        run() -> audit:emit(third, fourth).
+    "#;
+
+    fn streaming_args(pattern: &str) -> Ssr {
+        let args =
+            crate::args::Args::try_parse_from(["elp", "search", "--format", "json", pattern])
+                .expect("search arguments should parse");
+        let Some(crate::args::Command::Search(args)) = args.command else {
+            panic!("expected search command");
+        };
+        args
+    }
+
+    fn streaming_injected_failure(panic: bool) {
+        let mut loaded = fixture::load_result(STREAMING_FIXTURE);
+        let analysis = loaded.analysis();
+        let project = loaded.project_input;
+        let modules = ["good", "bad"]
+            .into_iter()
+            .map(|name| {
+                let file_id = analysis.module_file_id(project, name).unwrap().unwrap();
+                (name.to_owned(), file_id)
+            })
+            .collect();
+        let args = streaming_args("audit:emit(_@A, _@B)");
+        let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+        let worker_args = args.clone();
+        let (printed_tx, printed_rx) = unbounded();
+        let mut cli = Fake::default();
+        let result = search_modules_streaming(
+            modules,
+            analysis,
+            move |db, name, file_id| {
+                if name == "bad" {
+                    printed_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("the good module must be streamed before producer completion");
+                    if panic {
+                        panic!("injected worker panic");
+                    }
+                    bail!("injected module analysis failure");
+                }
+                do_parse_one(db, &searcher, file_id, name, &worker_args)
+            },
+            |result| {
+                print_single_result(&mut cli, &mut loaded, &result, &args, false)?;
+                printed_tx.send(()).unwrap();
+                Ok(())
+            },
+        );
+        let outcome = crate::handle_res(
+            result.map(|()| crate::CommandOutcome::NotApplicable),
+            cli.err(),
+        );
+        assert_eq_expected!(101, outcome.process_exit_code());
+        let (stdout, stderr) = cli.to_strings();
+        let rows: Vec<serde_json::Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("partial output must remain valid JSONL"))
+            .collect();
+        assert_eq_expected!(1, rows.len());
+        assert_eq_expected!(Some("app_a/src/good.erl"), rows[0]["path"].as_str());
+        assert!(stderr.contains("Failed to search module 'bad'"), "{stderr}");
+        let expected_failure = if panic {
+            "Project search worker panicked: injected worker panic"
+        } else {
+            "injected module analysis failure"
+        };
+        assert!(stderr.contains(expected_failure), "{stderr}");
+    }
+
+    #[test]
+    fn streaming_module_error_fails_after_valid_output() {
+        streaming_injected_failure(false);
+    }
+
+    #[test]
+    fn streaming_worker_panic_fails_after_valid_output() {
+        streaming_injected_failure(true);
+    }
+
+    #[test]
+    fn streaming_producer_panic_after_channel_eof_fails() {
+        struct PanicAfterSearch;
+        impl Drop for PanicAfterSearch {
+            fn drop(&mut self) {
+                panic!("injected producer teardown panic");
+            }
+        }
+
+        let panic_after_search = PanicAfterSearch;
+        let result = search_modules_streaming::<(), _>(
+            Vec::new(),
+            (),
+            move |_, _, _| {
+                let _ = &panic_after_search;
+                Ok(None)
+            },
+            |()| Ok(()),
+        );
+        let mut stderr = Vec::new();
+        let outcome = crate::handle_res(
+            result.map(|()| crate::CommandOutcome::NotApplicable),
+            &mut stderr,
+        );
+        assert_eq_expected!(101, outcome.process_exit_code());
+        assert_eq_expected!(
+            "Project search worker panicked: injected producer teardown panic\n",
+            String::from_utf8(stderr).unwrap()
+        );
+    }
+
+    #[test]
+    fn streaming_no_hits_is_success() {
+        let mut loaded = fixture::load_result(STREAMING_FIXTURE);
+        let args = streaming_args("missing:call(_@A)");
+        let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+        let mut cli = Fake::default();
+        let result = run_ssr(&mut cli, &mut loaded, &searcher, &args, false);
+        let outcome = crate::handle_res(
+            result.map(|()| crate::CommandOutcome::NotApplicable),
+            cli.err(),
+        );
+        assert_eq_expected!(0, outcome.process_exit_code());
+        let (stdout, stderr) = cli.to_strings();
+        assert_eq_expected!("", stdout);
+        assert_eq_expected!("", stderr);
+    }
+
+    #[test]
+    fn streaming_complete_search_emits_all_modules() {
+        let mut loaded = fixture::load_result(STREAMING_FIXTURE);
+        let args = streaming_args("audit:emit(_@A, _@B)");
+        let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+        let mut cli = Fake::default();
+        let result = run_ssr(&mut cli, &mut loaded, &searcher, &args, false);
+        let outcome = crate::handle_res(
+            result.map(|()| crate::CommandOutcome::NotApplicable),
+            cli.err(),
+        );
+        assert_eq_expected!(0, outcome.process_exit_code());
+        let (stdout, stderr) = cli.to_strings();
+        let mut paths: Vec<String> = stdout
+            .lines()
+            .map(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                row["path"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        paths.sort();
+        assert_eq_expected!(vec!["app_a/src/bad.erl", "app_a/src/good.erl"], paths);
+        assert_eq_expected!("", stderr);
+    }
+
+    #[test]
+    fn streaming_output_failure_joins_producer() {
+        let loaded = fixture::load_result(STREAMING_FIXTURE);
+        let file_id = loaded
+            .analysis()
+            .module_file_id(loaded.project_input, "good")
+            .unwrap()
+            .unwrap();
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = finished.clone();
+        let (consumed_tx, consumed_rx) = unbounded();
+        let result = search_modules_streaming(
+            vec![("first".to_owned(), file_id), ("last".to_owned(), file_id)],
+            (),
+            move |_, name, _| {
+                if name == "last" {
+                    consumed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    worker_finished.store(true, Ordering::SeqCst);
+                    return Ok(None);
+                }
+                Ok(Some(()))
+            },
+            |()| {
+                consumed_tx.send(()).unwrap();
+                bail!("injected output failure");
+            },
+        );
+        assert_eq_expected!("injected output failure", result.unwrap_err().to_string());
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "producer must finish before returning an output error"
+        );
+    }
 
     #[test]
     fn normalize_ssr_pattern_bare_pattern() {
