@@ -49,7 +49,6 @@ use elp_ide::diagnostics::SsrPattern;
 use elp_ide::diff::diff_from_textedit;
 use elp_ide::elp_ide_db::DiagnosticCode;
 use elp_ide::elp_ide_db::LineCol;
-use elp_ide::elp_ide_db::elp_base_db::AbsPath;
 use elp_ide::elp_ide_db::elp_base_db::FileId;
 use elp_ide::elp_ide_db::elp_base_db::ModuleName;
 use elp_ide::elp_ide_db::elp_base_db::Project;
@@ -417,12 +416,21 @@ fn run_ssr(
                 if args.is_format_normal() {
                     writeln!(cli, "file specified: {}", file_name.display())?;
                 }
-                let path_buf = Utf8PathBuf::from_path_buf(dunce::canonicalize(file_name).unwrap())
-                    .expect("UTF8 conversion failed");
-                let path = AbsPath::assert(&path_buf);
-                let path = path.as_os_str().to_str().unwrap();
+                let canonical = dunce::canonicalize(file_name).with_context(|| {
+                    format!("Could not resolve requested file '{}'", file_name.display())
+                })?;
+                let path_buf = Utf8PathBuf::from_path_buf(canonical)
+                    .map_err(|path| anyhow!("Requested file '{}' is not UTF-8", path.display()))?;
+                let file_id = loaded
+                    .file_id(&VfsPath::new_real_path(path_buf.to_string()))
+                    .with_context(|| {
+                        format!(
+                            "Requested file '{}' is not part of the loaded project",
+                            file_name.display()
+                        )
+                    })?;
                 (
-                    loaded.file_id(&VfsPath::new_real_path(path.to_string())),
+                    Some(file_id),
                     path_buf.as_path().file_name().map(ModuleName::new),
                 )
             }
@@ -1304,6 +1312,65 @@ mod tests {
             finished.load(Ordering::SeqCst),
             "producer must finish before returning an output error"
         );
+    }
+
+    #[test]
+    fn explicit_file_outside_loaded_project_or_missing_fails_without_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        for exists in [false, true] {
+            let path = dir.path().join("external.erl");
+            if exists {
+                std::fs::write(&path, "run() -> audit:emit(outside, scope).").unwrap();
+            }
+            let mut loaded = fixture::load_result(STREAMING_FIXTURE);
+            let mut args = streaming_args("audit:emit(_@A, _@B)");
+            args.file = Some(path.clone());
+            let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+            let mut cli = Fake::default();
+            let result = run_ssr(&mut cli, &mut loaded, &searcher, &args, false);
+            let outcome = crate::handle_res(
+                result.map(|()| crate::CommandOutcome::NotApplicable),
+                cli.err(),
+            );
+            assert_eq_expected!(101, outcome.process_exit_code());
+            let (stdout, stderr) = cli.to_strings();
+            assert_eq_expected!("", stdout);
+            assert!(stderr.contains(path.to_str().unwrap()), "{stderr}");
+            let expected = if exists {
+                "is not part of the loaded project"
+            } else {
+                "Could not resolve requested file"
+            };
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn explicit_loaded_file_search_remains_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let path = root.join("good.erl");
+        std::fs::write(&path, "run() -> audit:emit(first, second).").unwrap();
+        let mut loaded = fixture::load_result(&format!(
+            "//- {}/good.erl app:app_a\n-module(good).\nrun() -> audit:emit(first, second).\n\
+             //- {}/bad.erl app:app_a\n-module(bad).\nrun() -> audit:emit(third, fourth).\n",
+            root.display(),
+            root.display()
+        ));
+        let mut args = streaming_args("audit:emit(_@A, _@B)");
+        args.file = Some(path);
+        let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+        let mut cli = Fake::default();
+        let result = run_ssr(&mut cli, &mut loaded, &searcher, &args, false);
+        assert!(result.is_ok(), "{result:?}");
+        let (stdout, stderr) = cli.to_strings();
+        let rows: Vec<serde_json::Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq_expected!(1, rows.len());
+        assert!(rows[0]["path"].as_str().unwrap().ends_with("good.erl"));
+        assert_eq_expected!("", stderr);
     }
 
     #[test]
