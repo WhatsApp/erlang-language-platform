@@ -331,6 +331,15 @@ struct MapSearch<'a> {
     candidates: Vec<Vec<MapCandidate>>,
     /// Entry indices, most-constrained first.
     order: Vec<usize>,
+    /// Relations that can be checked once their two operands are captured.
+    relations: Vec<GuardRelation<'a>>,
+}
+
+struct GuardRelation<'a> {
+    alternative: usize,
+    lhs: &'a SsrPlaceholder,
+    rhs: &'a SsrPlaceholder,
+    condition: &'a Condition,
 }
 
 struct MapCandidate {
@@ -369,6 +378,28 @@ impl GuardAlternatives {
             Self::All => false,
             Self::Inline(bits) => *bits == 0,
             Self::Wide(words) => words.iter().all(|&word| word == 0),
+        }
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Inline(bits) => *bits & (1 << index) != 0,
+            Self::Wide(words) => words[index / 64] & (1 << (index % 64)) != 0,
+        }
+    }
+
+    fn remove(&mut self, index: usize, count: usize) {
+        if matches!(self, Self::All) {
+            *self = Self::empty(count);
+            for i in 0..count {
+                self.insert(i);
+            }
+        }
+        match self {
+            Self::All => unreachable!("all alternatives were materialised"),
+            Self::Inline(bits) => *bits &= !(1 << index),
+            Self::Wide(words) => words[index / 64] &= !(1 << (index % 64)),
         }
     }
 
@@ -1098,7 +1129,18 @@ impl<'a> Matcher<'a> {
                     continue;
                 };
                 for condition in conditions {
-                    self.check_condition(code_id, condition)?;
+                    if let Some(rhs) = condition.relation_rhs() {
+                        let Some(rhs) = Self::bound_node(the_match, rhs) else {
+                            fail_match!("relational condition failed: placeholder not bound");
+                        };
+                        if !self.relation_holds(condition, code_id, rhs) {
+                            fail_match!(
+                                "relational condition failed: bindings did not satisfy the comparison"
+                            );
+                        }
+                    } else {
+                        self.check_condition(code_id, condition)?;
+                    }
                 }
             }
         }
@@ -1237,8 +1279,48 @@ impl<'a> Matcher<'a> {
         Ok(false)
     }
 
+    fn bound_node<'m>(matched: &'m Match, placeholder: &SsrPlaceholder) -> Option<&'m SubId> {
+        let ids = match &placeholder.source {
+            PlaceholderSource::Var(var) => matched.placeholders_by_var.get(var),
+            PlaceholderSource::Atom(atom) => matched.placeholders_by_atom.get(atom),
+        }?;
+        ids.iter()
+            .find_map(|id| matched.placeholder_values.get(id)?.code_id())
+    }
+
+    fn relation_holds(&self, condition: &Condition, left: &SubId, right: &SubId) -> bool {
+        match condition {
+            Condition::Relation(_) => {
+                let literal = |node: &SubId| match node {
+                    SubId::Atom(atom) => Some(crate::GuardLiteral::Literal(Literal::Atom(*atom))),
+                    SubId::Var(var) => Some(crate::GuardLiteral::Var(*var)),
+                    _ => get_literal_subid(self.code_body, node),
+                };
+                match (literal(left), literal(right)) {
+                    (Some(left), Some(right)) => left == right,
+                    (None, None) => right.any_expr_id().is_some_and(|right| {
+                        subids_structurally_equivalent_with_cache(
+                            self.sema,
+                            self.rule,
+                            self.code_body,
+                            left,
+                            &right,
+                            &PlaceholderCache {
+                                placeholders: FxHashMap::default(),
+                            },
+                        )
+                    }),
+                    _ => false,
+                }
+            }
+            Condition::Not(inner) => !self.relation_holds(inner, left, right),
+            _ => unreachable!("condition must be relational"),
+        }
+    }
+
     fn check_condition(&self, code: &SubId, condition: &Condition) -> Result<(), MatchFailed> {
         match condition {
+            Condition::Relation(_) => fail_match!("relational condition requires both bindings"),
             Condition::Literal(literal) => {
                 if let Some(code_literal) = get_literal_subid(self.code_body, code) {
                     if &code_literal != literal {
@@ -1814,11 +1896,33 @@ impl<'a> Matcher<'a> {
         let mut order: Vec<usize> = (0..entries.len()).collect();
         order.sort_by_key(|&index| candidates[index].len());
 
+        let relations = if matches!(phase, Phase::Second(_)) {
+            self.rule
+                .conditions
+                .iter()
+                .enumerate()
+                .flat_map(|(alternative, conjunction)| {
+                    conjunction.iter().flat_map(move |(lhs, conditions)| {
+                        conditions.iter().filter_map(move |condition| {
+                            Some(GuardRelation {
+                                alternative,
+                                lhs,
+                                rhs: condition.relation_rhs()?,
+                                condition,
+                            })
+                        })
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let search = MapSearch {
             entries,
             code_keys,
             candidates,
             order,
+            relations,
         };
         let mut state = MapSearchState {
             used: vec![false; code_keys.len()],
@@ -1922,14 +2026,26 @@ impl<'a> Matcher<'a> {
             }
             state.budget -= 1;
 
-            let viable = alternatives.intersect(&candidate.alternatives);
+            let mut viable = alternatives.intersect(&candidate.alternatives);
             if viable.is_empty() {
                 continue;
             }
             let bound = self
                 .attempt_match_map_entry(phase, entry, &search.code_keys[code_index])
                 .is_ok();
-            if bound {
+            let relations_hold = bound
+                && match (&*phase, &saved) {
+                    (Phase::Second(matched), Some(before)) if !search.relations.is_empty() => self
+                        .check_ready_map_relations(
+                            &search.relations,
+                            before,
+                            matched,
+                            &mut viable,
+                            &mut state.budget,
+                        ),
+                    _ => true,
+                };
+            if relations_hold {
                 state.used[code_index] = true;
                 state.assignment[entry_index] = code_index;
                 if self.extend_map_assignment(phase, search, state, &viable, depth + 1) {
@@ -1943,6 +2059,45 @@ impl<'a> Matcher<'a> {
             }
         }
         false
+    }
+
+    /// Check only relations made ready by this field. Earlier bindings stay
+    /// equal when repeated, so already checked relations need not be rerun.
+    fn check_ready_map_relations(
+        &self,
+        relations: &[GuardRelation<'_>],
+        before: &Match,
+        matched: &Match,
+        viable: &mut GuardAlternatives,
+        budget: &mut usize,
+    ) -> bool {
+        for r in relations {
+            if !viable.contains(r.alternative) {
+                continue;
+            }
+            let (Some(left), Some(right)) = (
+                Self::bound_node(matched, r.lhs),
+                Self::bound_node(matched, r.rhs),
+            ) else {
+                continue;
+            };
+            if Self::bound_node(before, r.lhs).is_some()
+                && Self::bound_node(before, r.rhs).is_some()
+            {
+                continue;
+            }
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            if !self.relation_holds(r.condition, left, right) {
+                viable.remove(r.alternative, self.rule.conditions.len());
+                if viable.is_empty() {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Non-recording test of whether `entry` could bind `code`: the key,

@@ -275,26 +275,23 @@ pub(crate) type Conjunction = FxHashMap<SsrPlaceholder, Vec<Condition>>;
 #[derive(Debug)]
 pub enum Condition {
     Literal(GuardLiteral),
+    Relation(SsrPlaceholder),
     Not(Box<Condition>),
     Kind(NodeKind),
 }
 
 impl Condition {
-    /// Whether the condition compares its subject against another
-    /// placeholder rather than against a value the rule fixes. Such a
-    /// condition says nothing about a candidate node on its own: it
-    /// needs the other placeholder's binding, so only a caller holding
-    /// the whole match can evaluate it.
-    pub(crate) fn is_relational(&self) -> bool {
+    /// The other binding needed by a relational condition, including negations.
+    pub(crate) fn relation_rhs(&self) -> Option<&SsrPlaceholder> {
         match self {
-            Condition::Literal(GuardLiteral::Var(var)) => SsrPlaceholder::from_var(*var).is_some(),
-            Condition::Literal(GuardLiteral::Literal(Literal::Atom(atom))) => {
-                SsrPlaceholder::from_atom(*atom).is_some()
-            }
-            Condition::Literal(GuardLiteral::Literal(_)) => false,
-            Condition::Not(condition) => condition.is_relational(),
-            Condition::Kind(_) => false,
+            Condition::Relation(rhs) => Some(rhs),
+            Condition::Not(condition) => condition.relation_rhs(),
+            Condition::Literal(_) | Condition::Kind(_) => None,
         }
+    }
+
+    pub(crate) fn is_relational(&self) -> bool {
+        self.relation_rhs().is_some()
     }
 }
 
@@ -439,13 +436,18 @@ fn condition_from_expr(
             let ssr_placeholder = SsrPlaceholder::from_expr(&body[*lhs])?;
             match op {
                 ast::BinaryOp::CompOp(CompOp::Eq { strict: _, negated }) => {
-                    let Some(lit_rhs) =
-                        get_literal_subid(body, &SubId::AnyExprId(AnyExprId::Expr(*rhs)))
-                    else {
-                        *error = Some(SsrError::new("Invalid `where` RHS, expecting a literal"));
-                        return None;
+                    let inner = if let Some(rhs) = SsrPlaceholder::from_expr(&body[*rhs]) {
+                        Condition::Relation(rhs)
+                    } else {
+                        let Some(lit_rhs) =
+                            get_literal_subid(body, &SubId::AnyExprId(AnyExprId::Expr(*rhs)))
+                        else {
+                            *error =
+                                Some(SsrError::new("Invalid `where` RHS, expecting a literal"));
+                            return None;
+                        };
+                        Condition::Literal(lit_rhs)
                     };
-                    let inner = Condition::Literal(lit_rhs);
                     let condition = if *negated {
                         Condition::Not(Box::new(inner))
                     } else {

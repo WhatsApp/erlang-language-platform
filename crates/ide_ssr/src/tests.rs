@@ -3286,39 +3286,65 @@ fn ssr_map_placeholder_key_with_kind_guard() {
     );
 }
 
-/// A relational guard — one comparing the key against another
-/// placeholder rather than against a literal — is not pushed into the
-/// field search. The search has no binding for the other side, so it
-/// can neither admit nor reject on that basis, and must not treat the
-/// condition as failed.
-///
-/// Relational conditions are unimplemented, so a rule resting entirely
-/// on one still does not match. Expected once they land:
-///     &[(
-///         "#{alpha => alpha, beta => 2}",
-///         &[
-///             ("_@@KK", &["beta"]),
-///             ("_@@VV", &["2"]),
-///             ("_@K", &["alpha"]),
-///             ("_@Val", &["alpha"]),
-///         ],
-///     )],
+/// Candidate probes cannot evaluate relations. After binding the key and
+/// value, the field search can use the relation to try the next field.
 #[test]
 fn ssr_map_placeholder_key_relational_guard_not_pushed_down() {
+    let pattern = "ssr: #{_@K => _@Val, _@@KK => _@@VV} where _@K == _@Val.";
     assert_matches(
-        "ssr: #{_@K => _@Val, _@@KK => _@@VV} where _@K == _@Val.",
-        "f() -> #{alpha => alpha, beta => 2}.",
-        &[],
+        pattern,
+        "f() -> #{alpha => 1, beta => beta}.",
+        &[(
+            "#{alpha => 1, beta => beta}",
+            &[
+                ("_@@KK", &["alpha"]),
+                ("_@@VV", &["1"]),
+                ("_@K", &["beta"]),
+                ("_@Val", &["beta"]),
+            ],
+        )],
+    );
+    assert_matches(pattern, "f() -> #{alpha => 1, beta => 2}.", &[]);
+}
+
+#[test]
+fn ssr_map_relation_uses_bindings_from_different_fields() {
+    assert_matches(
+        "ssr: #{_@K => left, _@Other => _@V, _@@Keys => _@@Values} where _@K == _@V.",
+        "f() -> #{a => left, b => b, c => a}.",
+        &[(
+            "#{a => left, b => b, c => a}",
+            &[
+                ("_@@Keys", &["b"]),
+                ("_@@Values", &["b"]),
+                ("_@K", &["a"]),
+                ("_@Other", &["c"]),
+                ("_@V", &["a"]),
+            ],
+        )],
     );
 }
 
-/// The reason a relational condition may not simply be skipped. Here it
-/// shares a `where` clause with a decidable alternative that does pick
-/// an entry. Reading the relational alternative as "accepts anything"
-/// would let `alpha` into the search ahead of `beta` and lose the
-/// match; reading it as "rejects everything" happens to work today only
-/// because relational conditions never match. Neither is right, so the
-/// alternative it appears in is left undecided and tried last.
+#[test]
+fn ssr_map_negated_relation_waits_for_both_bindings() {
+    let pattern = "ssr: #{_@K => _@V, _@@Keys => _@@Values} where not (_@K == _@V).";
+    assert_matches(
+        pattern,
+        "f() -> #{a => a, b => 2}.",
+        &[(
+            "#{a => a, b => 2}",
+            &[
+                ("_@@Keys", &["a"]),
+                ("_@@Values", &["a"]),
+                ("_@K", &["b"]),
+                ("_@V", &["2"]),
+            ],
+        )],
+    );
+    assert_matches(pattern, "f() -> #{a => a, b => b}.", &[]);
+}
+
+/// A decidable alternative stays preferred over one awaiting more bindings.
 #[test]
 fn ssr_map_relational_alternative_beside_a_decidable_one() {
     assert_matches(
