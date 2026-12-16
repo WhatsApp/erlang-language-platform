@@ -295,12 +295,14 @@ fn apply_diagnostic_extra(
         DiagnosticExtra::Ssr {
             pattern_label,
             placeholders,
+            ssr,
         } => {
             let bindings = placeholders
                 .iter()
                 .map(|p| placeholder_to_arc(line_index, p))
                 .collect();
             arc.with_ssr(pattern_label.clone(), bindings)
+                .with_ssr_info(ssr.clone())
         }
     }
 }

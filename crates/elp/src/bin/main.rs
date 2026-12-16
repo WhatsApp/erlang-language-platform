@@ -3360,6 +3360,42 @@ mod tests {
         )
     }
 
+    #[test_case(false ; "rebar")]
+    #[test_case(true  ; "buck")]
+    fn search_ssr_json_capture_provenance(buck: bool) {
+        let (mut args, project) = add_project(
+            args_vec![
+                "search",
+                "--format",
+                "json",
+                "--module",
+                "app_a_ssr",
+                "_@Tuple where is_tuple(_@Tuple)",
+            ],
+            "linter",
+            None,
+            None,
+        );
+        if !buck {
+            args.push("--rebar".into());
+        }
+        let (stdout, stderr, code) = elp(args);
+        assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+        let rows: Vec<serde_json::Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("search must emit JSONL"))
+            .collect();
+        let pretty = serde_json::to_string_pretty(&rows).unwrap();
+        assert_normalised_file(
+            resource_file("linter/ssr_capture_provenance.json"),
+            &format!("{pretty}\n"),
+            &project,
+            false,
+            false,
+        );
+    }
+
     #[test]
     fn lint_ssr_as_cli_dump_config() {
         simple_snapshot(

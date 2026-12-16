@@ -30,6 +30,7 @@ use super::DiagnosticExtra;
 use super::DiagnosticsConfig;
 use super::PlaceholderBinding;
 use super::Severity;
+use super::SsrMatchInfo;
 use super::TypeReplacement;
 use super::replace_call;
 use super::replace_call::Replacement;
@@ -551,6 +552,7 @@ impl MatchSsr {
             .or(self.severity)
             .unwrap_or(Severity::WeakWarning);
 
+        let mut match_index = 0;
         for pattern in &self.patterns {
             let scope = SsrSearchScope::WholeFile(file_id);
             let matches = match_pattern(sema, strategy, &pattern.ssr, scope);
@@ -570,7 +572,9 @@ impl MatchSsr {
                 let extra = DiagnosticExtra::Ssr {
                     pattern_label: pattern.label.clone(),
                     placeholders,
+                    ssr: Some(SsrMatchInfo::from_match(sema, &matched, match_index)),
                 };
+                match_index += 1;
 
                 let diag = Diagnostic::new(code.clone(), message, range.range)
                     .with_severity(severity)

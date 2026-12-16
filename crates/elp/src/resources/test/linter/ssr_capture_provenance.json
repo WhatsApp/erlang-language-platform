@@ -1,0 +1,110 @@
+[
+  {
+    "char": 17,
+    "code": "ELP",
+    "description": "SSR pattern matched: ssr: _@Tuple where is_tuple(_@Tuple).",
+    "docPath": null,
+    "endChar": 20,
+    "endLine": 10,
+    "line": 10,
+    "name": "ad-hoc:ssr-match (ad-hoc:ssr-match)",
+    "original": null,
+    "path": "app_a/src/app_a_ssr.erl",
+    "placeholders": [
+      {
+        "endChar": 20,
+        "endLine": 10,
+        "name": "Tuple",
+        "startChar": 17,
+        "startLine": 10,
+        "text": "{X}"
+      }
+    ],
+    "replacement": null,
+    "severity": "disabled",
+    "ssr": {
+      "captures": [
+        {
+          "elements": [
+            {
+              "origin": {
+                "end": 152,
+                "path": "{project_path}/app_a/src/app_a_ssr.erl",
+                "start": 149
+              },
+              "text": "{X}"
+            }
+          ],
+          "kind": "variable",
+          "name": "_@Tuple",
+          "occurrence": 0,
+          "origin": {
+            "end": 152,
+            "path": "{project_path}/app_a/src/app_a_ssr.erl",
+            "start": 149
+          }
+        }
+      ],
+      "matchIndex": 0,
+      "origin": {
+        "end": 152,
+        "path": "{project_path}/app_a/src/app_a_ssr.erl",
+        "start": 149
+      }
+    }
+  },
+  {
+    "char": 11,
+    "code": "ELP",
+    "description": "SSR pattern matched: ssr: _@Tuple where is_tuple(_@Tuple).",
+    "docPath": null,
+    "endChar": 18,
+    "endLine": 11,
+    "line": 11,
+    "name": "ad-hoc:ssr-match (ad-hoc:ssr-match)",
+    "original": null,
+    "path": "app_a/src/app_a_ssr.erl",
+    "placeholders": [
+      {
+        "endChar": 18,
+        "endLine": 11,
+        "name": "Tuple",
+        "startChar": 11,
+        "startLine": 11,
+        "text": "?BAR(4)"
+      }
+    ],
+    "replacement": null,
+    "severity": "disabled",
+    "ssr": {
+      "captures": [
+        {
+          "elements": [
+            {
+              "origin": {
+                "end": 172,
+                "path": "{project_path}/app_a/src/app_a_ssr.erl",
+                "start": 165
+              },
+              "text": "?BAR(4)"
+            }
+          ],
+          "kind": "variable",
+          "name": "_@Tuple",
+          "occurrence": 0,
+          "origin": {
+            "end": 172,
+            "path": "{project_path}/app_a/src/app_a_ssr.erl",
+            "start": 165
+          }
+        }
+      ],
+      "matchIndex": 1,
+      "origin": {
+        "end": 172,
+        "path": "{project_path}/app_a/src/app_a_ssr.erl",
+        "start": 165
+      }
+    }
+  }
+]

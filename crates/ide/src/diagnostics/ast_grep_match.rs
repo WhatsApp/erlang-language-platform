@@ -112,5 +112,6 @@ fn diagnostic(
         .with_extra(DiagnosticExtra::Ssr {
             pattern_label: None,
             placeholders,
+            ssr: None,
         })
 }

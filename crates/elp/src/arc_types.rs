@@ -13,6 +13,7 @@
 use std::fmt;
 use std::path::Path;
 
+use elp_ide::diagnostics::SsrMatchInfo;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -43,6 +44,8 @@ pub struct Diagnostic {
     pattern_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     placeholders: Option<Vec<PlaceholderBinding>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ssr: Option<SsrMatchInfo>,
 }
 
 /// SSR placeholder binding. Positions are 1-indexed.
@@ -133,6 +136,7 @@ impl Diagnostic {
             doc_path,
             pattern_label: None,
             placeholders: None,
+            ssr: None,
         }
     }
 
@@ -152,6 +156,23 @@ impl Diagnostic {
         self.pattern_label = pattern_label;
         self.placeholders = Some(placeholders);
         self
+    }
+
+    /// Attach complete SSR capture and match provenance without reinterpreting
+    /// the legacy same-file placeholder coordinates.
+    pub fn with_ssr_info(mut self, ssr: Option<SsrMatchInfo>) -> Self {
+        self.ssr = ssr;
+        self
+    }
+
+    /// Set the output index if this diagnostic carries an SSR match.
+    pub fn set_ssr_match_index(&mut self, index: usize) -> bool {
+        if let Some(ssr) = &mut self.ssr {
+            ssr.match_index = index;
+            true
+        } else {
+            false
+        }
     }
 
     /// Attach a rewrite of the diagnostic, keeping its reported range.
@@ -312,6 +333,54 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[test]
+    fn ssr_json_null_elements_are_not_dropped_and_other_diagnostics_are_unchanged() {
+        use elp_ide::diagnostics::SsrCapture;
+        use elp_ide::diagnostics::SsrCaptureElement;
+        use elp_ide::diagnostics::SsrCaptureKind;
+        use elp_ide::diagnostics::SsrMatchInfo;
+        use elp_ide::diagnostics::SsrSourceRange;
+
+        let ordinary = diagnostic(Severity::Warning, "W0001", "Problem.");
+        let json = serde_json::to_value(&ordinary).unwrap();
+        assert!(json.get("ssr").is_none());
+        assert!(json.get("placeholders").is_none());
+        let ssr = ordinary
+            .with_ssr(None, Vec::new())
+            .with_ssr_info(Some(SsrMatchInfo {
+                match_index: 0,
+                origin: SsrSourceRange {
+                    path: "src/foo.erl".to_string(),
+                    start: 2,
+                    end: 3,
+                },
+                captures: vec![SsrCapture {
+                    name: "_@@Args".to_string(),
+                    kind: SsrCaptureKind::Glob,
+                    occurrence: 0,
+                    origin: None,
+                    elements: vec![SsrCaptureElement {
+                        text: None,
+                        origin: None,
+                    }],
+                }],
+            }));
+        let json = serde_json::to_value(&ssr).unwrap();
+        assert_eq_expected!(
+            serde_json::json!({
+                "matchIndex": 0,
+                "origin": { "path": "src/foo.erl", "start": 2, "end": 3 },
+                "captures": [{
+                    "name": "_@@Args", "kind": "glob", "occurrence": 0,
+                    "origin": null, "elements": [{"text": null, "origin": null}]
+                }]
+            }),
+            json["ssr"]
+        );
+        let decoded: Diagnostic = serde_json::from_value(json).unwrap();
+        assert_eq!(ssr, decoded, "SSR JSON round-trip preserves the diagnostic");
     }
 
     #[test]

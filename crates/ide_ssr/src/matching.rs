@@ -410,6 +410,26 @@ impl Match {
         )
     }
 
+    /// Every named binding, including atoms, globs and repeated occurrences.
+    /// Names retain their placeholder prefix, keeping atom and variable
+    /// namespaces distinct. Unlike `placeholder_bindings`, this does not
+    /// discard bindings without source text or an aggregate range.
+    pub fn capture_bindings(&self) -> impl Iterator<Item = (Name, &PlaceholderMatch)> {
+        self.placeholders_by_var
+            .iter()
+            .map(|(var, ids)| (var.as_name(), ids))
+            .chain(
+                self.placeholders_by_atom
+                    .iter()
+                    .map(|(atom, ids)| (atom.as_name(), ids)),
+            )
+            .flat_map(move |(name, ids)| {
+                ids.iter().filter_map(move |id| {
+                    self.placeholder_values.get(id).map(|pm| (name.clone(), pm))
+                })
+            })
+    }
+
     /// Every binding for every placeholder, as `(name, source text, source
     /// range)` tuples. One entry per occurrence — repeated placeholders
     /// (e.g. `{_@A, _@A}`) yield multiple entries. Bindings whose source
@@ -538,6 +558,32 @@ impl PlaceholderMatch {
             Self::Glob { code_ids, .. } => code_ids
                 .iter()
                 .filter_map(|id| text_of_code_subid(id, sema, body))
+                .collect(),
+        }
+    }
+
+    /// One entry per bound element, in expanded order, retaining entries with
+    /// unavailable source text or positions. An empty glob returns no elements;
+    /// its insertion point remains available through `file_range`.
+    pub fn source_elements(
+        &self,
+        sema: &Semantic,
+        body: Option<&Body>,
+    ) -> Vec<(Option<String>, Option<FileRange>)> {
+        match self {
+            Self::Single { range, code_id, .. } => {
+                vec![(
+                    body.and_then(|body| text_of_code_subid(code_id, sema, body)),
+                    Some(*range),
+                )]
+            }
+            Self::Glob { code_ids, .. } => code_ids
+                .iter()
+                .map(|id| {
+                    let text = body.and_then(|body| text_of_code_subid(id, sema, body));
+                    let range = body.and_then(|body| body.range_for_any(sema, id.any_expr_id()?));
+                    (text, range)
+                })
                 .collect(),
         }
     }
@@ -1407,9 +1453,7 @@ impl<'a> Matcher<'a> {
 
     /// Map entries are unordered; only combine ranges from a single origin.
     fn map_glob_range(&self, glob_codes: &[SubId]) -> Option<FileRange> {
-        let Some((first, rest)) = glob_codes.split_first() else {
-            return Some(self.default_glob_range());
-        };
+        let (first, rest) = glob_codes.split_first()?;
         let mut aggregate = self.get_code_range(first)?;
         let macro_origin = self.macro_call_range(&aggregate);
         for code in rest {
@@ -1558,14 +1602,7 @@ impl<'a> Matcher<'a> {
                 range: TextRange::empty(last_prefix.range.end()),
             });
         }
-        Some(self.default_glob_range())
-    }
-
-    fn default_glob_range(&self) -> FileRange {
-        FileRange {
-            file_id: self.code_body_origin.file_id(),
-            range: TextRange::empty(0.into()),
-        }
+        None
     }
 
     fn is_glob_subid(&self, p: &SubId) -> bool {
@@ -3090,6 +3127,34 @@ mod tests {
             file_id: FileId::from_raw(0u32),
             range: TextRange::new(0.into(), 1.into()),
         }
+    }
+
+    #[test]
+    fn ssr_source_elements_retain_unavailable_positions() {
+        use elp_ide_db::RootDatabase;
+        use elp_ide_db::elp_base_db::assert_eq_expected;
+
+        let db = RootDatabase::default();
+        let sema = Semantic::new(&db);
+        let binding = PlaceholderMatch::Glob {
+            range: None,
+            code_ids: vec![
+                SubId::Constant("synthetic".to_string()),
+                SubId::Constant("also_synthetic".to_string()),
+            ],
+            inner_matches: SsrMatches::default(),
+        };
+        assert_eq_expected!(
+            vec![(None, None), (None, None)],
+            binding.source_elements(&sema, None)
+        );
+        let empty = PlaceholderMatch::Glob {
+            range: Some(dummy_range()),
+            code_ids: Vec::new(),
+            inner_matches: SsrMatches::default(),
+        };
+        assert!(empty.source_elements(&sema, None).is_empty());
+        assert_eq_expected!(Some(dummy_range()), empty.file_range());
     }
 
     #[test]

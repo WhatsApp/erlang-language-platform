@@ -242,6 +242,67 @@ JSON output is line-delimited and machine-readable, and includes the
 `patternLabel` for [labelled patterns](#pattern-spellings) — ideal for scripting
 or for feeding results to another tool.
 
+For a call to `foo(z, a)` in `src/demo.erl`, the search above emits one JSON
+record. Here it is pretty-printed, with unrelated fields omitted and the
+absolute project path shortened to `/project`:
+
+```json
+{
+  "path": "src/demo.erl",
+  "line": 2,
+  "char": 10,
+  "placeholders": [],
+  "ssr": {
+    "matchIndex": 0,
+    "origin": {"path": "/project/src/demo.erl", "start": 24, "end": 33},
+    "captures": [
+      {
+        "name": "_@@Args",
+        "kind": "glob",
+        "occurrence": 0,
+        "origin": {"path": "/project/src/demo.erl", "start": 28, "end": 32},
+        "elements": [
+          {"text": "z", "origin": {"path": "/project/src/demo.erl", "start": 28, "end": 29}},
+          {"text": "a", "origin": {"path": "/project/src/demo.erl", "start": 31, "end": 32}}
+        ]
+      }
+    ]
+  }
+}
+```
+
+Use the top-level location to jump to the match and `ssr.captures` to read the
+bindings. The legacy `placeholders` array is empty here because `_@@Args` is a
+glob, not a single-variable capture.
+
+#### SSR fields
+
+- `matchIndex` starts at zero and increases for each SSR record in JSON output
+  order. It is unique across all files and patterns in one `elp search`
+  invocation, even when pattern labels are missing or repeated. Output order
+  can change between runs, so do not use it as a persistent identifier.
+- `origin` gives the matched node's source `path`, `start` and `end`. Offsets are
+  zero-based, half-open UTF-8 byte offsets in that path, not coordinates in the
+  diagnostic's file. The top-level `path`/`line`/`char`/`endLine`/`endChar`
+  remain the navigation location (the macro call site for expanded matches).
+- `captures` contains one entry per named occurrence, including repeated names.
+  `name` retains the pattern spelling (`_@A`, `@A`, `_@@Args`), preserving the
+  variable and atom namespaces. `kind` is `variable`, `atom` or `glob`, and
+  `occurrence` is zero-based within that name. Neither `_@_` nor `_@@_` produces
+  a capture.
+- Each capture's `origin` is its contiguous aggregate source range, or `null`
+  when no such range is available. `elements` retains expanded element order,
+  including elements with unavailable origins. Single captures have one
+  element. Empty globs have `elements: []` and an insertion-point origin when
+  available. Reordered or cross-file globs need not have an aggregate origin.
+- Each element has `text` (source text, not a typed expanded value) and `origin`.
+  Either may explicitly be `null` when unavailable; the element is not dropped.
+
+The existing `placeholders` array keeps its same-file, single-variable source
+text and 1-indexed position semantics. Foreign-file offsets are never put into
+those fields. Use `ssr.captures` for complete bindings. The new `ssr` object is
+absent for non-SSR diagnostics, including ast-grep results.
+
 ## Scoping the search
 
 By default ELP loads the whole project from the current directory. You can narrow

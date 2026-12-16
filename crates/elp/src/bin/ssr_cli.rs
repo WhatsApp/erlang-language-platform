@@ -439,6 +439,7 @@ fn run_ssr(
     };
 
     let mut match_count = 0;
+    let mut next_match_index = 0;
 
     match (file_id, name) {
         (None, _) => {
@@ -453,6 +454,7 @@ fn run_ssr(
                 use_color,
                 loaded,
                 &mut match_count,
+                &mut next_match_index,
             )?;
         }
         (Some(file_id), Some(name)) => {
@@ -464,7 +466,7 @@ fn run_ssr(
             }
             if let Some(diag) = do_parse_one(&analysis, searcher, file_id, &name, args)? {
                 match_count = 1;
-                print_single_result(cli, loaded, &diag, args, use_color)?;
+                print_single_result(cli, loaded, &diag, args, use_color, &mut next_match_index)?;
             }
         }
         (Some(file_id), _) => {
@@ -493,6 +495,7 @@ fn do_parse_all_streaming(
     use_color: bool,
     loaded: &mut LoadResult,
     match_count: &mut usize,
+    next_match_index: &mut usize,
 ) -> Result<()> {
     let module_index = analysis
         .module_index(*project)
@@ -527,7 +530,7 @@ fn do_parse_all_streaming(
         },
         |result| {
             *match_count += 1;
-            print_single_result(cli, loaded, &result, args, use_color)
+            print_single_result(cli, loaded, &result, args, use_color, next_match_index)
         },
     )
 }
@@ -586,6 +589,7 @@ fn print_single_result(
     result: &(String, FileId, Vec<diagnostics::Diagnostic>),
     args: &Ssr,
     use_color: bool,
+    next_match_index: &mut usize,
 ) -> Result<()> {
     let (name, file_id, diags) = result;
 
@@ -606,6 +610,7 @@ fn print_single_result(
                 false,
                 args.format,
                 cli,
+                next_match_index,
             )?;
         }
     } else {
@@ -832,6 +837,7 @@ fn print_diagnostic_line(
     use_cli_severity: bool,
     format: Format,
     cli: &mut dyn Cli,
+    next_match_index: &mut usize,
 ) -> Result<(), anyhow::Error> {
     let line_index = analysis.line_index(file_id)?;
     let mut converted_diagnostic =
@@ -847,6 +853,9 @@ fn print_diagnostic_line(
     let line = match format {
         Format::Github => converted_diagnostic.to_github_workflow_command(),
         Format::Human | Format::Json | Format::ImplicitJson => {
+            if converted_diagnostic.set_ssr_match_index(*next_match_index) {
+                *next_match_index += 1;
+            }
             serde_json::to_string(&converted_diagnostic).unwrap_or_else(|err| {
                 panic!("print_diagnostics_json failed for '{converted_diagnostic:?}': {err}")
             })
@@ -1139,6 +1148,239 @@ mod tests {
         args
     }
 
+    fn ssr_json(fixture_text: &str, pattern: &str) -> Vec<serde_json::Value> {
+        let mut loaded = fixture::load_result(fixture_text);
+        let args = streaming_args(pattern);
+        let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+        let mut cli = Fake::default();
+        run_ssr(&mut cli, &mut loaded, &searcher, &args, false).unwrap();
+        let (stdout, stderr) = cli.to_strings();
+        assert_eq_expected!("", stderr);
+        stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("search must emit JSONL"))
+            .collect()
+    }
+
+    const CAPTURE_FIXTURE: &str = r#"
+        //- /app_a/src/probe.erl app:app_a include_path:/app_a/include
+        -module(probe).
+        -include("probe.hrl").
+        run() -> audit:emit(direct, literal), ?TWICE().
+        //- /app_a/include/probe.hrl app:app_a
+        -define(TWICE(), begin
+            audit:emit(header_one, literal),
+            audit:emit(header_two, literal)
+        end).
+    "#;
+
+    #[test]
+    fn ssr_json_atom_and_header_capture_origins() {
+        let rows = ssr_json(CAPTURE_FIXTURE, "audit:'@Fn'(_@A, _@B)");
+        assert_eq_expected!(3, rows.len());
+        for row in &rows {
+            let captures = row["ssr"]["captures"].as_array().unwrap();
+            let names: Vec<_> = captures
+                .iter()
+                .map(|c| c["name"].as_str().unwrap())
+                .collect();
+            assert_eq_expected!(vec!["@Fn", "_@A", "_@B"], names);
+            assert_eq_expected!(Some("atom"), captures[0]["kind"].as_str());
+            assert_eq_expected!(Some("emit"), captures[0]["elements"][0]["text"].as_str());
+            assert_eq_expected!(Some("literal"), captures[2]["elements"][0]["text"].as_str());
+            assert_eq_expected!(1, captures[0]["elements"].as_array().unwrap().len());
+        }
+        let expanded: Vec<_> = rows
+            .iter()
+            .filter(|r| {
+                r["ssr"]["origin"]["path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("probe.hrl")
+            })
+            .collect();
+        assert_eq_expected!(2, expanded.len());
+        assert_eq!(
+            expanded[0]["line"], expanded[1]["line"],
+            "both navigate to the same macro call"
+        );
+        assert_eq!(
+            expanded[0]["char"], expanded[1]["char"],
+            "both navigate to the same macro call"
+        );
+        assert_ne!(expanded[0]["ssr"]["origin"], expanded[1]["ssr"]["origin"]);
+        assert_ne!(
+            expanded[0]["ssr"]["matchIndex"],
+            expanded[1]["ssr"]["matchIndex"]
+        );
+        for row in expanded {
+            assert_eq_expected!(0, row["placeholders"].as_array().unwrap().len());
+            for capture in row["ssr"]["captures"].as_array().unwrap() {
+                assert!(
+                    capture["origin"]["path"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("probe.hrl")
+                );
+                assert!(
+                    capture["elements"][0]["origin"]["path"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("probe.hrl")
+                );
+            }
+        }
+        let direct = rows
+            .iter()
+            .find(|r| {
+                r["ssr"]["origin"]["path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("probe.erl")
+            })
+            .unwrap();
+        assert_eq_expected!(2, direct["placeholders"].as_array().unwrap().len());
+        assert_eq_expected!(Some("A"), direct["placeholders"][0]["name"].as_str());
+        assert_eq_expected!(Some("direct"), direct["placeholders"][0]["text"].as_str());
+    }
+
+    #[test]
+    fn ssr_json_glob_elements_and_explicit_empty_binding() {
+        let rows = ssr_json(
+            r#"
+            //- /app_a/src/probe.erl app:app_a
+            -module(probe).
+            run() -> audit:emit(z, a), audit:emit().
+        "#,
+            "audit:emit(_@@Args)",
+        );
+        assert_eq_expected!(2, rows.len());
+        let capture = &rows[0]["ssr"]["captures"][0];
+        assert_eq_expected!(Some("_@@Args"), capture["name"].as_str());
+        assert_eq_expected!(Some("glob"), capture["kind"].as_str());
+        let texts: Vec<_> = capture["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["text"].as_str().unwrap())
+            .collect();
+        assert_eq_expected!(vec!["z", "a"], texts);
+        let empty = &rows[1]["ssr"]["captures"][0];
+        assert_eq_expected!(Some("_@@Args"), empty["name"].as_str());
+        assert_eq_expected!(0, empty["elements"].as_array().unwrap().len());
+        let expected_offset = "-module(probe).\nrun() -> audit:emit(z, a), audit:emit".len() as u64;
+        assert_eq_expected!(Some(expected_offset), empty["origin"]["start"].as_u64());
+        assert_eq_expected!(Some(expected_offset), empty["origin"]["end"].as_u64());
+    }
+
+    #[test]
+    fn ssr_json_empty_glob_origin_requires_a_source_anchor() {
+        let fixture = "//- /app_a/src/probe.erl app:app_a\n-module(probe).\nrun() -> {}, [], #{}, audit:emit(fixed).\n";
+        for pattern in ["{_@@Empty}", "[_@@Empty]", "#{_@@Empty => _}"] {
+            let rows = ssr_json(fixture, pattern);
+            assert_eq_expected!(1, rows.len(), "{pattern}");
+            let capture = &rows[0]["ssr"]["captures"][0];
+            assert_eq_expected!(Some("_@@Empty"), capture["name"].as_str());
+            assert_eq_expected!(0, capture["elements"].as_array().unwrap().len());
+            assert_eq_expected!(serde_json::Value::Null, capture["origin"], "{pattern}");
+        }
+
+        let rows = ssr_json(fixture, "audit:emit(fixed, _@@Empty)");
+        assert_eq_expected!(1, rows.len());
+        let expected_offset =
+            "-module(probe).\nrun() -> {}, [], #{}, audit:emit(fixed".len() as u64;
+        let origin = &rows[0]["ssr"]["captures"][0]["origin"];
+        assert_eq_expected!(Some(expected_offset), origin["start"].as_u64());
+        assert_eq_expected!(Some(expected_offset), origin["end"].as_u64());
+    }
+
+    #[test]
+    fn ssr_json_reordered_glob_has_no_aggregate_origin() {
+        let rows = ssr_json(
+            r#"
+            //- /app_a/src/probe.erl app:app_a include_path:/app_a/include
+            -module(probe).
+            -include("probe.hrl").
+            run() -> ?SWAP(first, second).
+            //- /app_a/include/probe.hrl app:app_a
+            -define(SWAP(A, B), audit:emit(B, A)).
+        "#,
+            "audit:emit(_@@Args)",
+        );
+        assert_eq_expected!(1, rows.len());
+        let capture = &rows[0]["ssr"]["captures"][0];
+        assert!(capture["origin"].is_null());
+        let elements = capture["elements"].as_array().unwrap();
+        assert_eq_expected!(2, elements.len());
+        assert_eq_expected!(Some("second"), elements[0]["text"].as_str());
+        assert_eq_expected!(Some("first"), elements[1]["text"].as_str());
+        assert!(
+            elements[0]["origin"]["start"].as_u64().unwrap()
+                > elements[1]["origin"]["start"].as_u64().unwrap()
+        );
+    }
+
+    #[test]
+    fn ssr_json_repeated_captures_and_separate_namespaces() {
+        let rows = ssr_json(
+            r#"
+            //- /app_a/src/probe.erl app:app_a
+            -module(probe).
+            run(X) -> audit:emit(X, X).
+        "#,
+            "audit:'@A'(_@A, _@A)",
+        );
+        assert_eq_expected!(1, rows.len());
+        let captures = rows[0]["ssr"]["captures"].as_array().unwrap();
+        assert_eq_expected!(3, captures.len());
+        assert_eq_expected!(Some("@A"), captures[0]["name"].as_str());
+        assert_eq_expected!(Some("_@A"), captures[1]["name"].as_str());
+        assert_eq_expected!(Some("_@A"), captures[2]["name"].as_str());
+        assert_eq_expected!(Some(0), captures[1]["occurrence"].as_u64());
+        assert_eq_expected!(Some(1), captures[2]["occurrence"].as_u64());
+        assert_ne!(captures[1]["origin"], captures[2]["origin"]);
+        let anonymous = ssr_json(STREAMING_FIXTURE, "audit:emit(_@_, _@_)");
+        assert!(
+            anonymous
+                .iter()
+                .all(|r| r["ssr"]["captures"].as_array().unwrap().is_empty())
+        );
+        let anonymous_glob = ssr_json(STREAMING_FIXTURE, "audit:emit(_@@_)");
+        assert_eq_expected!(2, anonymous_glob.len());
+        assert!(
+            anonymous_glob
+                .iter()
+                .all(|r| r["ssr"]["captures"].as_array().unwrap().is_empty())
+        );
+    }
+
+    #[test]
+    fn ssr_json_distinguishes_nested_expansions_at_one_call_site() {
+        let rows = ssr_json(
+            r#"
+            //- /app_a/src/probe.erl app:app_a include_path:/app_a/include
+            -module(probe).
+            -include("probe.hrl").
+            run() -> ?TWICE().
+            //- /app_a/include/probe.hrl app:app_a
+            -define(ONCE(), audit:emit(value, literal)).
+            -define(TWICE(), begin ?ONCE(), ?ONCE() end).
+        "#,
+            "audit:emit(_@A, _@B)",
+        );
+        assert_eq_expected!(2, rows.len());
+        assert_eq!(
+            rows[0]["line"], rows[1]["line"],
+            "both navigate to the outer macro call"
+        );
+        assert_eq!(
+            rows[0]["char"], rows[1]["char"],
+            "both navigate to the outer macro call"
+        );
+        assert_ne!(rows[0]["ssr"]["origin"], rows[1]["ssr"]["origin"]);
+        assert_ne!(rows[0]["ssr"]["matchIndex"], rows[1]["ssr"]["matchIndex"]);
+    }
+
     fn streaming_injected_failure(panic: bool) {
         let mut loaded = fixture::load_result(STREAMING_FIXTURE);
         let analysis = loaded.analysis();
@@ -1155,6 +1397,7 @@ mod tests {
         let worker_args = args.clone();
         let (printed_tx, printed_rx) = unbounded();
         let mut cli = Fake::default();
+        let mut next_match_index = 0;
         let result = search_modules_streaming(
             modules,
             analysis,
@@ -1171,7 +1414,14 @@ mod tests {
                 do_parse_one(db, &searcher, file_id, name, &worker_args)
             },
             |result| {
-                print_single_result(&mut cli, &mut loaded, &result, &args, false)?;
+                print_single_result(
+                    &mut cli,
+                    &mut loaded,
+                    &result,
+                    &args,
+                    false,
+                    &mut next_match_index,
+                )?;
                 printed_tx.send(()).unwrap();
                 Ok(())
             },
@@ -1253,6 +1503,43 @@ mod tests {
         let (stdout, stderr) = cli.to_strings();
         assert_eq_expected!("", stdout);
         assert_eq_expected!("", stderr);
+    }
+
+    #[test]
+    fn ssr_json_match_indices_are_unique_in_output_order() {
+        for module in [None, Some("good")] {
+            let mut loaded = fixture::load_result(STREAMING_FIXTURE);
+            let mut args = streaming_args("audit:emit(_@A, _@B)");
+            args.module = module.map(str::to_owned);
+            args.ssr_specs.extend([
+                "same:ssr: audit:emit(_@A, _@_).".to_owned(),
+                "same:ssr: audit:emit(_@_, _@B).".to_owned(),
+            ]);
+            let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+            let mut cli = Fake::default();
+            run_ssr(&mut cli, &mut loaded, &searcher, &args, false).unwrap();
+            let (stdout, stderr) = cli.to_strings();
+            assert_eq_expected!("", stderr);
+            let rows: Vec<serde_json::Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let expected_count = if module.is_some() { 3 } else { 6 };
+            assert_eq_expected!(expected_count, rows.len());
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq_expected!(Some(i as u64), row["ssr"]["matchIndex"].as_u64());
+            }
+            let missing_labels = rows
+                .iter()
+                .filter(|row| row.get("patternLabel").is_none())
+                .count();
+            let repeated_labels = rows
+                .iter()
+                .filter(|row| row["patternLabel"] == "same")
+                .count();
+            assert_eq_expected!(expected_count / 3, missing_labels);
+            assert_eq_expected!(expected_count * 2 / 3, repeated_labels);
+        }
     }
 
     #[test]

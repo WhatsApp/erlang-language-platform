@@ -183,6 +183,7 @@ mod replace_in_spec;
 mod sets_version_2;
 mod simplify_maps_merge;
 mod simplify_negation;
+mod ssr;
 mod trivial_match;
 mod unavailable_function;
 mod unavailable_module;
@@ -225,6 +226,11 @@ pub use from_config::ReplaceCallAction;
 pub use from_config::SsrPattern;
 pub use replace_call::Replacement;
 pub use replace_in_spec::TypeReplacement;
+pub use ssr::SsrCapture;
+pub use ssr::SsrCaptureElement;
+pub use ssr::SsrCaptureKind;
+pub use ssr::SsrMatchInfo;
+pub use ssr::SsrSourceRange;
 
 use self::eqwalizer_assists::add_eqwalizer_assists;
 
@@ -278,6 +284,8 @@ pub enum DiagnosticExtra {
         /// Optional human-readable label for the pattern (CLI-supplied).
         pattern_label: Option<String>,
         placeholders: Vec<PlaceholderBinding>,
+        /// Lossless SSR search data; absent for ast-grep diagnostics.
+        ssr: Option<SsrMatchInfo>,
     },
 }
 
