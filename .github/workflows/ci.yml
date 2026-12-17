@@ -24,10 +24,6 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  EDB_VERSION: 1.0.0
-  ERLFMT_VERSION: 1.8.0
-
 jobs:
   ci:
     # Release runs attach binaries and the .vsix to the GitHub release.
@@ -113,89 +109,12 @@ jobs:
         with:
           name: eqwalizer-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}
           path: .\eqwalizer\eqwalizer\eqwalizer.exe
-      - name: Setup Node
-        uses: actions/setup-node@v6
+      - uses: ./.github/actions/package-extension
         with:
-          node-version: 24
-      - name: Install VSCE
-        run: npm install -g vsce
-      - name: Prepare VS Code Extension to host binaries (No Windows)
-        if: matrix.os != 'windows'
-        run: mkdir -p editors/code/bin
-      - name: Prepare VS Code Extension to host binaries (Windows Only)
-        if: matrix.os == 'windows'
-        run: if not exist "editors\code\bin" mkdir "editors\code\bin"
-        shell: cmd
-      - name: Fetch EDB ${{ env.EDB_VERSION }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl --location --silent --show-error --fail --retry 5 \
-            "https://github.com/WhatsApp/edb/releases/download/${EDB_VERSION}/edb-${EDB_VERSION}.tar.gz" \
-            -o edb.tar.gz
-          mkdir -p edb
-          tar -xzf edb.tar.gz -C edb --strip-components=1
-      # The launcher requires OTP 28+ and bash.
-      - name: Verify EDB
-        if: matrix.os != 'windows' && matrix.otp-version != '27.3'
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Without a subcommand, edb prints its usage and exits 1.
-          usage=$(./edb/edb || true)
-          grep -q 'Usage:' <<<"$usage"
-      - name: Package EDB into VS Code Extension
-        shell: bash
-        run: cp -R edb/. editors/code/bin/
-      - name: Build erlfmt ${{ env.ERLFMT_VERSION }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl --location --silent --show-error --fail --retry 5 \
-            "https://repo.hex.pm/tarballs/erlfmt-${ERLFMT_VERSION}.tar" \
-            -o erlfmt.tar
-          mkdir -p erlfmt
-          tar -xOf erlfmt.tar contents.tar.gz | tar -xz -C erlfmt
-          cd erlfmt
-          if [ "$RUNNER_OS" = "Windows" ]; then rebar3.cmd as release escriptize; else rebar3 as release escriptize; fi
-          escript _build/release/bin/erlfmt --version | grep -q "erlfmt version ${ERLFMT_VERSION}"
-      - name: Package erlfmt into VS Code Extension
-        shell: bash
-        run: cp erlfmt/_build/release/bin/erlfmt editors/code/bin/
-      - name: Package eqWAlizer binary into VS Code Extension (No Windows)
-        if: matrix.os != 'windows'
-        run: cp eqwalizer/eqwalizer/eqwalizer editors/code/bin
-      - name: Package eqWAlizer binary into VS Code Extension (Windows Only)
-        if: matrix.os == 'windows'
-        run: cp eqwalizer\eqwalizer\eqwalizer.exe editors\code\bin
-      - name: Package ELP binary into VS Code Extension (No Windows)
-        if: matrix.os != 'windows'
-        run: cp target/${{ matrix.target}}/release/elp editors/code/bin
-      - name: Package ELP binary into VS Code Extension (Windows Only)
-        if: matrix.os == 'windows'
-        run: cp target\${{ matrix.target}}\release\elp.exe editors\code\bin
-      - name: Ensure binaries are executable
-        run: chmod -R +x editors/code/bin
-      - name: npm install
-        working-directory: editors/code
-        run: npm install
-      - name: npm run compile
-        working-directory: editors/code
-        run: npm run compile
-      - name: Package Extension
-        working-directory: editors/code
-        run: vsce package --target ${{ matrix.vscode-target }}
-      - name: Rename Package
-        working-directory: editors/code
-        run: mv erlang-language-platform-*.vsix erlang-language-platform.vsix
-      - name: Check EDB is bundled in the extension (No Windows)
-        if: matrix.os != 'windows'
-        working-directory: editors/code
-        run: test "$(unzip -Z1 erlang-language-platform.vsix | grep -cE '^extension/bin/(otp-2[89]/)?edb$')" -eq 3
-      - name: Check erlfmt is bundled in the extension (No Windows)
-        if: matrix.os != 'windows'
-        working-directory: editors/code
-        run: unzip -Z1 erlang-language-platform.vsix | grep -qx 'extension/bin/erlfmt'
+          os: ${{ matrix.os }}
+          target: ${{ matrix.target }}
+          vscode-target: ${{ matrix.vscode-target }}
+          otp-version: ${{ matrix.otp-version }}
       - name: Test VS Code Extension
         if: matrix.platform-arch == 'ubuntu-22.04-x64'
         working-directory: editors/code
