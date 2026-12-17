@@ -13,6 +13,13 @@ on:
     types: [published]
   workflow_dispatch: {}
 
+# A newer push to the same branch or pull request supersedes a running build.
+# Release builds publish assets: they get their own group and always run to
+# completion.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'release' && 'release-' || '' }}${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
+
 # Restrict the default GITHUB_TOKEN. Jobs needing more override this below.
 permissions:
   contents: read
