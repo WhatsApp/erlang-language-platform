@@ -40,15 +40,12 @@ jobs:
         otp-version: ['27.3', '28.5', '29.2']
         include:
           - otp-version: '27.3'
-            brew-otp-version: 27
             vscode-publish: true
             choco-otp-version: 27.3.4
           - otp-version: '28.5'
-            brew-otp-version: 28
             vscode-publish: false
             choco-otp-version: 28.5.0
           - otp-version: '29.2'
-            brew-otp-version: 29
             vscode-publish: false
             choco-otp-version: 29.2.0
           - platform-arch: ubuntu-22.04-x64
@@ -146,7 +143,6 @@ jobs:
         with:
           os: ${{ matrix.os }}
           otp-version: ${{ matrix.otp-version }}
-          brew-otp-version: ${{ matrix.brew-otp-version}}
       - name: Assemble eqwalizer.jar (No Windows)
         if: matrix.os != 'windows'
         working-directory: eqwalizer/eqwalizer
