@@ -14,7 +14,7 @@ The extension lives under [editors/code](https://github.com/WhatsApp/erlang-lang
 
 ### Try a build from CI
 
-Every CI run packages the extension, with ELP and its tools bundled: on Linux x64 for each supported OTP release, and on Linux arm64, Apple silicon macOS and Windows for the latest one. To try the extension of a pull request:
+Every CI run packages the extension, with ELP and its tools bundled: on Linux x64 for each supported OTP release, and on Apple silicon macOS and Windows for the latest one. To try the extension of a pull request:
 
 1. Open the run from the *Checks* tab of the pull request and download the artifact for your platform from its *Artifacts* section, e.g. `elp-macos-aarch64-apple-darwin-otp-29.2.vsix`. The artifact is a zip file that contains `erlang-language-platform.vsix`.
 2. Install it in a VS Code profile of its own, so that it doesn't replace the extension you use day to day:
