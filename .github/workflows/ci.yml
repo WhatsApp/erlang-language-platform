@@ -69,8 +69,6 @@ jobs:
           os: ${{ matrix.os }}
           target: ${{ matrix.target }}
       - name: Test elp
-        # Do not run the tests in case of cross-compilation
-        if: matrix.platform-arch != 'macos-latest-arm'
         run: 'cargo test --workspace --target ${{ matrix.target }}'
       - name: Upload elp binary (No Windows)
         if: matrix.os != 'windows'
