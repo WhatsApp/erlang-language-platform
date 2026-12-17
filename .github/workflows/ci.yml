@@ -25,7 +25,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform-arch: [ubuntu-22.04-x64, ubuntu-22.04-arm, macos-15-x64, macos-latest-arm, windows-2022-x64]
+        # Intel macOS is only built by release.yml.
+        platform-arch: [ubuntu-22.04-x64, ubuntu-22.04-arm, macos-latest-arm, windows-2022-x64]
         otp-version: ['27.3', '28.5', '29.2']
         include:
           - platform-arch: ubuntu-22.04-x64
@@ -38,11 +39,6 @@ jobs:
             os: linux
             target: aarch64-unknown-linux-gnu
             vscode-target: linux-arm64
-          - platform-arch: macos-15-x64
-            platform: macos-15-intel
-            os: macos
-            target: x86_64-apple-darwin
-            vscode-target: darwin-x64
           - platform-arch: macos-latest-arm
             platform: macos-latest
             os: macos
