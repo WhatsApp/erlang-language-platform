@@ -1,0 +1,124 @@
+name: ELP Release
+on:
+  release:
+    types: [published]
+  # A manual run builds and tests every release asset, without publishing
+  # anything.
+  workflow_dispatch: {}
+
+# Restrict the default GITHUB_TOKEN. Jobs needing more override this below.
+permissions:
+  contents: read
+
+jobs:
+  release:
+    # Release runs attach binaries and the .vsix to the GitHub release.
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        platform-arch: [ubuntu-22.04-x64, ubuntu-22.04-arm, macos-15-x64, macos-latest-arm, windows-2022-x64]
+        otp-version: ['27.3', '28.5', '29.2']
+        include:
+          - otp-version: '27.3'
+            vscode-publish: true
+          - otp-version: '28.5'
+            vscode-publish: false
+          - otp-version: '29.2'
+            vscode-publish: false
+          - platform-arch: ubuntu-22.04-x64
+            platform: ubuntu-22.04
+            os: linux
+            target: x86_64-unknown-linux-gnu
+            vscode-target: linux-x64
+          - platform-arch: ubuntu-22.04-arm
+            platform: ubuntu-22.04-arm
+            os: linux
+            target: aarch64-unknown-linux-gnu
+            vscode-target: linux-arm64
+          - platform-arch: macos-15-x64
+            platform: macos-15-intel
+            os: macos
+            target: x86_64-apple-darwin
+            vscode-target: darwin-x64
+          - platform-arch: macos-latest-arm
+            platform: macos-latest
+            os: macos
+            target: aarch64-apple-darwin
+            vscode-target: darwin-arm64
+          - platform-arch: windows-2022-x64
+            platform: windows-2022
+            os: windows
+            target: x86_64-pc-windows-msvc
+            vscode-target: win32-x64
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout erlang-language-platform
+        uses: "actions/checkout@v6"
+      - uses: ./.github/actions/build-elp
+        with:
+          os: ${{ matrix.os }}
+          target: ${{ matrix.target }}
+          otp-version: ${{ matrix.otp-version }}
+      - uses: ./.github/actions/setup-buck2
+        with:
+          os: ${{ matrix.os }}
+          target: ${{ matrix.target }}
+      - name: Test elp
+        # Do not run the tests in case of cross-compilation
+        if: matrix.platform-arch != 'macos-latest-arm'
+        run: 'cargo test --workspace --target ${{ matrix.target }}'
+      - uses: ./.github/actions/package-extension
+        with:
+          os: ${{ matrix.os }}
+          target: ${{ matrix.target }}
+          vscode-target: ${{ matrix.vscode-target }}
+          otp-version: ${{ matrix.otp-version }}
+      - name: Test VS Code Extension
+        if: matrix.platform-arch == 'ubuntu-22.04-x64'
+        working-directory: editors/code
+        run: xvfb-run -a npm test
+      # The tarball is named after the release asset it becomes: the upload
+      # action names each asset after the file's basename.
+      - name: Make elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz (No Windows)
+        if: matrix.os != 'windows'
+        run: 'tar -zcvf elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz -C target/${{ matrix.target}}/release/ elp'
+      - name: Make elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz (Windows Only)
+        if: matrix.os == 'windows'
+        run: 'tar -zcvf elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz -C target\${{ matrix.target}}\release elp.exe'
+      # `overwrite_files` (the default) replaces an asset that is already
+      # attached, so re-running a release workflow does not die here the way
+      # actions/upload-release-asset did with a 422 Validation Failed.
+      - name: Upload release elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz
+        if: ${{ github.event_name == 'release' }}
+        uses: "softprops/action-gh-release@v3"
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          files: elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz
+          fail_on_unmatched_files: true
+      # The asset is named after the file's basename, and
+      # erlang-language-platform.vsix keeps its name for the vsce/ovsx publish
+      # steps below, so copy it to the asset name rather than renaming it.
+      - name: Copy Extension Package to its release asset name
+        if: ${{ github.event_name == 'release' }}
+        working-directory: editors/code
+        shell: bash
+        run: 'cp erlang-language-platform.vsix elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.vsix'
+      - name: Upload Extension Package
+        if: ${{ github.event_name == 'release' }}
+        uses: "softprops/action-gh-release@v3"
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          files: editors/code/elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.vsix
+          fail_on_unmatched_files: true
+      - name: Install OVSX
+        run: npm install -g ovsx
+      - name: Publish extension to marketplace
+        working-directory: editors/code
+        if: ${{ github.event_name == 'release' && matrix.vscode-publish && matrix.os != 'windows' }}
+        run: vsce publish -p ${{ secrets.VSCE_PAT }} --packagePath erlang-language-platform.vsix
+      - name: Publish extension to OpenVSX marketplace
+        working-directory: editors/code
+        if: ${{ github.event_name == 'release' && matrix.vscode-publish && matrix.os != 'windows' }}
+        run: ovsx publish -p ${{ secrets.OVSX_PAT }} --packagePath erlang-language-platform.vsix
