@@ -9,38 +9,25 @@ on:
     # The website is built by build-website.yml.
     paths-ignore:
       - 'website/**'
-  release:
-    types: [published]
   workflow_dispatch: {}
 
 # A newer push to the same branch or pull request supersedes a running build.
-# Release builds publish assets: they get their own group and always run to
-# completion.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'release' && 'release-' || '' }}${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'release' }}
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
-# Restrict the default GITHUB_TOKEN. Jobs needing more override this below.
+# Restrict the default GITHUB_TOKEN: this workflow only reads the repo.
 permissions:
   contents: read
 
 jobs:
   ci:
-    # Release runs attach binaries and the .vsix to the GitHub release.
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
         platform-arch: [ubuntu-22.04-x64, ubuntu-22.04-arm, macos-15-x64, macos-latest-arm, windows-2022-x64]
         otp-version: ['27.3', '28.5', '29.2']
         include:
-          - otp-version: '27.3'
-            vscode-publish: true
-          - otp-version: '28.5'
-            vscode-publish: false
-          - otp-version: '29.2'
-            vscode-publish: false
           - platform-arch: ubuntu-22.04-x64
             platform: ubuntu-22.04
             os: linux
@@ -131,46 +118,3 @@ jobs:
         with:
           name: elp-${{ matrix.os}}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.vsix
           path: editors\code\erlang-language-platform.vsix
-      # The tarball is named after the release asset it becomes: the upload
-      # action names each asset after the file's basename.
-      - name: Make elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz (No Windows)
-        if: matrix.os != 'windows'
-        run: 'tar -zcvf elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz -C target/${{ matrix.target}}/release/ elp'
-      - name: Make elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz (Windows Only)
-        if: matrix.os == 'windows'
-        run: 'tar -zcvf elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz -C target\${{ matrix.target}}\release elp.exe'
-      # `overwrite_files` (the default) replaces an asset that is already
-      # attached, so re-running a release workflow does not die here the way
-      # actions/upload-release-asset did with a 422 Validation Failed.
-      - name: Upload release elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz
-        if: ${{ github.event_name == 'release' }}
-        uses: "softprops/action-gh-release@v3"
-        with:
-          tag_name: ${{ github.event.release.tag_name }}
-          files: elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz
-          fail_on_unmatched_files: true
-      # The asset is named after the file's basename, and
-      # erlang-language-platform.vsix keeps its name for the vsce/ovsx publish
-      # steps below, so copy it to the asset name rather than renaming it.
-      - name: Copy Extension Package to its release asset name
-        if: ${{ github.event_name == 'release' }}
-        working-directory: editors/code
-        shell: bash
-        run: 'cp erlang-language-platform.vsix elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.vsix'
-      - name: Upload Extension Package
-        if: ${{ github.event_name == 'release' }}
-        uses: "softprops/action-gh-release@v3"
-        with:
-          tag_name: ${{ github.event.release.tag_name }}
-          files: editors/code/elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.vsix
-          fail_on_unmatched_files: true
-      - name: Install OVSX
-        run: npm install -g ovsx
-      - name: Publish extension to marketplace
-        working-directory: editors/code
-        if: ${{ github.event_name == 'release' && matrix.vscode-publish && matrix.os != 'windows' }}
-        run: vsce publish -p ${{ secrets.VSCE_PAT }} --packagePath erlang-language-platform.vsix
-      - name: Publish extension to OpenVSX marketplace
-        working-directory: editors/code
-        if: ${{ github.event_name == 'release' && matrix.vscode-publish && matrix.os != 'windows' }}
-        run: ovsx publish -p ${{ secrets.OVSX_PAT }} --packagePath erlang-language-platform.vsix
