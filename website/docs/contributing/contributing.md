@@ -40,7 +40,7 @@ A CI build has the version in `editors/code/package.json`, which a release from 
 
 The end-to-end tests start VS Code with the extension and check its features on the test projects. They need the same tools as the extension, on the `PATH`: Erlang/OTP, `rebar3` and Buck2. Debugging tests also need OTP 28 or later, and are skipped on earlier releases.
 
-Build ELP [from source](../get-started/install.md#from-source) and put the binaries the extension bundles in `editors/code/bin`, as the *Package ... into VS Code Extension* steps of [ci.yml](https://github.com/WhatsApp/erlang-language-platform/blob/main/.github/workflows/ci.yml) do: at least `elp`, and `edb` from an [EDB release](https://github.com/WhatsApp/edb/releases) for the debugging tests. Then:
+Build ELP [from source](../get-started/install.md#from-source) and put the binaries the extension bundles in `editors/code/bin`, as the *Package ... into VS Code Extension* steps of the [package-extension](https://github.com/WhatsApp/erlang-language-platform/blob/main/.github/actions/package-extension/action.yml) action do: at least `elp`, and `edb` from an [EDB release](https://github.com/WhatsApp/edb/releases) for the debugging tests. Then:
 
 ```bash
 cd editors/code
