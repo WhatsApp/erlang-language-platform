@@ -31,7 +31,7 @@ use crate::codemod_helpers::MatchCtx;
 use crate::codemod_helpers::UseRange;
 use crate::diagnostics::FunctionCallLinter;
 use crate::diagnostics::Linter;
-use crate::diagnostics::undefined_function::is_non_strict_mock;
+use crate::diagnostics::LinterContext;
 use crate::lazy_function_matches;
 
 pub(crate) struct UndefinedModuleLinter;
@@ -81,15 +81,17 @@ impl FunctionCallLinter for UndefinedModuleLinter {
             .unwrap_or_else(|| match_ctx.range(&UseRange::NameOnly))
     }
 
-    fn check_match(&self, context: &CheckCallCtx<'_, ()>) -> Option<Self::Context> {
+    fn check_match_with_context(
+        &self,
+        context: &CheckCallCtx<'_, ()>,
+        ctx: &LinterContext,
+    ) -> Option<Self::Context> {
         let sema = context.in_clause.sema;
         let file_id = context.in_clause.file_id();
         let module_expr = unresolved_call_module(context)?;
         let module = &context.in_clause[module_expr];
         let name = module.as_atom()?.as_name();
-        if sema.resolve_module_expr(file_id, module).is_some()
-            || is_non_strict_mock(sema, file_id, &name)
-        {
+        if sema.resolve_module_expr(file_id, module).is_some() || ctx.is_non_strict_mock(&name) {
             return None;
         }
         Some(Context {

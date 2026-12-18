@@ -81,6 +81,7 @@ use hir::InFile;
 use hir::InFunctionClauseBody;
 use hir::IncludeAttributeId;
 use hir::MacroName;
+use hir::Name;
 use hir::PPConditionId;
 use hir::PPConditionResult;
 use hir::PPDirective;
@@ -994,6 +995,14 @@ pub(crate) trait FunctionCallLinter: Linter {
         Some(Self::Context::default())
     }
 
+    fn check_match_with_context(
+        &self,
+        check_call_context: &CheckCallCtx<'_, ()>,
+        _ctx: &LinterContext,
+    ) -> Option<Self::Context> {
+        self.check_match(check_call_context)
+    }
+
     /// Customize the range of each match.
     /// By default, the `module:function` part of the call.
     fn match_range(&self, match_ctx: &MatchCtx<Self::Context>) -> FileRange {
@@ -1088,7 +1097,7 @@ impl<T: FunctionCallLinter> FunctionCallDiagnostics for T {
                         def,
                         matcher,
                         excluded_matcher,
-                        &move |check_ctx| self.check_match(&check_ctx),
+                        &move |check_ctx| self.check_match_with_context(&check_ctx, ctx),
                         &move |match_ctx @ MatchCtx {
                                    sema,
                                    def_fb,
@@ -1265,6 +1274,7 @@ pub(crate) struct LinterContext<'a> {
     pub file_id: FileId,
     db: &'a RootDatabase,
     lint_config: Option<&'a LintConfig>,
+    non_strict_mocks: OnceCell<FxHashSet<Name>>,
 }
 
 impl<'a> LinterContext<'a> {
@@ -1279,7 +1289,14 @@ impl<'a> LinterContext<'a> {
             file_id,
             db,
             lint_config,
+            non_strict_mocks: OnceCell::new(),
         }
+    }
+
+    pub(crate) fn is_non_strict_mock(&self, module: &Name) -> bool {
+        self.non_strict_mocks
+            .get_or_init(|| undefined_function::non_strict_mocks(self.sema, self.file_id))
+            .contains(module)
     }
 
     pub(crate) fn lint_config(&self) -> Option<&LintConfig> {
