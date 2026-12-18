@@ -74,6 +74,25 @@ fn ssr_named_single_occurrences_still_enforce_equality() {
 }
 
 #[test]
+fn ssr_placeholder_spellings_in_code_are_not_placeholders_in_equivalence() {
+    assert_matches(
+        "ssr: audit:emit(_@A, _@A).",
+        "run() -> {audit:emit(other, _@X), audit:emit(_@X, _@X)}.",
+        &[("audit:emit(_@X, _@X)", &[("_@A", &["_@X", "_@X"])])],
+    );
+    assert_matches(
+        "ssr: audit:emit(_@A, _@A).",
+        "run() -> {audit:emit(other, '@X'), audit:emit('@X', '@X')}.",
+        &[("audit:emit('@X', '@X')", &[("_@A", &["'@X'", "'@X'"])])],
+    );
+    assert_matches(
+        "ssr: foo({_@@A}, {_@@A}).",
+        "run() -> {foo({_@X}, {other}), foo({_@X}, {_@X})}.",
+        &[("foo({_@X}, {_@X})", &[("_@@A", &["_@X", "_@X"])])],
+    );
+}
+
+#[test]
 fn ssr_where_rejects_unbound_placeholders_in_all_operands() {
     for condition in [
         "_@Typo == nonexistent",

@@ -160,6 +160,12 @@ pub struct PlaceholderCache {
 }
 
 impl PlaceholderCache {
+    fn empty() -> Self {
+        PlaceholderCache {
+            placeholders: FxHashMap::default(),
+        }
+    }
+
     /// Build a placeholder cache by scanning all nodes in the pattern body.
     pub fn build(pattern_body: &FoldBody) -> Self {
         let mut placeholders = FxHashMap::default();
@@ -864,7 +870,7 @@ fn subids_structurally_equivalent(
     pattern: &SubId,
     code: &AnyExprId,
 ) -> bool {
-    let placeholder_cache = PlaceholderCache::build(body);
+    let placeholder_cache = PlaceholderCache::empty();
     subids_structurally_equivalent_with_cache(sema, rule, body, pattern, code, &placeholder_cache)
 }
 
@@ -1305,9 +1311,7 @@ impl<'a> Matcher<'a> {
                             self.code_body,
                             left,
                             &right,
-                            &PlaceholderCache {
-                                placeholders: FxHashMap::default(),
-                            },
+                            &PlaceholderCache::empty(),
                         )
                     }),
                     _ => false,
@@ -1733,7 +1737,7 @@ impl<'a> Matcher<'a> {
         if existing_ids.len() != new_code_ids.len() {
             return false;
         }
-        let placeholder_cache = PlaceholderCache::build(self.code_body);
+        let placeholder_cache = PlaceholderCache::empty();
         for (existing_id, new_id) in existing_ids.iter().zip(new_code_ids.iter()) {
             let SubId::AnyExprId(new_any) = new_id else {
                 if existing_id != new_id {
