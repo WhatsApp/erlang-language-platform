@@ -375,6 +375,7 @@ impl Server {
         };
 
         // Run config-based initialisation
+        this.configure_logging(&config);
         this.update_configuration(config);
         this
     }
@@ -1497,14 +1498,18 @@ impl Server {
         );
     }
 
+    fn configure_logging(&self, config: &Config) {
+        self.logger.reconfigure(LOGGER_NAME, config.log_filter());
+        self.logger.reconfigure("default", config.log_filter());
+    }
+
     fn update_configuration(&mut self, config: Config) {
         let _p = tracing::info_span!("Server::update_configuration").entered();
         let _phase = watchdog::phase("update_configuration");
+        if self.config.log_setting() != config.log_setting() {
+            self.configure_logging(&config);
+        }
         self.config = Arc::new(config);
-
-        self.logger
-            .reconfigure(LOGGER_NAME, self.config.log_filter());
-        self.logger.reconfigure("default", self.config.log_filter());
 
         // Read the lint config file. Take the project-root path under the lock, then
         // release it before the synchronous file read + apply, so the main loop never

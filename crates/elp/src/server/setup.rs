@@ -10,6 +10,7 @@
 
 use std::env;
 use std::fs;
+use std::sync::Arc;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -18,7 +19,6 @@ use elp_ide::elp_ide_db::elp_base_db::loader;
 use elp_log::Builder;
 use elp_log::FileLogger;
 use elp_log::Logger;
-use elp_log::ReconfigureLog;
 use elp_log::timeit_with_telemetry;
 use elp_project_model::otp::Otp;
 use lsp_server::Connection;
@@ -127,7 +127,7 @@ impl ServerSetup {
     fn set_up_logger(&self) {
         let sender = self.connection.sender.clone();
         let logger = LspLogger::new(sender, None);
-        self.logger.register_logger(LOGGER_NAME, Box::new(logger));
+        self.logger.register_logger(LOGGER_NAME, Arc::new(logger));
 
         // Set up a logger for tracking down why we are seeing stale
         // results when branches are switched, as per T218973130
@@ -146,7 +146,7 @@ impl ServerSetup {
             builder.filter(Some(FILE_WATCH_LOGGER_NAME), log::LevelFilter::Info);
             file_logger.reconfigure(builder);
             self.logger
-                .register_logger(FILE_WATCH_LOGGER_NAME, Box::new(file_logger));
+                .register_logger(FILE_WATCH_LOGGER_NAME, Arc::new(file_logger));
 
             log::info!(target: FILE_WATCH_LOGGER_NAME, "Server starting");
         }

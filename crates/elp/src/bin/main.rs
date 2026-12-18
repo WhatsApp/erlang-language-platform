@@ -14,6 +14,7 @@ use std::io::IsTerminal;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process;
+use std::sync::Arc;
 use std::sync::Once;
 
 use anyhow::Result;
@@ -512,7 +513,7 @@ fn setup_logging(log_file: &Option<PathBuf>, no_buffering: bool) -> Result<Logge
     let file_logger = FileLogger::new(log_file, no_buffering, filter.as_deref());
 
     let logger = Logger::default();
-    logger.register_logger("default", Box::new(file_logger));
+    logger.register_logger("default", Arc::new(file_logger));
     logger.install();
 
     Ok(logger)
