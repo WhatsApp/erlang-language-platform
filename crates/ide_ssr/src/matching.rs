@@ -2307,9 +2307,7 @@ impl<'a> Matcher<'a> {
     /// A leaf node has no children.
     fn is_code_leaf(&self, c: &SubId) -> bool {
         match c {
-            SubId::AnyExprId(c) => {
-                PatternIterator::new_any_expr(&self.code_body.get_any(*c)).is_empty()
-            }
+            SubId::AnyExprId(c) => PatternIterator::is_leaf(&self.code_body.get_any(*c)),
             _ => true,
         }
     }
@@ -2705,6 +2703,14 @@ impl Iterator for PatternList {
 }
 
 impl PatternIterator {
+    pub(crate) fn is_leaf(parent: &AnyExprRef) -> bool {
+        matches!(
+            parent,
+            AnyExprRef::Expr(Expr::Missing | Expr::Literal(_))
+                | AnyExprRef::Pat(Pat::Missing | Pat::Literal(_))
+        )
+    }
+
     pub fn new_any_expr(parent: &AnyExprRef) -> PatternIterator {
         match parent {
             AnyExprRef::Expr(it) => match it {
@@ -3056,13 +3062,6 @@ impl PatternIterator {
             },
             children,
         })
-    }
-
-    pub fn is_empty(&self) -> bool {
-        match self {
-            PatternIterator::Leaf => true,
-            _ => false,
-        }
     }
 
     fn for_comprehension_expr(cb: &ComprehensionExpr) -> Vec<SubId> {

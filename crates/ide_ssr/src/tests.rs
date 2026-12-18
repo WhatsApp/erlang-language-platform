@@ -8,6 +8,8 @@
  * above-listed licenses.
  */
 
+use std::collections::BTreeSet;
+
 use elp_ide_db::RootDatabase;
 use elp_ide_db::elp_base_db::CURSOR_MARKER;
 use elp_ide_db::elp_base_db::FileId;
@@ -19,6 +21,10 @@ use elp_ide_db::elp_base_db::fixture::WithFixture;
 use elp_syntax::TextRange;
 use expect_test::Expect;
 use expect_test::expect;
+use hir::AnyExpr;
+use hir::AnyExprRef;
+use hir::Expr;
+use hir::Pat;
 use hir::Semantic;
 use hir::Strategy;
 use hir::fold::MacroStrategy;
@@ -31,6 +37,7 @@ use crate::Match;
 use crate::MatchFinder;
 use crate::SsrRule;
 use crate::SsrSearchScope;
+use crate::matching::PatternIterator;
 
 #[track_caller]
 fn parse_error_text(query: &str) -> String {
@@ -89,6 +96,146 @@ fn ssr_placeholder_spellings_in_code_are_not_placeholders_in_equivalence() {
         "ssr: foo({_@@A}, {_@@A}).",
         "run() -> {foo({_@X}, {other}), foo({_@X}, {_@X})}.",
         &[("foo({_@X}, {_@X})", &[("_@@A", &["_@X", "_@X"])])],
+    );
+}
+
+#[test]
+fn ssr_pattern_iterator_leaf_agrees_with_new_any_expr() {
+    let (db, file_id) = RootDatabase::with_single_file(
+        r#"
+        -module(leaf).
+        -record(rec, {field}).
+        -define(M(A), A).
+        -type t() :: {integer(), atom()}.
+        -foo({a, 1}).
+        pats({a, [B | C], <<D/binary>>, -1, E + 1, F = {g}, #rec{field = H},
+              #rec.field, #mod:name{k = I}, #{k := J}, ?M(K), (L)}) -> ok.
+        exprs(X, R, M) ->
+            A = X,
+            B = {a, [X | X], <<X/binary>>, -X, X + 1, (X)},
+            C = {#rec{field = X}, R#rec{field = X}, #rec.field, R#rec.field},
+            D = {#mod:name{k = X}, X#mod:name{k = X}, X#mod:name.k},
+            E = {#{k => X}, M#{k := X}, catch X, ?M(X), local(X),
+                 [Y || Y <- X]},
+            F = begin X end,
+            G = if X -> a; true -> b end,
+            H = case X of a -> b end,
+            I = receive a -> b after 0 -> c end,
+            J = try X of a -> b catch _:_ -> c after ok end,
+            K = {fun exprs/3, fun(Y) -> Y end},
+            L = maybe Y ?= X, Y else _ -> ok end,
+            {A, B, C, D, E, F, G, H, I, J, K, L}.
+        local(X) -> X.
+        "#,
+    );
+    let sema = Semantic::new(&db);
+    let mut items = vec![AnyExpr::Expr(Expr::Missing), AnyExpr::Pat(Pat::Missing)];
+    SsrSearchScope::WholeFile(file_id).fold(
+        &sema,
+        Strategy {
+            macros: MacroStrategy::DoNotExpand,
+            parens: ParenStrategy::VisibleParens,
+        },
+        (),
+        &mut |(), ctx| items.push(ctx.item),
+        &mut |(), _, _| (),
+    );
+    let mut expr_variants = BTreeSet::new();
+    let mut pat_variants = BTreeSet::new();
+    let mut saw_type_expr = false;
+    let mut saw_term = false;
+    for item in &items {
+        let item_ref = match item {
+            AnyExpr::Expr(expr) => AnyExprRef::Expr(expr),
+            AnyExpr::Pat(pat) => AnyExprRef::Pat(pat),
+            AnyExpr::TypeExpr(type_expr) => AnyExprRef::TypeExpr(type_expr),
+            AnyExpr::Term(term) => AnyExprRef::Term(term),
+        };
+        match item {
+            AnyExpr::Expr(expr) => {
+                expr_variants.insert(expr.variant_str());
+            }
+            AnyExpr::Pat(pat) => {
+                pat_variants.insert(pat.variant_str());
+            }
+            AnyExpr::TypeExpr(_) => {
+                saw_type_expr = true;
+                assert!(!PatternIterator::is_leaf(&item_ref));
+                continue;
+            }
+            AnyExpr::Term(_) => {
+                saw_term = true;
+                assert!(!PatternIterator::is_leaf(&item_ref));
+                continue;
+            }
+        }
+        assert_eq!(
+            PatternIterator::is_leaf(&item_ref),
+            matches!(
+                PatternIterator::new_any_expr(&item_ref),
+                PatternIterator::Leaf
+            ),
+            "leaf-ness should agree for {}",
+            item_ref.variant_str()
+        );
+    }
+    assert!(saw_type_expr, "fixture should contain a type expression");
+    assert!(saw_term, "fixture should contain a term");
+    assert_eq_expected!(
+        BTreeSet::from([
+            "::Var",
+            "Expr::Binary",
+            "Expr::BinaryOp",
+            "Expr::Block",
+            "Expr::Call",
+            "Expr::CaptureFun",
+            "Expr::Case",
+            "Expr::Catch",
+            "Expr::Closure",
+            "Expr::Comprehension",
+            "Expr::If",
+            "Expr::List",
+            "Expr::Literal",
+            "Expr::MacroCall",
+            "Expr::Map",
+            "Expr::MapUpdate",
+            "Expr::Match",
+            "Expr::Maybe",
+            "Expr::Missing",
+            "Expr::NativeRecord",
+            "Expr::NativeRecordField",
+            "Expr::NativeRecordUpdate",
+            "Expr::Paren",
+            "Expr::Receive",
+            "Expr::Record",
+            "Expr::RecordField",
+            "Expr::RecordIndex",
+            "Expr::RecordUpdate",
+            "Expr::Try",
+            "Expr::Tuple",
+            "Expr::UnaryOp",
+        ]),
+        expr_variants
+    );
+    assert_eq_expected!(
+        BTreeSet::from([
+            "::Var",
+            "Pat::Binary",
+            "Pat::BinaryOp",
+            "Pat::List",
+            "Pat::Literal",
+            "Pat::MacroCall",
+            "Pat::Map",
+            "Pat::Match",
+            "Pat::Missing",
+            "Pat::NativeRecord",
+            "Pat::Paren",
+            "Pat::Record",
+            "Pat::RecordIndex",
+            "Pat::Tuple",
+            "Pat::UnaryOp",
+        ]),
+        pat_variants
     );
 }
 
