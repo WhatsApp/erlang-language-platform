@@ -19,8 +19,10 @@ use elp_ide_db::assists::AssistId;
 use elp_ide_db::assists::AssistKind;
 use elp_ide_db::assists::AssistUserInput;
 use elp_ide_db::assists::AssistUserInputType;
+use elp_ide_db::elp_base_db::FileRange;
 use elp_ide_db::elp_base_db::RootQueryDb;
 use elp_ide_db::elp_base_db::SourceDatabase;
+use elp_ide_db::elp_base_db::assert_eq_expected;
 use elp_ide_db::elp_base_db::fixture::WithFixture;
 use elp_ide_db::elp_base_db::remove_annotations;
 use elp_ide_db::helpers::SnippetCap;
@@ -753,4 +755,103 @@ fn add_compile_option_1() {
         bar() -> ok.
     "#]]
     .assert_eq(&changed);
+}
+
+#[test]
+fn assists_for_diagnostic_matches_the_filtered_full_run() {
+    let cases = [
+        (
+            vec!["create_function"],
+            r#"
+-module(life).
+
+heavy_calculations(X) -> fo~o(X).
+%%                       ^^^^^^ L1227: function foo/1 undefined
+"#,
+        ),
+        (
+            vec!["delete_function"],
+            r#"
+-module(life).
+
+heavy_cal~culations(X) ->
+%% ^^^^^^^^^^^^^^^^ L1230: Function heavy_calculations/1 is unused
+  X.
+"#,
+        ),
+        (
+            vec!["ignore_variable"],
+            r#"
+-module(my_module).
+-export([meaning_of_life/0]).
+meaning_of_life() ->
+    Th~oughts = thinking(),
+ %% ^^^^^^^^^ L1268: variable 'Thoughts' is unused
+    42.
+"#,
+        ),
+        (
+            vec![],
+            r#"
+-module(life).
+-export([meaning/0]).
+
+mean~ing() -> 42.
+%% ^^^^^^^ W0077: Exported function meaning/0 is not used anywhere else
+"#,
+        ),
+    ];
+    for (expected_ids, fixture) in cases {
+        let (db, fixture) = RootDatabase::with_fixture(fixture);
+        let file_id = fixture.file_id();
+        let annotations = fixture.annotations_by_file_id(&file_id);
+        assert_eq_expected!(1, annotations.len());
+        let (range, text) = &annotations[0];
+        let (code, message) = text.split_once(':').expect("annotation should have a code");
+        let diagnostic = AssistContextDiagnostic::new(
+            AssistContextDiagnosticCode::from_str(code.trim())
+                .expect("annotation code should parse"),
+            message.trim().to_string(),
+            *range,
+        );
+        let config = AssistConfig {
+            snippet_cap: None,
+            allowed: None,
+        };
+        let frange = FileRange {
+            file_id,
+            range: diagnostic.range,
+        };
+        let full = crate::assists(
+            &db,
+            &config,
+            AssistResolveStrategy::All,
+            frange,
+            std::slice::from_ref(&diagnostic),
+            None,
+        )
+        .into_iter()
+        .filter(|assist| assist.original_diagnostic.as_ref() == Some(&diagnostic))
+        .collect::<Vec<_>>();
+        let diagnostic_only = crate::assists_for_diagnostic(
+            &db,
+            &config,
+            AssistResolveStrategy::All,
+            frange,
+            &diagnostic,
+        );
+        assert_eq!(
+            format!("{full:?}"),
+            format!("{diagnostic_only:?}"),
+            "the diagnostic-only run should produce exactly the assists the full run keeps for {:?}",
+            diagnostic.code
+        );
+        assert_eq_expected!(
+            expected_ids,
+            diagnostic_only
+                .iter()
+                .map(|assist| assist.id.0)
+                .collect::<Vec<_>>()
+        );
+    }
 }

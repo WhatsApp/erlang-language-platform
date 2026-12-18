@@ -625,7 +625,7 @@ impl Diagnostic {
             range: self.range,
         };
         let context_diagnostic = self.as_assist_context_diagnostic();
-        let code_action_assists = elp_ide_assists::assists(
+        let code_action_assists = elp_ide_assists::assists_for_diagnostic(
             db,
             &AssistConfig {
                 snippet_cap: None,
@@ -633,11 +633,9 @@ impl Diagnostic {
             },
             AssistResolveStrategy::All,
             range,
-            &[context_diagnostic],
-            None,
+            &context_diagnostic,
         );
         // Make sure the assists are related to the original diagnostic.
-        let context_diagnostic = self.as_assist_context_diagnostic();
         let assists = code_action_assists
             .into_iter()
             .filter(|assist| assist.original_diagnostic == Some(context_diagnostic.clone()));
