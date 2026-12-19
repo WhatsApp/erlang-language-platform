@@ -568,7 +568,7 @@ dependencies = [
  "gen-lsp-types",
  "hir",
  "include_dir",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "indicatif",
  "itertools 0.16.0",
  "log",
@@ -621,7 +621,7 @@ dependencies = [
  "elp_syntax",
  "fst",
  "fxhash",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "log",
  "paths",
  "regex",
@@ -644,7 +644,7 @@ dependencies = [
  "elp_syntax",
  "elp_types_db",
  "fxhash",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "log",
  "parking_lot 0.13.0",
  "petgraph",
@@ -781,7 +781,7 @@ dependencies = [
  "expect-test",
  "fxhash",
  "hir",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "itertools 0.16.0",
  "log",
  "memchr",
@@ -843,7 +843,7 @@ dependencies = [
  "expect-test",
  "fxhash",
  "glob",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "itertools 0.16.0",
  "log",
  "num-traits",
@@ -1164,7 +1164,7 @@ dependencies = [
  "expect-test",
  "fxhash",
  "htmlentity",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "itertools 0.16.0",
  "la-arena",
  "log",
@@ -1378,9 +1378,9 @@ dependencies = [
 
 [[package]]
 name = "indexmap"
-version = "2.14.2"
+version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "arbitrary",
  "equivalent",
@@ -1977,7 +1977,7 @@ checksum = "8701b58ea97060d5e5b155d383a69952a60943f0e6dfe30b04c287beb0b27455"
 dependencies = [
  "fixedbitset",
  "hashbrown 0.15.5",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "serde",
  "serde_derive",
 ]
@@ -2247,7 +2247,7 @@ dependencies = [
  "crossbeam-utils",
  "hashbrown 0.17.2",
  "hashlink",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "intrusive-collections",
  "inventory",
  "parking_lot 0.13.0",
@@ -2400,7 +2400,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash 0.2.0",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "itoa",
  "memchr",
  "serde",
@@ -2439,7 +2439,7 @@ dependencies = [
  "chrono",
  "hex",
  "indexmap 1.9.3",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "jiff 0.2.46",
  "jiff 1.1.0",
  "schemars 0.9.0",
@@ -2468,7 +2468,7 @@ version = "0.9.34+deprecated"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a8b1a1a2ebf674015cc02edccce75287f1a0130d394307b36743c2f5d504b47"
 dependencies = [
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "itoa",
  "ryu",
  "serde",
@@ -2896,7 +2896,7 @@ version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "serde_core",
  "serde_spanned",
  "toml_datetime",
@@ -3149,7 +3149,7 @@ source = "git+https://github.com/rust-lang/rust-analyzer.git?rev=2026-04-13#7b6e
 dependencies = [
  "crossbeam-channel",
  "fst",
- "indexmap 2.14.2",
+ "indexmap 2.15.0",
  "nohash-hasher",
  "paths",
  "rustc-hash 2.1.4",
