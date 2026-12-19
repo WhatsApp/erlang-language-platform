@@ -1773,9 +1773,9 @@ dependencies = [
 
 [[package]]
 name = "noflate"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6b0599575371f62017cd59e763b931923f3fb62ec59fa9c80f0ffa328a6ff6e"
+checksum = "e324f9311c2f6cb4f3cbc6d052926a9d466780b60590209c78404aa089bd1837"
 
 [[package]]
 name = "nohash-hasher"
