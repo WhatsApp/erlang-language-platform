@@ -795,9 +795,7 @@ impl FunctionFormBody {
         let function_clause_id = fid.value(db);
         let form_list = db.file_form_list(function_clause_id.file_id);
         let function = &form_list[function_clause_id.value];
-        let function_ast = function
-            .form_id
-            .get(&function_clause_id.file_syntax(db.upcast()));
+        let function_ast = function.form_id.get_ast(db, function_clause_id.file_id);
         let body_origin = BodyOrigin::new(
             function_clause_id.file_id,
             FormIdx::FunctionClause(function_clause_id.value),
@@ -943,11 +941,16 @@ impl TypeBody {
             ),
         );
         ctx.set_macro_defs_from_preprocessor(type_alias_id.file_id, pp_ctx_env);
-        let source = type_alias_id.file_syntax(db.upcast());
         let (body, source_map) = match form_list[type_alias_id.value] {
-            TypeAlias::Regular { form_id, .. } => ctx.lower_type_alias(&form_id.get(&source)),
-            TypeAlias::Nominal { form_id, .. } => ctx.lower_nominal_type(&form_id.get(&source)),
-            TypeAlias::Opaque { form_id, .. } => ctx.lower_opaque_type_alias(&form_id.get(&source)),
+            TypeAlias::Regular { form_id, .. } => {
+                ctx.lower_type_alias(&form_id.get_ast(db, type_alias_id.file_id))
+            }
+            TypeAlias::Nominal { form_id, .. } => {
+                ctx.lower_nominal_type(&form_id.get_ast(db, type_alias_id.file_id))
+            }
+            TypeAlias::Opaque { form_id, .. } => {
+                ctx.lower_opaque_type_alias(&form_id.get_ast(db, type_alias_id.file_id))
+            }
         };
         (Arc::new(body), Arc::new(source_map))
     }
@@ -1020,9 +1023,8 @@ impl DefineBody {
     ) -> (Arc<DefineBody>, Arc<BodySourceMap>) {
         let define_id = fid.value(db);
         let form_list = db.file_form_list(define_id.file_id);
-        let source = define_id.file_syntax(db.upcast());
         let define = &form_list[define_id.value];
-        let define_ast = define.form_id.get(&source);
+        let define_ast = define.form_id.get_ast(db, define_id.file_id);
         let mut ctx = lower::Ctx::new(
             db,
             BodyOrigin::Define {
@@ -1054,13 +1056,12 @@ impl ConditionBody {
     ) -> Option<(Arc<ConditionBody>, Arc<BodySourceMap>)> {
         let cond_id = fid.value(db);
         let form_list = db.file_form_list(cond_id.file_id);
-        let source = cond_id.file_syntax(db.upcast());
         let condition = &form_list[cond_id.value];
 
         // Only If and Elif have condition expressions
         let expr = match condition {
-            PPCondition::If { form_id, .. } => form_id.get(&source).cond()?,
-            PPCondition::Elif { form_id, .. } => form_id.get(&source).cond()?,
+            PPCondition::If { form_id, .. } => form_id.get_ast(db, cond_id.file_id).cond()?,
+            PPCondition::Elif { form_id, .. } => form_id.get_ast(db, cond_id.file_id).cond()?,
             _ => return None, // No expression for Ifdef/Ifndef/Else/Endif
         };
 
@@ -1148,7 +1149,7 @@ impl SpecBody {
         let form_list = db.file_form_list(spec_id.file_id);
         let spec_ast = form_list[spec_id.value]
             .form_id
-            .get(&spec_id.file_syntax(db.upcast()));
+            .get_ast(db, spec_id.file_id);
 
         let mut ctx = lower::Ctx::new(
             db,
@@ -1174,7 +1175,7 @@ impl SpecBody {
         let form_list = db.file_form_list(callback_id.file_id);
         let callback_ast = form_list[callback_id.value]
             .form_id
-            .get(&callback_id.file_syntax(db.upcast()));
+            .get_ast(db, callback_id.file_id);
 
         let mut ctx = lower::Ctx::new(
             db,
@@ -1224,7 +1225,7 @@ impl RecordBody {
         let record_id = fid.value(db);
         let form_list = db.file_form_list(record_id.file_id);
         let record = &form_list[record_id.value];
-        let record_ast = record.form_id.get(&record_id.file_syntax(db.upcast()));
+        let record_ast = record.form_id.get_ast(db, record_id.file_id);
 
         let mut ctx = lower::Ctx::new(
             db,
@@ -1278,7 +1279,7 @@ impl AttributeBody {
         let form_list = db.file_form_list(attribute_id.file_id);
         let attribute_ast = form_list[attribute_id.value]
             .form_id
-            .get(&attribute_id.file_syntax(db.upcast()));
+            .get_ast(db, attribute_id.file_id);
 
         let mut ctx = lower::Ctx::new(
             db,
@@ -1310,7 +1311,7 @@ impl AttributeBody {
         let form_list = db.file_form_list(attribute_id.file_id);
         let attribute_ast = form_list[attribute_id.value]
             .form_id
-            .get(&attribute_id.file_syntax(db.upcast()));
+            .get_ast(db, attribute_id.file_id);
 
         let mut ctx = lower::Ctx::new(
             db,

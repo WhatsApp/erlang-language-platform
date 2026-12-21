@@ -20,15 +20,16 @@ use std::hash::Hasher;
 use std::marker::PhantomData;
 
 use elp_base_db::FileId;
+use elp_base_db::RootQueryDb;
 use elp_syntax::AstNode;
 use elp_syntax::SyntaxKind;
+use elp_syntax::SyntaxNode;
 use elp_syntax::SyntaxNodePtr;
 use elp_syntax::TextRange;
 use elp_syntax::ast;
 use fxhash::FxHashMap;
 
 use super::FormIdx;
-use crate::db::DefDatabase;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 struct RawId(u32);
@@ -88,14 +89,20 @@ impl<N: AstNode> FormId<N> {
             .expect("form at index should exist and cast successfully")
     }
 
-    pub fn get_ast(&self, db: &dyn DefDatabase, file_id: FileId) -> N {
-        let parsed = db.parse(file_id);
-        self.get(&parsed.tree())
+    pub fn get_ast(&self, db: &dyn RootQueryDb, file_id: FileId) -> N {
+        let pointers = db.file_form_pointers(file_id);
+        self.to_node(&pointers, &db.parse(file_id).syntax_node())
     }
 
-    pub fn range(&self, db: &dyn DefDatabase, file_id: FileId) -> TextRange {
-        let ast = self.get_ast(db, file_id);
-        ast.syntax().text_range()
+    pub(crate) fn to_node(&self, pointers: &[SyntaxNodePtr], root: &SyntaxNode) -> N {
+        let pointer = pointers
+            .get(self.index())
+            .expect("form at index should exist");
+        N::cast(pointer.to_node(root)).expect("form at index should cast successfully")
+    }
+
+    pub fn range(&self, db: &dyn RootQueryDb, file_id: FileId) -> TextRange {
+        db.file_form_pointers(file_id)[self.index()].range()
     }
 }
 

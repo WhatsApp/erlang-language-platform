@@ -484,8 +484,7 @@ impl DefMap {
                 },
                 FormIdx::CompileOption(idx) => {
                     let option = &form_list[idx];
-                    let source = db.parse(file_id);
-                    let ast_option = option.form_id.get(&source.tree());
+                    let ast_option = option.form_id.get_ast(db, file_id);
                     if let Some(options) = ast_option.options() {
                         // Blindly search for any atom with value `export_all`, or `parse_transform`.
                         options.syntax().descendants().for_each(|n| {

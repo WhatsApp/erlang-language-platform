@@ -22,6 +22,7 @@ use elp_project_model::buck::TargetFullName;
 use elp_syntax::AstNode;
 use elp_syntax::Parse;
 use elp_syntax::SmolStr;
+use elp_syntax::SyntaxNodePtr;
 use elp_syntax::TextRange;
 use elp_syntax::TextSize;
 use elp_syntax::ast::SourceFile;
@@ -478,6 +479,10 @@ pub trait RootQueryDb: SourceDatabase + salsa::Database {
     /// the `FileId` and forwards here; this is the cached path.
     fn parse_interned(&self, fid: InternedFileId) -> Parse<SourceFile>;
 
+    fn file_form_pointers(&self, file_id: FileId) -> Arc<Vec<SyntaxNodePtr>>;
+
+    fn file_form_pointers_interned(&self, fid: InternedFileId) -> Arc<Vec<SyntaxNodePtr>>;
+
     /// Returns the generation status of the file.
     /// - `Generated`: File has `generated` marker (no manual sections)
     /// - `PartiallyGenerated`: File has `partially-generated` marker
@@ -601,6 +606,14 @@ where
 
     fn parse_interned(&self, fid: InternedFileId) -> Parse<SourceFile> {
         parse_inner(self, fid)
+    }
+
+    fn file_form_pointers(&self, file_id: FileId) -> Arc<Vec<SyntaxNodePtr>> {
+        file_form_pointers_dispatch(self, file_id)
+    }
+
+    fn file_form_pointers_interned(&self, fid: InternedFileId) -> Arc<Vec<SyntaxNodePtr>> {
+        file_form_pointers_inner(self, fid)
     }
 
     fn generated_status(&self, file_id: FileId) -> GeneratedStatus {
@@ -985,6 +998,21 @@ fn parse_inner(db: &dyn RootQueryDb, fid: InternedFileId) -> Parse<SourceFile> {
     let file_id = fid.file_id(db);
     let text = db.file(file_id).text(db);
     SourceFile::parse_text(text)
+}
+
+fn file_form_pointers_dispatch(db: &dyn RootQueryDb, file_id: FileId) -> Arc<Vec<SyntaxNodePtr>> {
+    db.file_form_pointers_interned(InternedFileId::new(db, file_id))
+}
+
+#[salsa::tracked(returns(clone))]
+fn file_form_pointers_inner(db: &dyn RootQueryDb, fid: InternedFileId) -> Arc<Vec<SyntaxNodePtr>> {
+    Arc::new(
+        db.parse_interned(fid)
+            .tree()
+            .forms()
+            .map(|form| SyntaxNodePtr::new(form.syntax()))
+            .collect(),
+    )
 }
 
 fn generated_status_dispatch(db: &dyn RootQueryDb, file_id: FileId) -> GeneratedStatus {

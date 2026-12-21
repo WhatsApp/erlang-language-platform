@@ -3913,8 +3913,7 @@ impl<'a> Ctx<'a> {
     ) -> Option<R> {
         let form_list = self.written_db().file_form_list(def_idx.file_id);
         let define_form_id = form_list[def_idx.value].form_id;
-        let source = self.written_db().parse(def_idx.file_id);
-        let define = define_form_id.get(&source.tree());
+        let define = define_form_id.get_ast(self.written_db(), def_idx.file_id);
         let replacement = define.replacement()?;
 
         let var_map = if let Some(args) = args {

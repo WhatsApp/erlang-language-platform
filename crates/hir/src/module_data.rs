@@ -123,8 +123,7 @@ pub struct FunctionClauseDef {
 
 impl FunctionClauseDef {
     pub fn source(&self, db: &dyn RootQueryDb) -> ast::FunDecl {
-        let source_file = self.file.source(db);
-        self.function_clause.form_id.get(&source_file)
+        self.function_clause.form_id.get_ast(db, self.file.file_id)
     }
 
     pub fn range(&self, db: &dyn RootQueryDb) -> TextRange {
@@ -198,10 +197,11 @@ pub struct FunctionDef {
 
 impl FunctionDef {
     pub fn source(&self, db: &dyn RootQueryDb) -> Vec<ast::FunDecl> {
-        let source_file = self.file.source(db);
+        let pointers = db.file_form_pointers(self.file.file_id);
+        let root = db.parse(self.file.file_id).syntax_node();
         self.function_clauses
             .iter()
-            .map(|f| f.form_id.get(&source_file))
+            .map(|f| f.form_id.to_node(&pointers, &root))
             .collect()
     }
 
@@ -421,8 +421,7 @@ pub struct SpecDef {
 
 impl SpecDef {
     pub fn source(&self, db: &dyn RootQueryDb) -> ast::Spec {
-        let source_file = self.file.source(db);
-        self.spec.form_id.get(&source_file)
+        self.spec.form_id.get_ast(db, self.file.file_id)
     }
 
     pub fn range(&self, db: &dyn RootQueryDb) -> TextRange {
@@ -488,8 +487,7 @@ pub struct RecordDef {
 
 impl RecordDef {
     pub fn source(&self, db: &dyn RootQueryDb) -> ast::RecordDecl {
-        let source_file = self.file.source(db);
-        self.record.form_id.get(&source_file)
+        self.record.form_id.get_ast(db, self.file.file_id)
     }
 
     pub fn range(&self, db: &dyn RootQueryDb) -> TextRange {
@@ -580,14 +578,15 @@ pub enum TypeAliasSource {
 
 impl TypeAliasDef {
     pub fn source(&self, db: &dyn RootQueryDb) -> TypeAliasSource {
-        let source_file = self.file.source(db);
         match self.type_alias {
-            TypeAlias::Opaque { form_id, .. } => TypeAliasSource::Opaque(form_id.get(&source_file)),
+            TypeAlias::Opaque { form_id, .. } => {
+                TypeAliasSource::Opaque(form_id.get_ast(db, self.file.file_id))
+            }
             TypeAlias::Regular { form_id, .. } => {
-                TypeAliasSource::Regular(form_id.get(&source_file))
+                TypeAliasSource::Regular(form_id.get_ast(db, self.file.file_id))
             }
             TypeAlias::Nominal { form_id, .. } => {
-                TypeAliasSource::Nominal(form_id.get(&source_file))
+                TypeAliasSource::Nominal(form_id.get_ast(db, self.file.file_id))
             }
         }
     }
@@ -656,8 +655,7 @@ pub struct CallbackDef {
 
 impl CallbackDef {
     pub fn source(&self, db: &dyn RootQueryDb) -> ast::Callback {
-        let source_file = self.file.source(db);
-        self.callback.form_id.get(&source_file)
+        self.callback.form_id.get_ast(db, self.file.file_id)
     }
 }
 
@@ -669,8 +667,7 @@ pub struct DefineDef {
 
 impl DefineDef {
     pub fn source(&self, db: &dyn RootQueryDb) -> ast::PpDefine {
-        let source_file = self.file.source(db);
-        self.define.form_id.get(&source_file)
+        self.define.form_id.get_ast(db, self.file.file_id)
     }
 
     pub fn range(&self, db: &dyn RootQueryDb) -> TextRange {

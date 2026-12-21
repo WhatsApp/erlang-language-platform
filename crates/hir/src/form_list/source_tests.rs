@@ -421,3 +421,36 @@ f() -> bb.
         "the source-bearing body query actually executes"
     );
 }
+
+#[test]
+fn form_pointers_resolve_the_same_forms_as_a_scan() {
+    for text in [
+        "",
+        "-module(a).\n-define(X, 1).\nf() -> ?X.\ng() -> ok.\n",
+        "//- expect_parse_errors\n-module(a).\nf( -> .\ng() -> ok.\nh() -> ok.\n",
+        "% comment\n\nf() -> ok.\n% trailing\n",
+        "f() -> \"é🎉\".\ng() -> ok.\n",
+    ] {
+        let (db, file_id) = TestDB::with_single_file(text);
+        let source = db.parse(file_id).tree();
+        let scanned: Vec<_> = source.forms().collect();
+        assert_eq!(
+            scanned.len(),
+            db.file_form_pointers(file_id).len(),
+            "one pointer per scanned form in {text:?}"
+        );
+        for (index, form) in scanned.iter().enumerate() {
+            let id = super::FormId::<elp_syntax::ast::Form>::at_index(index);
+            assert_eq!(
+                form.syntax(),
+                id.get_ast(&db, file_id).syntax(),
+                "pointer {index} of {text:?} should resolve to the scanned form"
+            );
+            assert_eq!(
+                form.syntax().text_range(),
+                id.range(&db, file_id),
+                "pointer {index} of {text:?} should report the scanned form's range"
+            );
+        }
+    }
+}

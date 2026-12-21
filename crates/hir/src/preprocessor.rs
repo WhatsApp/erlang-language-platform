@@ -1142,8 +1142,7 @@ pub(crate) fn process_pp_condition(
             ProcessedCondition::default()
         }
         PPCondition::If { form_id, .. } => {
-            let source = db.parse(file_id).tree();
-            let pp_if = form_id.get(&source);
+            let pp_if = form_id.get_ast(db, file_id);
             let Some(expr_ast) = pp_if.cond() else {
                 // No condition expression, treat as invalid (push inactive frame)
                 state.enter_if(&ConditionExpr::Invalid);
@@ -1159,8 +1158,7 @@ pub(crate) fn process_pp_condition(
             }
         }
         PPCondition::Elif { form_id, .. } => {
-            let source = db.parse(file_id).tree();
-            let pp_elif = form_id.get(&source);
+            let pp_elif = form_id.get_ast(db, file_id);
             let Some(expr_ast) = pp_elif.cond() else {
                 state.enter_elif(&ConditionExpr::Invalid);
                 return ProcessedCondition::default();

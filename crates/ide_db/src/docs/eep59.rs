@@ -88,8 +88,6 @@ impl PendingDoc {
 
 pub(super) fn file_docs(db: &dyn DefDatabase, file_id: FileId) -> FileDoc {
     let form_list = db.file_form_list(file_id);
-    let source = db.parse(file_id).tree();
-
     let mut module_doc = None;
     let mut function_docs = FxHashMap::default();
     let mut type_docs = FxHashMap::default();
@@ -101,18 +99,18 @@ pub(super) fn file_docs(db: &dyn DefDatabase, file_id: FileId) -> FileDoc {
         }
         match form {
             FormIdx::ModuleDocAttribute(idx) => {
-                let attribute = form_list[idx].form_id.get(&source);
+                let attribute = form_list[idx].form_id.get_ast(db, file_id);
                 module_doc = match doc_value(&attribute) {
                     Some(DocValue::Text(text)) => Some(Doc::new(text.trim().to_string())),
                     Some(DocValue::Hidden) | None => None,
                 };
             }
             FormIdx::DocAttribute(idx) => {
-                let attribute = form_list[idx].form_id.get(&source);
+                let attribute = form_list[idx].form_id.get_ast(db, file_id);
                 pending.value = doc_value(&attribute);
             }
             FormIdx::DocMetadataAttribute(idx) => {
-                let attribute = form_list[idx].form_id.get(&source);
+                let attribute = form_list[idx].form_id.get_ast(db, file_id);
                 if let Some(equiv) = equiv_metadata(&attribute) {
                     pending.equiv = Some(equiv);
                 }
