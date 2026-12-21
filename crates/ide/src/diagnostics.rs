@@ -124,6 +124,7 @@ mod debugging_function;
 mod dependent_header;
 mod deprecated_function;
 mod discouraged_type;
+mod duplicate_ct_callback_clause;
 mod duplicate_include;
 mod duplicate_module;
 mod dynamic_calls;
@@ -2605,6 +2606,7 @@ const GENERIC_LINTERS: &[&dyn GenericDiagnostics] = &[
     &used_ignored_variable::LINTER,
     &manual_integer_range_check::LINTER,
     &unused_callback::LINTER,
+    &duplicate_ct_callback_clause::LINTER,
 ];
 
 /// Unified registry for all types of linters, initialized once and reused.

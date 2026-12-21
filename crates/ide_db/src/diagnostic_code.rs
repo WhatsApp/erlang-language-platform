@@ -250,6 +250,8 @@ pub enum DiagnosticCode {
     UnusedCallback,
     #[strum(props(code = "W0099"))]
     CannotInterpretCtCallback,
+    #[strum(props(code = "W0100"))]
+    DuplicateCtCallbackClause,
 
     // Wrapper for erlang service diagnostic codes
     ErlangService(String),
