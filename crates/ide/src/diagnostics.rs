@@ -3587,10 +3587,7 @@ pub(crate) fn compute_pp_condition_range(
                 .unwrap_or_else(|| form.syntax().text_range())
         }
         // For other conditions, return the whole directive range
-        _ => {
-            let form_id = condition.form_id();
-            form_id.get(&tree).syntax().text_range()
-        }
+        _ => condition.form_id().range(db, file_id),
     }
 }
 
@@ -3601,12 +3598,10 @@ fn include_directive_range(
     file_id: FileId,
     file_attribute_location: TextRange,
 ) -> Option<TextRange> {
-    let parsed = db.parse(file_id);
     let form_list = db.file_form_list(file_id);
 
     form_list.includes().find_map(|(_, include)| {
-        let form = include.form_id().get(&parsed.tree());
-        let form_range = form.syntax().text_range();
+        let form_range = include.form_id().range(db, file_id);
 
         // Check if this form starts after directive_location
         if form_range.start() >= file_attribute_location.start() {

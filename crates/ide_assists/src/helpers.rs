@@ -825,7 +825,7 @@ impl<'a> ExportBuilder<'a> {
         if self.export_form == ExportForm::Types {
             // Types are normally exported after function exports
             if let Some((_, export)) = form_list.exports().last() {
-                let export_range = export.form_id.get(&source).syntax().text_range();
+                let export_range = export.form_id.range(self.sema.db, self.file_id);
                 insert = export_range.end() + TextSize::from(1);
             }
         }
