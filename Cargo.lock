@@ -788,7 +788,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "paths",
  "regex",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "salsa",
  "serde",
  "serde_json",
@@ -2175,9 +2175,9 @@ checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
 name = "rustc-hash"
-version = "2.1.4"
+version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca420ddf5554e546a707e0ecb8bd311d505ee00b40982a7064b8bdc48aa59336"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustix"
@@ -2253,7 +2253,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "portable-atomic",
  "rayon",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "salsa-macro-rules",
  "salsa-macros",
  "smallvec",
@@ -3152,7 +3152,7 @@ dependencies = [
  "indexmap 2.15.0",
  "nohash-hasher",
  "paths",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "stdx",
  "tracing",
 ]
@@ -3166,7 +3166,7 @@ dependencies = [
  "notify",
  "paths",
  "rayon",
- "rustc-hash 2.1.4",
+ "rustc-hash 2.1.5",
  "stdx",
  "tracing",
  "vfs",
