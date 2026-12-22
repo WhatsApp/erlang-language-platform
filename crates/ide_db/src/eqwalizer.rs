@@ -621,6 +621,43 @@ mod tests {
     }
 
     #[test]
+    fn each_module_checked_in_a_batch_keeps_only_its_own_types() {
+        let (db, files, _) = RootDatabase::with_many_files(
+            r#"
+//- eqwalizer
+//- /play/src/first.erl app:play
+-module(first).
+-export([f/0]).
+-spec f() -> atom().
+f() -> X = ok, X.
+//- /play/src/second.erl app:play
+-module(second).
+-export([g/0]).
+-spec g() -> atom().
+g() -> Y = ok, Y.
+"#,
+        );
+        let &[first, second] = files.as_slice() else {
+            panic!("the fixture should have two files, got {files:?}");
+        };
+        let project = db
+            .file_app(first)
+            .expect("first should have an app")
+            .project(&db);
+
+        db.typecheck(project, vec![first, second]);
+
+        for module in ["first", "second"] {
+            let (diagnostics, _) = db.module_diagnostics(project, module.to_string());
+            let EqwalizerDiagnostics::Diagnostics { type_info, .. } = &*diagnostics else {
+                panic!("{module} should typecheck, got {diagnostics:?}");
+            };
+            let typed_modules: Vec<&str> = type_info.keys().map(String::as_str).collect();
+            assert_eq_expected!(vec![module], typed_modules, "types cached for {module}");
+        }
+    }
+
+    #[test]
     fn test_has_eqwalizer_module_marker() {
         let (db, file_id) = RootDatabase::with_single_file(
             r#"

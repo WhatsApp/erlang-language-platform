@@ -50,7 +50,7 @@ object ELPDiagnostics {
         Ipc.sendEqwalizingStart(module)
         val diagnostics = getDiagnostics(module, Options(isTestModule = isTest))
         Ipc.sendEqwalizingDone(module)
-        Ipc.finishEqwalization(Map(module -> diagnostics), Db.getLoadedModules().toList, TypeInfo.toIpc())
+        Ipc.finishEqwalization(Map(module -> diagnostics), Db.getLoadedModules().toList, TypeInfo.takeAll())
       }
       Ipc.sendDone(Map.empty, Map.empty)
     } catch {

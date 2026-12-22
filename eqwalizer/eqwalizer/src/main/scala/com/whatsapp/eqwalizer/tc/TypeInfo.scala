@@ -91,6 +91,12 @@ class TypeInfo(pipelineContext: PipelineContext) {
 object TypeInfo {
   private val info: mutable.Map[String, mutable.Map[Pos, Type]] = mutable.Map.empty
 
-  def toIpc(): Map[String, List[(Pos, Type)]] =
-    info.view.mapValues(_.toList).toMap
+  /** Returns the types recorded since the previous call, grouped by module,
+    * and clears them.
+    */
+  def takeAll(): Map[String, List[(Pos, Type)]] = {
+    val types = info.view.mapValues(_.toList).toMap
+    info.clear()
+    types
+  }
 }
