@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use elp_base_db::FileId;
+use elp_base_db::FileKind;
 use elp_base_db::FileRange;
 use elp_base_db::InternedFileId;
 use elp_base_db::ModuleName;
@@ -313,6 +314,10 @@ fn is_eqwalizer_enabled_inner(db: &dyn EqwalizerDatabase, fid: InternedFileId) -
 
     // Context for T171541590
     let _ = stdx::panic_context::enter(format!("\nis_eqwalizer_enabled: {file_id:?}"));
+    // Fixtures are in the module index, but are not analysed.
+    if db.file_kind(file_id) == FileKind::Fixture {
+        return false;
+    }
     let Some(app) = db.file_app(file_id) else {
         return false;
     };

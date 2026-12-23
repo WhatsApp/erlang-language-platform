@@ -812,7 +812,10 @@ fn do_diagnostics_all<L: LintAnalysis>(
         }
         // e.g. Common Test suite data, which the header enumeration below
         // would otherwise pick up.
-        if analysis.file_kind(file_id).ok() == Some(FileKind::OutsideProjectModel) {
+        if matches!(
+            analysis.file_kind(file_id).ok(),
+            Some(FileKind::OutsideProjectModel | FileKind::Fixture)
+        ) {
             return false;
         }
         if matches!(analysis.file_app_type(file_id), Ok(Some(app_type)) if app_type.is_dep()) {

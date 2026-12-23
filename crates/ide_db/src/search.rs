@@ -266,7 +266,7 @@ impl SymbolDefinition {
                 }
                 FileKind::Escript => SearchScope::single_file(self.file().file_id, None),
                 FileKind::Other => SearchScope::single_file(self.file().file_id, None),
-                FileKind::OutsideProjectModel => {
+                FileKind::OutsideProjectModel | FileKind::Fixture => {
                     SearchScope::single_file(self.file().file_id, None)
                 }
             }

@@ -531,7 +531,7 @@ fn do_parse_all_streaming(
             let duplicates = if !args.expand_captures {
                 None
             } else {
-                module_index.duplicates(name)
+                module_index.duplicated_modules(name)
             };
             std::iter::once(file_id)
                 .chain(

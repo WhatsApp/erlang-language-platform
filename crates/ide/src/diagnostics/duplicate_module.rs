@@ -59,7 +59,11 @@ impl GenericLinter for DuplicateModuleLinter {
 
         let project = ctx.sema.db.file_app(ctx.file_id)?.project(ctx.sema.db);
         let module_index = ctx.sema.db.module_index(project);
-        if let Some(dups) = module_index.duplicates(&module_name) {
+        // A name that a fixture shares has all its files in `duplicated_fixtures`.
+        let dups = module_index
+            .duplicated_fixtures(&module_name)
+            .or_else(|| module_index.duplicated_modules(&module_name));
+        if let Some(dups) = dups {
             let mut related_info = dups
                 .iter()
                 .filter_map(|&dup_file_id| {
@@ -166,6 +170,21 @@ mod test {
              %%      ^^^^^^^^^ warning: W0045: A module with this name exists elsewhere
              %%              | Related info: 0:8-17 Duplicate module is defined here
              %%              | 💡 <suppression>
+            "#,
+        )
+    }
+
+    #[test]
+    fn fixture_sharing_a_name_with_a_project_module() {
+        check_diagnostics(
+            r#"
+             //- /a/src/helper.erl app:a buck_target:cell//a:a
+             -module(helper).
+             %%      ^^^^^^ warning: W0045: A module with this name exists elsewhere
+             %%           | Related info: 1:8-14 Duplicate module is defined here
+             %%           | 💡 <suppression>
+             //- /a/test/a_SUITE_data/helper.erl app:a_data buck_target:cell//a:a_data
+             -module(helper).
             "#,
         )
     }

@@ -304,7 +304,7 @@ impl Semantic<'_> {
         let project = self.db.file_app(file_id)?.project(self.db);
         let module_index = self.db.module_index(project);
         let module_name = module_index.module_for_file(file_id)?;
-        module_index.duplicates(module_name)
+        module_index.duplicated_modules(module_name)
     }
 
     pub fn resolve_module_name(&self, file_id: FileId, name: &str) -> Option<Module> {

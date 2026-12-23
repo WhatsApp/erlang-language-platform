@@ -31,6 +31,7 @@ use elp_ide::Analysis;
 use elp_ide::elp_ide_db::EqwalizerDatabase;
 use elp_ide::elp_ide_db::EqwalizerDiagnostics;
 use elp_ide::elp_ide_db::elp_base_db::FileId;
+use elp_ide::elp_ide_db::elp_base_db::FileKind;
 use elp_ide::elp_ide_db::elp_base_db::RootQueryDb;
 use elp_project_model::AppName;
 use elp_project_model::AppType;
@@ -194,6 +195,7 @@ fn candidates(analysis: &Analysis, loaded: &LoadResult, args: &Onboard) -> Resul
             continue;
         };
         let is_candidate = analysis.file_app_type(file_id)? == Some(AppType::Project)
+            && analysis.file_kind(file_id)? != FileKind::Fixture
             && !otp_file_to_ignore(analysis, file_id)
             && !analysis.is_eqwalizer_enabled(file_id)?
             && !analysis.with_db(|db| db.has_eqwalizer_ignore_marker(file_id))?

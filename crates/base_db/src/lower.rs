@@ -584,6 +584,11 @@ pub(crate) mod tests {
                 .unwrap_or_else(|| panic!("{path} should be interned"))
         }
 
+        /// The id of `path`, interning it if no app lists it.
+        pub(crate) fn intern(&self, path: &str) -> FileId {
+            self.file_map.intern(&self.db, fixture_vfs_path(path))
+        }
+
         fn listing_apps(&self, path: &str) -> Vec<App> {
             let db = &self.db;
             let file = db.file(self.file_id(path));

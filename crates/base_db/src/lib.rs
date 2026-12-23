@@ -134,6 +134,10 @@ pub enum FileKind {
     Escript,
     Other,
     OutsideProjectModel,
+    /// A Common Test suite data file that an app lists among its sources, such
+    /// as a module of a test helper app built from the data directory. Its
+    /// module is indexed, so calls to it resolve, but the file is not analysed.
+    Fixture,
 }
 
 /// Status indicating whether a file is generated, partially-generated, or regular.
@@ -777,13 +781,19 @@ fn module_index_query(db: &dyn RootQueryDb, project: Project) -> Arc<ModuleIndex
     for &source_root_id in project.source_roots(db).iter() {
         let source_root = db.source_root(source_root_id).source_root(db);
         for file_id in source_root.iter() {
-            if db.file_kind(file_id).is_module()
+            let kind = db.file_kind(file_id);
+            if (kind.is_module() || kind == FileKind::Fixture)
                 && let Some(app) = db.file_app(file_id)
                 && let Some(path) = source_root.path_for_file(&file_id)
                 && app.file_source(db, path).is_some()
                 && let Some((name, Some("erl"))) = path.name_and_extension()
             {
-                builder.insert(file_id, ModuleName::new(name));
+                let name = ModuleName::new(name);
+                if kind == FileKind::Fixture {
+                    builder.insert_fixture(file_id, name);
+                } else {
+                    builder.insert(file_id, name);
+                }
             }
         }
     }
@@ -1199,9 +1209,11 @@ pub fn file_source(db: &dyn RootQueryDb, file_id: FileId) -> Option<FileSource> 
         .file_source(db, db.file(file_id).path(db))
 }
 
+static SUITE_DATA: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^.*_SUITE_data/.+$").expect("regex should be valid"));
+
 static IGNORED_SOURCES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let regexes: Vec<Vec<Regex>> = vec![
-        vec![Regex::new(r"^.*_SUITE_data/.+$").expect("regex should be valid")],
         //ignore sources goes here
         // @fb-only: meta_only::ignored_sources_regexes(),
     ];
@@ -1218,19 +1230,21 @@ fn file_kind_inner(db: &dyn RootQueryDb, fid: InternedFileId) -> FileKind {
     // Context for T171541590
     let _ = stdx::panic_context::enter(format!("\nfile_kind: {file_id:?}"));
     let path = db.file(file_id).path(db);
-    let ignored_path = path
-        .as_path()
-        .map(|path| {
-            let path = path
-                .as_os_str()
-                .to_str()
-                .expect("path should be valid UTF-8");
-            IGNORED_SOURCES.iter().any(|r| r.is_match(path))
-        })
-        .unwrap_or(false);
+    let path_str = path.as_path().map(|path| {
+        path.as_os_str()
+            .to_str()
+            .expect("path should be valid UTF-8")
+    });
+    let matches = |regex: &Regex| path_str.is_some_and(|path| regex.is_match(path));
     // Context for T171541590
     let _ = stdx::panic_context::enter(format!("\nfile_kind: {file_id:?}"));
-    if ignored_path {
+    if matches(&SUITE_DATA) {
+        if ownership::is_listed_by_an_app(db, file_id) {
+            FileKind::Fixture
+        } else {
+            FileKind::OutsideProjectModel
+        }
+    } else if IGNORED_SOURCES.iter().any(matches) {
         // not part of the known project model, and on list of ignored
         // sources, do not process
         FileKind::OutsideProjectModel
