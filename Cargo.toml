@@ -108,7 +108,7 @@ strum = { version = "0.28.0", features = ["derive"] }
 tempfile = "3.27.0"
 test-case = "3.4.1"
 text-size = "1.1.1"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 threadpool = "1.8.1"
 tikv-jemallocator = "0.8.0"
 time = { version = "0.3.55", features = ["formatting"] }
