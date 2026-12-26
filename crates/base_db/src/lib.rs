@@ -429,7 +429,7 @@ pub trait RootQueryDb: SourceDatabase + salsa::Database {
     /// The apps of `project` that list the file, the primary owner first. A
     /// query about one file depends on this rather than on the project's whole
     /// index, so it runs again only when that file's owners change.
-    fn file_apps(&self, project: Project, file_id: FileId) -> SmallVec<[App; 1]>;
+    fn file_apps(&self, project: Project, file_id: FileId) -> SmallVec<App, 1>;
 
     /// The primary owner of the file: in the first project whose apps list
     /// it, else the app of its source root.
@@ -558,7 +558,7 @@ impl<DB> RootQueryDb for DB
 where
     DB: SourceDatabase + salsa::Database,
 {
-    fn file_apps(&self, project: Project, file_id: FileId) -> SmallVec<[App; 1]> {
+    fn file_apps(&self, project: Project, file_id: FileId) -> SmallVec<App, 1> {
         ownership::file_apps(self, project, file_id)
     }
 

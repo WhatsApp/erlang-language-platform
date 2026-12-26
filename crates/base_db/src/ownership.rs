@@ -29,8 +29,8 @@ use crate::Workspace;
 fn project_ownership(
     db: &dyn RootQueryDb,
     project: Project,
-) -> Arc<FxHashMap<File, SmallVec<[App; 1]>>> {
-    let mut owners: FxHashMap<File, SmallVec<[App; 1]>> = FxHashMap::default();
+) -> Arc<FxHashMap<File, SmallVec<App, 1>>> {
+    let mut owners: FxHashMap<File, SmallVec<App, 1>> = FxHashMap::default();
     for &app in project.apps(db).iter() {
         for &file in app.files(db).iter() {
             owners.entry(file).or_default().push(app);
@@ -64,7 +64,7 @@ pub(crate) fn file_apps(
     db: &dyn RootQueryDb,
     project: Project,
     file_id: FileId,
-) -> SmallVec<[App; 1]> {
+) -> SmallVec<App, 1> {
     project_ownership(db, project)
         .get(&db.file(file_id))
         .cloned()
