@@ -526,8 +526,8 @@ fn closing_delimiter(open: char) -> char {
 /// according to the sigil
 ///  No sigil     : Quoted (unescaped) (not tq strings
 ///  `~s"` : Quoted (unescaped)
-///  `~B"` : Verbatim, but unescape '"' and NL for SQ
-///  `~S"` : Verbatim for tq, unescape '"' and NL for sq
+///  `~B"` : Verbatim
+///  `~S"` : Verbatim
 ///  `~"`  : Verbatim for tq, Quoted for single quote
 ///  `~b"` : Verbatim vor tq, Quoted (unescaped) for sq
 fn trim_quotes_and_sigils(s: &str) -> String {
@@ -569,13 +569,6 @@ fn trim_quotes_and_sigils(s: &str) -> String {
             }
             if is_tq {
                 trim_indent_tq(captures[3].trim_end_matches("\""))
-            } else if captures[1] == *"B" || captures[1] == *"S" {
-                // Verbatim non-tq string. Only escape processed
-                // is for `\"`, to avoid clash with final terminator.
-                captures[3]
-                    .trim_end_matches("\"")
-                    .to_string()
-                    .replace("\\\"", "\"")
             } else {
                 captures[3].trim_end_matches("\"").to_string()
             }
@@ -1213,8 +1206,10 @@ mod tests {
         expect![[r#"ab"c""#]].assert_eq(&trim_quotes_and_sigils(r#"~b"ab\"c\"\d""#));
 
         // Verbatim
-        expect![[r#"ab"c"\d"#]].assert_eq(&trim_quotes_and_sigils(r#"~S"ab\"c\"\d""#));
-        expect![[r#"ab"c"\d"#]].assert_eq(&trim_quotes_and_sigils(r#"~B"ab\"c\"\d""#));
+        expect![[r#"ab"c"\d"#]].assert_eq(&trim_quotes_and_sigils(r#"~S'ab"c"\d'"#));
+        expect![[r#"ab"c"\d"#]].assert_eq(&trim_quotes_and_sigils(r#"~B'ab"c"\d'"#));
+        expect![[r#"C:\Temp\"#]].assert_eq(&trim_quotes_and_sigils(r#"~S"C:\Temp\""#));
+        expect![[r#"C:\Temp\"#]].assert_eq(&trim_quotes_and_sigils(r#"~B"C:\Temp\""#));
 
         // Triple quoted strings -------------------
         // Quoted

@@ -212,7 +212,7 @@ fn literal_len(text: &str) -> usize {
         Some(b'"' | b'\'') => quoted_len(text, true),
         Some(b'~') => {
             // Sigil strings: `~b` and `~s` (or no prefix) process escapes,
-            // the verbatim `~B` and `~S` only escape their closing delimiter.
+            // the verbatim `~B` and `~S` do not.
             let (prefix, escapes) = match text.as_bytes().get(1) {
                 Some(b'b' | b's') => (2, true),
                 Some(b'B' | b'S') => (2, false),
@@ -227,8 +227,8 @@ fn literal_len(text: &str) -> usize {
 /// The length of the string `text` starts with: a triple-quoted string, or
 /// the text from an opening delimiter to its closing one. Zero when `text`
 /// does not start with a delimiter. With `escapes`, a `\` starts an escape
-/// sequence (see [`escape_len`]); without, like the tree-sitter grammar's
-/// verbatim sigil strings, it only escapes the closing delimiter.
+/// sequence (see [`escape_len`]); without, as in verbatim sigil strings, it
+/// is an ordinary character.
 fn quoted_len(text: &str, escapes: bool) -> usize {
     if let Some(len) = triple_quoted_len(text) {
         return len;
@@ -246,15 +246,8 @@ fn quoted_len(text: &str, escapes: bool) -> usize {
     };
     let mut i = open.len_utf8();
     while let Some(c) = text[i..].chars().next() {
-        if c == '\\' {
-            let escaped = &text[i + 1..];
-            i += 1 + if escapes {
-                escape_len(escaped)
-            } else if escaped.starts_with(close) {
-                close.len_utf8()
-            } else {
-                0
-            };
+        if escapes && c == '\\' {
+            i += 1 + escape_len(&text[i + 1..]);
             continue;
         }
         i += c.len_utf8();
@@ -789,17 +782,17 @@ f(A) ->
     #[test]
     fn pre_process_pattern_skips_comments_and_sigil_strings() {
         let actual = Erlang
-            .pre_process_pattern(r#"f(~s[$A \] $B], ~S"$C\"", ~"$D", ~b<$E>, $%, $F) % it's $G"#);
-        expect![[r#"f(~s[$A \] $B], ~S"$C\"", ~"$D", ~b<$E>, $%, ÞF) % it's $G"#]]
+            .pre_process_pattern(r#"f(~s[$A \] $B], ~S"$C\", ~"$D", ~b<$E>, $%, $F) % it's $G"#);
+        expect![[r#"f(~s[$A \] $B], ~S"$C\", ~"$D", ~b<$E>, $%, ÞF) % it's $G"#]]
             .assert_eq(&actual);
     }
 
-    /// A verbatim sigil string does not process escapes, but an escaped
-    /// closing delimiter stays inside it.
+    /// A verbatim sigil string does not process escapes: it ends at the first
+    /// closing delimiter, even after a `\`.
     #[test]
-    fn pre_process_pattern_verbatim_sigil_escaped_delimiter() {
-        let actual = Erlang.pre_process_pattern(r#"f(~S"a\" $A", ~B(\n $B\)), ~S[\\]$C], $D)"#);
-        expect![[r#"f(~S"a\" $A", ~B(\n $B\)), ~S[\\]$C], ÞD)"#]].assert_eq(&actual);
+    fn pre_process_pattern_verbatim_sigil_ending_with_backslash() {
+        let actual = Erlang.pre_process_pattern(r#"f(~S"$A\", $B, ~B(\n $C\), $D, ~S[$E\\], $F)"#);
+        expect![[r#"f(~S"$A\", ÞB, ~B(\n $C\), ÞD, ~S[$E\\], ÞF)"#]].assert_eq(&actual);
     }
 
     /// Multi-character escapes (`\^X`, `\x{...}`) stay inside their string or
@@ -829,15 +822,15 @@ g(X) -> f(~s{cost \x{24} $A}, X), f(~s{cost \x{24} $B}, X).
     }
 
     #[test]
-    fn dollar_in_verbatim_sigil_string_with_escaped_delimiter() {
+    fn dollar_in_verbatim_sigil_string_ending_with_backslash() {
         check(
-            r#"f(~S"a\" $A", $B)"#,
+            r#"f(~S"$A\", $B)"#,
             r#"
 -module(m).
-g(X) -> f(~S"a\" $A", X), f(~S"a\" $B", X).
+g(X) -> f(~S[$A\], X), f(~S"$A\", X).
 "#,
             expect![[r#"
-                f(~S"a\" $A", X)
+                f(~S"$A\", X)
                   B = X
             "#]],
         );
