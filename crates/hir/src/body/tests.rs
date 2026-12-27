@@ -5586,7 +5586,7 @@ fn verbatim_binary_with_sigil() {
     // Note: \~ gets replaced by ~ in the fixture parsing
     check(
         r#"
-        f() -> \~B"ab\"c\"\d".
+        f() -> \~B'ab"c"\d'.
         "#,
         my_expect![[VERBATIM_BINARY_EXPECT]],
     );
@@ -5809,7 +5809,7 @@ fn verbatim_string_with_sigil() {
     // Note: \~ gets replaced by ~ in the fixture parsing
     check(
         r#"
-        f() -> \~S"ab\"c\"\d".
+        f() -> \~S'ab"c"\d'.
         "#,
         my_expect![[VERBATIM_STRING_EXPECT]],
     );
@@ -5858,7 +5858,7 @@ fn verbatim_binary_sigil_in_pat() {
     // Note: \~ gets replaced by ~ in the fixture parsing
     check(
         r#"
-        f(\~B"ab\"c\"\d") -> ok.
+        f(\~B'ab"c"\d') -> ok.
         "#,
         expect![[r#"
             f(<<
@@ -5877,7 +5877,7 @@ fn verbatim_binary_sigil_in_type() {
     check(
         r#"
         //- expect_parse_errors
-        -type foo() :: \~B"ab\"c\"\d").
+        -type foo() :: \~B'ab"c"\d').
         -type bar() :: "hello").
         "#,
         expect![[r#"
@@ -5895,7 +5895,7 @@ fn verbatim_binary_sigil_in_term() {
     // Note: \~ gets replaced by ~ in the fixture parsing
     check(
         r#"
-        -wild(\~B"ab\"c\"\d").
+        -wild(\~B'ab"c"\d').
         "#,
         expect![[r#"
             -wild(<<"ab\"c\"\\d"/utf8>>).
