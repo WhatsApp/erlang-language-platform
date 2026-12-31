@@ -479,6 +479,9 @@ impl MatchSsr {
     /// lints, so a config that sets none of these changes nothing.
     fn should_run(&self, config: &DiagnosticsConfig, sema: &Semantic, file_id: FileId) -> bool {
         let code = self.code();
+        if config.disabled.contains(&code) || !config.matches_diagnostic_filter(&code) {
+            return false;
+        }
         let lint_config = config.lint_config.as_ref();
 
         let is_enabled = lint_config
@@ -2038,6 +2041,42 @@ t() -> ok.
             }
             other => panic!("expected LintMatchSsr, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn match_ssr_skips_disabled_and_filtered_out_lints() {
+        let (db, file_id) = RootDatabase::with_single_file("t() -> ok.");
+        let sema = Semantic::new(&db);
+        let mut lint = MatchSsr::from_pattern("ssr: ok.");
+        lint.name = Some("my_ssr".to_string());
+        let code = DiagnosticCode::AdHoc("my_ssr".to_string());
+
+        let disabled_config = DiagnosticsConfig {
+            disabled: fxhash::FxHashSet::from_iter([code.clone()]),
+            ..DiagnosticsConfig::default()
+        };
+        assert!(
+            !lint.should_run(&disabled_config, &sema, file_id),
+            "disabled ad-hoc SSR lint should be skipped"
+        );
+
+        let filtered_config = DiagnosticsConfig {
+            diagnostic_filter: fxhash::FxHashSet::from_iter([DiagnosticCode::TrivialMatch]),
+            ..DiagnosticsConfig::default()
+        };
+        assert!(
+            !lint.should_run(&filtered_config, &sema, file_id),
+            "filtered-out ad-hoc SSR lint should be skipped"
+        );
+
+        let matching_config = DiagnosticsConfig {
+            diagnostic_filter: fxhash::FxHashSet::from_iter([code]),
+            ..DiagnosticsConfig::default()
+        };
+        assert!(
+            lint.should_run(&matching_config, &sema, file_id),
+            "matching ad-hoc SSR lint should run"
+        );
     }
 
     #[test]

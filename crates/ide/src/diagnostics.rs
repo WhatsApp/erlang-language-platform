@@ -904,7 +904,7 @@ fn should_run(
     is_test: bool,
     is_header: bool,
 ) -> bool {
-    if !config.matches_diagnostic_filter(&linter.id()) {
+    if config.disabled.contains(&linter.id()) || !config.matches_diagnostic_filter(&linter.id()) {
         return false;
     }
     let runs_on_save_only = if let Some(lint_config) = config.lint_config.as_ref() {
@@ -6143,6 +6143,28 @@ foo() -> ?UNDEFINED_MACRO.
                 "File with both markers should be detected as Generated"
             );
         }
+    }
+
+    #[test]
+    fn should_run_skips_disabled_linter() {
+        let config = DiagnosticsConfig {
+            experimental: true,
+            disabled: FxHashSet::from_iter([DiagnosticCode::TrivialMatch]),
+            ..DiagnosticsConfig::default()
+        };
+        assert!(
+            !should_run(
+                &trivial_match::LINTER,
+                &config,
+                &DiagnosticsTrigger::Cli,
+                &None,
+                &None,
+                false,
+                false,
+                false,
+            ),
+            "disabled linter should be skipped before running"
+        );
     }
 
     #[test]
