@@ -1,0 +1,16 @@
+stdout | module specified: app_a
+stdout |   app_a: 3
+stdout |       13:5-13:20::[WeakWarning] [ad-hoc:ast-grep-match] ast-grep pattern matched: app_a:baz($A, $B)
+stdout |       16:13-16:18::[Information] [ad-hoc:tuple-in-function] {A, B} is built in baz
+stdout |       20:13-20:18::[Information] [ad-hoc:tuple-in-function] {A, B} is built in bat
+stdout | @@ -10,7 +10,7 @@
+stdout |      no.
+stdout |  
+stdout |  bar() ->
+stdout | -    app_a:baz(b, a),
+stdout | +    app_a:baz(a, b),
+stdout |      app_b:application_env_error().
+stdout |  
+stdout |  baz(A,B) -> {A,B}.
+stdout |
+stdout | Matches found in 1 modules

@@ -10,9 +10,11 @@
 
 use elp_base_db::SourceDatabase;
 use elp_base_db::assert_eq_expected;
+use elp_base_db::fixture::WithFixture;
 use salsa::Setter;
 
 use super::super::super::demand_tests::observed_fixture;
+use super::super::tests::last_form;
 use super::super::tests::setup;
 use super::*;
 
@@ -263,6 +265,50 @@ f() -> ?DUP(a)."#,
         projection
             .range(first, SourceRangePurpose::Substitutable)
             .unwrap()
+    );
+}
+
+#[test]
+fn boundary_index_reuses_the_boundary_for_repeated_argument_occurrences() {
+    let (db, _, form) = setup(
+        r#"-define(DUP(X), X + X).
+f() -> {?DUP(a), ?DUP(b), plain}."#,
+    );
+    let parsed = parsed(&db, &form);
+    let index = parsed.boundary_index();
+    let first_a = virtual_range(&parsed, "a", 0);
+    let second_a = virtual_range(&parsed, "a", 1);
+    let first_b = virtual_range(&parsed, "b", 0);
+    let second_b = virtual_range(&parsed, "b", 1);
+    let argument_a = index.immediate_boundary(first_a).unwrap();
+    let argument_b = index.immediate_boundary(first_b).unwrap();
+
+    assert_eq_expected!(MacroBoundaryKind::Argument(0), argument_a.kind());
+    assert_eq_expected!(MacroBoundaryKind::Argument(0), argument_b.kind());
+    assert!(std::ptr::eq(
+        argument_a,
+        index.immediate_boundary(second_a).unwrap()
+    ));
+    assert!(!std::ptr::eq(argument_a, argument_b));
+    assert_eq_expected!(
+        vec![first_a, second_a],
+        index.occurrence_ranges(argument_a).unwrap()
+    );
+    assert_eq_expected!(
+        vec![first_b, second_b],
+        index.occurrence_ranges(argument_b).unwrap()
+    );
+    let plus = virtual_range(&parsed, "+", 0);
+    let call = index.immediate_boundary(plus).unwrap();
+    assert_eq_expected!(MacroBoundaryKind::Call, call.kind());
+    assert_eq!(
+        argument_a.expansion, call.expansion,
+        "the call and its argument share an expansion"
+    );
+    assert!(
+        index
+            .immediate_boundary(virtual_range(&parsed, "plain", 0))
+            .is_none()
     );
 }
 
@@ -595,6 +641,95 @@ f() -> ?OUTER(ok)."#,
 }
 
 #[test]
+fn configured_values_retain_every_forwarded_argument_without_edit_authority() {
+    let (db, file) = Database::with_single_file(
+        r#"//- /app/src/main.erl macros:[{VALUE,configured}]
+-define(ID(X), X).
+-define(MID(Y), ?ID(Y)).
+-define(OUTER(Z), ?MID(Z)).
+f() -> ?OUTER(?VALUE)."#,
+    );
+    let form = last_form(&db, file);
+    let parsed = form.parsed_expanded_form(&db).unwrap();
+    let value = virtual_range(&parsed, "configured", 0);
+    let boundaries = parsed.boundaries();
+    for name in ["OUTER", "MID", "ID"] {
+        let argument = boundary(&boundaries, name, MacroBoundaryKind::Argument(0));
+        assert!(
+            argument
+                .virtual_ranges()
+                .iter()
+                .any(|range| range.contains_range(value))
+        );
+    }
+    assert_eq_expected!(
+        None,
+        parsed
+            .projection()
+            .range(value, SourceRangePurpose::Substitutable)
+            .unwrap()
+    );
+}
+
+#[test]
+fn builtin_line_retains_every_forwarded_argument_without_edit_authority() {
+    let (db, _, form) = setup(
+        r#"-define(ID(X), X).
+-define(MID(Y), ?ID(Y)).
+-define(OUTER(Z), ?MID(Z)).
+f() -> ?OUTER(?LINE)."#,
+    );
+    let parsed = form.parsed_expanded_form(&db).unwrap();
+    let value = virtual_range(&parsed, "0", 0);
+    let boundaries = parsed.boundaries();
+    for name in ["OUTER", "MID", "ID"] {
+        let argument = boundary(&boundaries, name, MacroBoundaryKind::Argument(0));
+        assert!(
+            argument
+                .virtual_ranges()
+                .iter()
+                .any(|range| range.contains_range(value))
+        );
+    }
+    assert_eq_expected!(
+        None,
+        parsed
+            .projection()
+            .range(value, SourceRangePurpose::Substitutable)
+            .unwrap()
+    );
+}
+
+#[test]
+fn function_builtin_retains_every_forwarded_argument_without_edit_authority() {
+    let (db, _, form) = setup(
+        r#"-define(ID(X), X).
+-define(MID(Y), ?ID(Y)).
+-define(OUTER(Z), ?MID(Z)).
+f() -> ?OUTER(?FUNCTION_ARITY)."#,
+    );
+    let parsed = form.parsed_expanded_form(&db).unwrap();
+    let value = virtual_range(&parsed, "0", 0);
+    let boundaries = parsed.boundaries();
+    for name in ["OUTER", "MID", "ID"] {
+        let argument = boundary(&boundaries, name, MacroBoundaryKind::Argument(0));
+        assert!(
+            argument
+                .virtual_ranges()
+                .iter()
+                .any(|range| range.contains_range(value))
+        );
+    }
+    assert_eq_expected!(
+        None,
+        parsed
+            .projection()
+            .range(value, SourceRangePurpose::Substitutable)
+            .unwrap()
+    );
+}
+
+#[test]
 fn mixed_and_partial_ranges_are_not_exact() {
     let (db, _, form) = setup(
         r#"-define(TWO, 2).
@@ -732,6 +867,19 @@ fn direct_forms_parse_without_boundaries() {
         .unwrap()
         .unwrap();
     assert_eq_expected!("ok", source_text(&db, substitutable));
+}
+
+#[test]
+fn expanded_dynamic_pattern_marker_is_not_stringification() {
+    let (db, _, form) = setup("-define(DYN, :?).\nf(_ = ?DYN) -> ok.");
+    let parsed = parsed(&db, &form);
+    assert!(
+        parsed
+            .syntax()
+            .descendants()
+            .any(|node| node.kind() == SyntaxKind::DYN_PATTERN_MARKER)
+    );
+    assert_eq_expected!(1, parsed.function_clauses().unwrap().count());
 }
 
 #[test]

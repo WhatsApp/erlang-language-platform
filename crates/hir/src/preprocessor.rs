@@ -17,11 +17,14 @@ use std::sync::Arc;
 use elp_base_db::App;
 use elp_base_db::FileId;
 use elp_base_db::salsa;
+use elp_syntax::AstNode;
 use elp_syntax::ast;
+use elp_syntax::unescape;
 use fxhash::FxHashMap;
 use fxhash::FxHashSet;
 
 use crate::DefineId;
+use crate::FormId;
 use crate::FormIdx;
 use crate::InFile;
 use crate::IncludeAttributeId;
@@ -38,6 +41,8 @@ use crate::form_list::PPCondition;
 use crate::form_list::PPConditionResult;
 #[cfg(test)]
 use crate::known;
+use crate::macro_exp::BuiltInMacro;
+use crate::name::AsName;
 
 // ============================================================================
 // Macro environment for preprocessing
@@ -58,7 +63,15 @@ pub struct MacroEnvironment {
     /// originating app's dependency graph instead of the current file's.
     pub orig_app: Option<App>,
     expanded_forms: bool,
+    // Remaining include capacity depends on depth even when macro bindings match.
+    include_depth: u8,
+    predefined_macros: BTreeSet<MacroName>,
+    undefined_predefined: BTreeSet<MacroName>,
     inherited_definitions: BTreeMap<MacroName, InFile<DefineId>>,
+    inherited_external_bindings: Option<BTreeSet<MacroName>>,
+    inherited_overrides: PredefinedOverrides,
+    inherited_module_declared: bool,
+    expanded_value_source: Option<FileId>,
 }
 
 impl MacroEnvironment {
@@ -70,6 +83,45 @@ impl MacroEnvironment {
     /// Request complete include bindings and report an incomplete preprocessing context.
     pub fn for_expanded_forms(mut self) -> Self {
         self.expanded_forms = true;
+        self
+    }
+
+    /// Seed the module macro values before processing any directives.
+    pub fn with_initial_module_macros(
+        mut self,
+        module: Option<Name>,
+        module_string: Option<Name>,
+    ) -> Self {
+        self.inherited_overrides.module = module;
+        self.inherited_overrides.module_string = module_string;
+        self
+    }
+
+    /// Identify the file whose app and runtime supplied the initial values.
+    /// Included files keep this source but inherit a different binding set.
+    pub fn with_expanded_value_source(mut self, file_id: FileId) -> Self {
+        self.expanded_value_source = Some(file_id);
+        self
+    }
+
+    pub fn expanded_value_source(&self) -> Option<FileId> {
+        self.expanded_value_source
+    }
+
+    pub fn with_predefined_macros(mut self, macros: impl IntoIterator<Item = MacroName>) -> Self {
+        self.predefined_macros.extend(macros);
+        self.externally_defined
+            .extend(self.predefined_macros.iter().copied());
+        self
+    }
+
+    pub fn with_undefined_predefined_macros(
+        mut self,
+        macros: impl IntoIterator<Item = MacroName>,
+    ) -> Self {
+        self.undefined_predefined.extend(macros);
+        self.predefined_macros
+            .extend(self.undefined_predefined.iter().copied());
         self
     }
 
@@ -109,9 +161,13 @@ pub type ConditionDiagnosticsMap = FxHashMap<PPConditionId, Vec<ConditionDiagnos
 pub struct PreprocessorState {
     condition_stack: Vec<ConditionFrame>,
     defined_macros: BTreeSet<MacroName>,
+    external_bindings: BTreeSet<MacroName>,
     define_attr_macros: FxHashMap<MacroName, InFile<DefineId>>,
     is_active: bool,
     module_name: Option<Name>,
+    expanded_forms: bool,
+    overrides: PredefinedOverrides,
+    module_declared: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +181,9 @@ struct ConditionFrame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreprocessorSnapshot {
     pub defined: Arc<BTreeSet<MacroName>>,
+    external_bindings: BTreeSet<MacroName>,
+    overrides: PredefinedOverrides,
+    module_declared: bool,
     pub define_attr_macros: Arc<FxHashMap<MacroName, InFile<DefineId>>>,
     pub is_active: bool,
     pub is_unknown: bool,
@@ -144,13 +203,45 @@ pub struct PreprocessorAnalysis {
     /// sequential processing. Allows callers to determine the exact
     /// macro state at each include point.
     include_envs: FxHashMap<IncludeAttributeId, Arc<MacroEnvironment>>,
-    first_failure: Option<(usize, PreprocessorFailure)>,
+    include_depth_errors: Vec<Vec<InFile<IncludeAttributeId>>>,
+    first_failure: Option<(FormId<ast::Form>, PreprocessorFailure)>,
+    predefined_changes: Vec<(FormId<ast::Form>, PredefinedOverrides)>,
+    directive_errors: Vec<(FormId<ast::Form>, DirectiveError)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct PredefinedOverrides {
+    pub file: Option<Arc<str>>,
+    pub module: Option<Name>,
+    pub module_string: Option<Name>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectiveError {
+    MalformedFile,
+    MalformedModule,
+    MissingFileBinding,
+    MissingModuleBinding(Name),
+    RedefinedPredefined(Name),
+    NonLiteralModule,
+    DuplicateModule,
+}
+
+pub fn is_source_predefined(name: Name) -> bool {
+    [
+        BuiltInMacro::FILE,
+        BuiltInMacro::MODULE,
+        BuiltInMacro::MODULE_STRING,
+    ]
+    .iter()
+    .any(|builtin| *builtin.name().name() == name)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreprocessorFailure {
     Include,
     Conditional,
+    RedefinedPredefined(Name),
 }
 
 /// Point-in-time macro definition snapshots for a file.
@@ -224,13 +315,33 @@ impl PreprocessorState {
         Self {
             condition_stack: Vec::new(),
             defined_macros: env.externally_defined.clone(),
+            external_bindings: if env.expanded_forms {
+                env.inherited_external_bindings
+                    .as_ref()
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        env.externally_defined
+                            .union(&env.undefined_predefined)
+                            .copied()
+                            .collect()
+                    })
+            } else {
+                BTreeSet::new()
+            },
             define_attr_macros: env
                 .inherited_definitions
                 .iter()
                 .map(|(name, definition)| (*name, *definition))
                 .collect(),
             is_active: true,
-            module_name: env.module_name.clone(),
+            module_name: if env.expanded_forms {
+                env.inherited_overrides.module
+            } else {
+                env.module_name
+            },
+            expanded_forms: env.expanded_forms,
+            overrides: env.inherited_overrides.clone(),
+            module_declared: env.inherited_module_declared,
         }
     }
 
@@ -239,12 +350,37 @@ impl PreprocessorState {
     }
 
     pub fn is_defined(&self, name: &MacroName) -> bool {
-        self.defined_macros.contains(name)
-            || crate::macro_exp::BuiltInMacro::is_built_in_name(name.name())
+        if self.expanded_forms {
+            let first = name.with_arity(None);
+            self.defined_macros
+                .range(first..)
+                .next()
+                .is_some_and(|key| key.name() == name.name())
+        } else {
+            self.defined_macros.contains(name) || BuiltInMacro::is_built_in_name(name.name())
+        }
     }
 
     pub fn defined_macros(&self) -> &BTreeSet<MacroName> {
         &self.defined_macros
+    }
+
+    fn has_macro_entry(&self, key: MacroName) -> bool {
+        self.external_bindings.contains(&key) || self.is_defined(&key)
+    }
+
+    fn restore_predefined(&mut self, key: MacroName) {
+        self.defined_macros.insert(key);
+        self.external_bindings.insert(key);
+    }
+
+    /// Whether a predefined binding is still visible at this directive.
+    pub fn has_external_binding(&self, name: &MacroName) -> bool {
+        self.external_bindings.contains(name)
+    }
+
+    pub fn predefined_overrides(&self) -> &PredefinedOverrides {
+        &self.overrides
     }
 
     pub fn define_attr_macros(&self) -> &FxHashMap<MacroName, InFile<DefineId>> {
@@ -279,7 +415,7 @@ impl PreprocessorState {
     }
 
     pub fn enter_if(&mut self, expr: &ConditionExpr) {
-        match expr.evaluate(&self.defined_macros) {
+        match self.evaluate_condition(expr) {
             Some(true) => self.push_condition(true),
             Some(false) => self.push_condition(false),
             None => self.push_unknown_condition(),
@@ -322,7 +458,7 @@ impl PreprocessorState {
             self.is_active = false;
             // Keep the frame marked as unknown
         } else if should_evaluate {
-            match expr.evaluate(&self.defined_macros) {
+            match self.evaluate_condition(expr) {
                 Some(true) => {
                     self.is_active = true;
                     if let Some(frame) = self.condition_stack.last_mut() {
@@ -345,6 +481,14 @@ impl PreprocessorState {
         }
     }
 
+    fn evaluate_condition(&self, expr: &ConditionExpr) -> Option<bool> {
+        if self.expanded_forms {
+            expr.evaluate_with(&|name| self.is_defined(name))
+        } else {
+            expr.evaluate(&self.defined_macros)
+        }
+    }
+
     pub fn exit_condition(&mut self) {
         if let Some(frame) = self.condition_stack.pop() {
             self.is_active = frame.parent_active;
@@ -354,6 +498,7 @@ impl PreprocessorState {
     pub fn define_macro(&mut self, name: MacroName, definition: Option<InFile<DefineId>>) {
         self.defined_macros.insert(name.clone());
         if let Some(def) = definition {
+            self.external_bindings.remove(&name);
             self.define_attr_macros.insert(name, def);
         }
     }
@@ -363,17 +508,35 @@ impl PreprocessorState {
         // exact MacroName. Remove all entries whose name matches.
         let undef_name = name.name();
         self.defined_macros.retain(|k| k.name() != undef_name);
+        self.external_bindings.retain(|k| k.name() != undef_name);
         self.define_attr_macros
             .retain(|k, _| k.name() != undef_name);
+        if *undef_name == *BuiltInMacro::FILE.name().name() {
+            self.overrides.file = None;
+        } else if *undef_name == *BuiltInMacro::MODULE.name().name() {
+            self.overrides.module = None;
+            if self.expanded_forms {
+                self.module_name = None;
+            }
+        } else if *undef_name == *BuiltInMacro::MODULE_STRING.name().name() {
+            self.overrides.module_string = None;
+        }
     }
 
     pub fn module_name(&self) -> Option<&Name> {
         self.module_name.as_ref()
     }
 
+    pub fn set_module_name(&mut self, name: Name) {
+        self.module_name = Some(name);
+    }
+
     pub fn snapshot(&self) -> PreprocessorSnapshot {
         PreprocessorSnapshot {
             defined: Arc::new(self.defined_macros.clone()),
+            external_bindings: self.external_bindings.clone(),
+            overrides: self.overrides.clone(),
+            module_declared: self.module_declared,
             define_attr_macros: Arc::new(self.define_attr_macros.clone()),
             is_active: self.is_active,
             is_unknown: self.is_current_unknown(),
@@ -427,10 +590,29 @@ impl PreprocessorState {
 }
 
 impl PreprocessorAnalysis {
-    pub fn failure_before(&self, form_index: usize) -> Option<PreprocessorFailure> {
+    pub fn predefined_before(&self, form: FormId<ast::Form>) -> Option<&PredefinedOverrides> {
+        let previous = self
+            .predefined_changes
+            .partition_point(|(id, _)| id.index() < form.index());
+        self.predefined_changes[..previous]
+            .last()
+            .map(|(_, overrides)| overrides)
+    }
+
+    pub fn directive_errors(&self) -> &[(FormId<ast::Form>, DirectiveError)] {
+        &self.directive_errors
+    }
+
+    /// First preprocessing failure strictly before this physical form.
+    pub fn failure_before(&self, form: FormId<ast::Form>) -> Option<PreprocessorFailure> {
         self.first_failure
-            .filter(|(index, _)| *index < form_index)
+            .filter(|(failed_form, _)| failed_form.index() < form.index())
             .map(|(_, failure)| failure)
+    }
+
+    /// First preprocessing failure anywhere in the file.
+    pub fn first_failure(&self) -> Option<PreprocessorFailure> {
+        self.first_failure.map(|(_, failure)| failure)
     }
 
     pub fn new() -> Self {
@@ -450,6 +632,12 @@ impl PreprocessorAnalysis {
     /// Returns `None` if the include was not active or not found.
     pub fn include_env(&self, include_id: IncludeAttributeId) -> Option<&Arc<MacroEnvironment>> {
         self.include_envs.get(&include_id)
+    }
+
+    /// One chain per direct include that hit the depth limit, starting at the
+    /// skipped directive and ending at the directive in this file.
+    pub fn include_depth_errors(&self) -> &[Vec<InFile<IncludeAttributeId>>] {
+        &self.include_depth_errors
     }
 }
 
@@ -471,7 +659,7 @@ pub fn file_preprocessor_analysis_with_diagnostics_inner(
 ) -> (Arc<PreprocessorAnalysis>, Arc<ConditionDiagnosticsMap>) {
     let file_id = fid.file_id(db);
     let (analysis, _macro_defs, diagnostics_map) =
-        file_preprocessor_analysis_impl(db, file_id, &env, false);
+        file_preprocessor_analysis_impl(db, file_id, &env, false, None);
     (Arc::new(analysis), Arc::new(diagnostics_map))
 }
 
@@ -536,21 +724,79 @@ pub fn file_macro_defs_inner(
 ) -> Arc<PreprocessorMacroDefs> {
     let file_id = fid.file_id(db);
     let (_analysis, macro_defs, _diagnostics) =
-        file_preprocessor_analysis_impl(db, file_id, &env, true);
+        file_preprocessor_analysis_impl(db, file_id, &env, true, None);
     Arc::new(macro_defs)
 }
 
-/// Core implementation of preprocessor analysis, shared between the
-/// `file_preprocessor_analysis*` and `file_macro_defs` queries.
-///
-/// When `compute_macro_defs` is false, skips the expensive per-env and
-/// per-condition macro snapshot work (the `file_preprocessor_analysis*` path).
-/// When true, populates `PreprocessorMacroDefs` (the `file_macro_defs` path).
+/// Backend-specific token expansion over the bindings available at the directive.
+/// Implementations must not look up the preprocessing result for the same file.
+pub trait ConditionExpansion {
+    fn expand(
+        &self,
+        form: InFile<FormId<ast::Form>>,
+        expr: &ast::Expr,
+        state: &PreprocessorState,
+    ) -> Result<ast::Expr, ConditionDiagnostic>;
+
+    /// An included file must use the same backend's preprocessing query.
+    fn analyze_include(
+        &self,
+        file_id: FileId,
+        env: Arc<MacroEnvironment>,
+    ) -> Arc<PreprocessorAnalysis>;
+}
+
+/// Compute activity and outgoing include bindings with the supplied token expander.
+pub fn analyze_with_condition_expansion(
+    db: &dyn DefDatabase,
+    file_id: FileId,
+    env: &MacroEnvironment,
+    expansion: &dyn ConditionExpansion,
+) -> Arc<PreprocessorAnalysis> {
+    let (analysis, _, _) =
+        file_preprocessor_analysis_impl(db, file_id, env, false, Some(expansion));
+    Arc::new(analysis)
+}
+
+/// Capture before-form bindings using the same activity rules as the analysis pass.
+pub fn macro_defs_with_condition_expansion(
+    db: &dyn DefDatabase,
+    file_id: FileId,
+    env: &MacroEnvironment,
+    expansion: &dyn ConditionExpansion,
+) -> Arc<PreprocessorMacroDefs> {
+    let (_, macro_defs, _) =
+        file_preprocessor_analysis_impl(db, file_id, env, true, Some(expansion));
+    Arc::new(macro_defs)
+}
+
+/// Reparse a condition after token expansion. Reject extra forms and recovery
+/// nodes; neither a partial parse nor an unexpanded macro is a valid condition.
+pub fn parse_expanded_condition(text: &str) -> Option<ast::Expr> {
+    let parse = ast::SourceFile::parse_text(&format!("-if({text})."));
+    if !parse.errors().is_empty() {
+        return None;
+    }
+    let tree = parse.tree();
+    let mut forms = tree.forms();
+    let ast::Form::PreprocessorDirective(ast::PreprocessorDirective::PpIf(form)) = forms.next()?
+    else {
+        return None;
+    };
+    if forms.next().is_some() {
+        return None;
+    }
+    form.cond()
+}
+
+/// Shared preprocessing walk. Keep macro snapshots optional: computing activity
+/// alone must not clone the bindings at every directive.
 fn file_preprocessor_analysis_impl(
     db: &dyn DefDatabase,
     file_id: FileId,
     env: &MacroEnvironment,
     compute_macro_defs: bool,
+    expansion: Option<&dyn ConditionExpansion>,
 ) -> (
     PreprocessorAnalysis,
     PreprocessorMacroDefs,
@@ -565,11 +811,32 @@ fn file_preprocessor_analysis_impl(
     // Track which ConditionEnvIds we've already snapshotted macro state for.
     let mut recorded_envs: FxHashSet<ConditionEnvId> = FxHashSet::default();
 
-    // Process each form in order, updating preprocessor state
-    for &form_idx in form_list.forms() {
+    let source = env.expanded_forms.then(|| db.parse(file_id).tree());
+    let mut source_forms = source
+        .iter()
+        .flat_map(|tree| tree.forms().enumerate())
+        .filter(|(_, form)| {
+            matches!(
+                form,
+                ast::Form::FileAttribute(_) | ast::Form::ModuleAttribute(_)
+            )
+        })
+        .peekable();
+    for form_idx in form_list.forms().iter().copied().map(Some).chain([None]) {
         if env.expanded_forms {
             db.unwind_if_revision_cancelled();
         }
+        let form = form_idx.map(|idx| form_list.get(idx).form_id(&form_list));
+        while let Some((index, ast)) =
+            source_forms.next_if(|(index, _)| form.is_none_or(|form| *index < form.index()))
+        {
+            db.unwind_if_revision_cancelled();
+            process_macro_binding_form(&mut state, &mut analysis, FormId::at_index(index), &ast);
+        }
+        let (Some(form_idx), Some(form)) = (form_idx, form) else {
+            break;
+        };
+        let source_form = source_forms.next_if(|(index, _)| *index == form.index());
         // Snapshot macro state for each unique ConditionEnvId.
         // This must happen BEFORE processing the form, so directive forms
         // get the state from before their own effect.
@@ -584,13 +851,9 @@ fn file_preprocessor_analysis_impl(
             // inside other macro bodies.
             macro_defs.record_before_env(pp_ctx.env, &state);
             if env.expanded_forms {
-                macro_defs.external_bindings.insert(
-                    pp_ctx.env,
-                    env.externally_defined
-                        .intersection(state.defined_macros())
-                        .copied()
-                        .collect(),
-                );
+                macro_defs
+                    .external_bindings
+                    .insert(pp_ctx.env, state.external_bindings.clone());
             }
         }
 
@@ -608,7 +871,9 @@ fn file_preprocessor_analysis_impl(
                         state.enter_elif(&ConditionExpr::LiteralBool(false));
                         ProcessedCondition::default()
                     }
-                    _ => process_pp_condition(db, file_id, &form_list, cond_id, &mut state),
+                    _ => process_pp_condition(
+                        db, file_id, &form_list, cond_id, &mut state, expansion,
+                    ),
                 };
 
                 // Snapshot macro defs for -if/-elif conditions so that
@@ -654,27 +919,141 @@ fn file_preprocessor_analysis_impl(
                 analysis.condition_results.insert(cond_id, result);
                 (result == PPConditionResult::Unknown).then_some(PreprocessorFailure::Conditional)
             }
-            FormIdx::PPDirective(directive_id) => process_pp_directive(
-                db,
-                file_id,
-                &form_list,
-                directive_id,
-                &mut state,
-                env,
-                &mut analysis.include_envs,
-            ),
-            _ => None,
+            FormIdx::PPDirective(directive_id) => {
+                let previous = state.overrides.clone();
+                let failure = process_pp_directive(
+                    db,
+                    file_id,
+                    &form_list,
+                    directive_id,
+                    &mut state,
+                    env,
+                    &mut analysis,
+                    expansion,
+                );
+                record_predefined_change(&mut analysis, form, &previous, &state);
+                match failure {
+                    Some(PreprocessorFailure::RedefinedPredefined(name))
+                        if is_source_predefined(name)
+                            && (name != *BuiltInMacro::FILE.name().name()
+                                || previous.file.is_some()) =>
+                    {
+                        analysis
+                            .directive_errors
+                            .push((form, DirectiveError::RedefinedPredefined(name)));
+                        None
+                    }
+                    failure => failure,
+                }
+            }
+            _ => {
+                if let Some((_, ast)) = source_form {
+                    process_macro_binding_form(&mut state, &mut analysis, form, &ast);
+                }
+                None
+            }
         };
         if env.expanded_forms
             && let Some(failure) = failure
         {
-            let index = form_list.get(form_idx).form_id(&form_list).index();
-            analysis.first_failure.get_or_insert((index, failure));
+            analysis.first_failure.get_or_insert((form, failure));
         }
     }
 
     analysis.final_state = Some(state.snapshot());
     (analysis, macro_defs, diagnostics_map)
+}
+
+fn record_predefined_change(
+    analysis: &mut PreprocessorAnalysis,
+    form: FormId<ast::Form>,
+    previous: &PredefinedOverrides,
+    state: &PreprocessorState,
+) {
+    if *previous != state.overrides {
+        analysis
+            .predefined_changes
+            .push((form, state.overrides.clone()));
+    }
+}
+
+fn process_macro_binding_form(
+    state: &mut PreprocessorState,
+    analysis: &mut PreprocessorAnalysis,
+    form: FormId<ast::Form>,
+    ast: &ast::Form,
+) {
+    if !state.is_active() {
+        return;
+    }
+    let previous = state.overrides.clone();
+    let result = match ast {
+        ast::Form::FileAttribute(attribute) => process_file_attribute(state, attribute),
+        ast::Form::ModuleAttribute(attribute) if analysis.first_failure.is_none() => {
+            process_module_attribute(state, attribute)
+        }
+        _ => return,
+    };
+    match result {
+        Ok(()) => record_predefined_change(analysis, form, &previous, state),
+        Err(error) => analysis.directive_errors.push((form, error)),
+    }
+}
+
+fn process_module_attribute(
+    state: &mut PreprocessorState,
+    attribute: &ast::ModuleAttribute,
+) -> Result<(), DirectiveError> {
+    if state.module_declared {
+        return Err(DirectiveError::DuplicateModule);
+    }
+    if elp_syntax::algo::has_errors(attribute.syntax()) {
+        return Err(DirectiveError::MalformedModule);
+    }
+    let name = match attribute.name() {
+        Some(ast::Name::Atom(atom)) => atom.as_name(),
+        Some(_) => return Err(DirectiveError::NonLiteralModule),
+        None => return Err(DirectiveError::MalformedModule),
+    };
+
+    let module = BuiltInMacro::MODULE.name();
+    let module_string = BuiltInMacro::MODULE_STRING.name();
+    for key in [module, module_string] {
+        if !state.has_macro_entry(key) {
+            return Err(DirectiveError::MissingModuleBinding(*key.name()));
+        }
+    }
+    state.restore_predefined(module);
+    state.restore_predefined(module_string);
+    state.overrides.module = Some(name);
+    state.overrides.module_string = Some(name);
+    state.set_module_name(name);
+    state.module_declared = true;
+    Ok(())
+}
+
+fn process_file_attribute(
+    state: &mut PreprocessorState,
+    attribute: &ast::FileAttribute,
+) -> Result<(), DirectiveError> {
+    attribute
+        .original_line()
+        .ok_or(DirectiveError::MalformedFile)?;
+    if elp_syntax::algo::has_errors(attribute.syntax()) {
+        return Err(DirectiveError::MalformedFile);
+    }
+    let file = attribute
+        .original_file()
+        .ok_or(DirectiveError::MalformedFile)?;
+    let text = file.syntax().text().to_string();
+    let source_name = unescape::unescape_string(&text).ok_or(DirectiveError::MalformedFile)?;
+    let key = BuiltInMacro::FILE.name();
+    if !state.has_macro_entry(key) {
+        return Err(DirectiveError::MissingFileBinding);
+    }
+    state.restore_predefined(key);
+    state.overrides.file = Some(Arc::from(source_name.as_ref()));
+    Ok(())
 }
 
 /// Outcome of processing a single `-ifdef`/`-ifndef`/`-if`/`-elif`/`-else`/
@@ -697,6 +1076,7 @@ pub(crate) fn process_pp_condition(
     form_list: &crate::form_list::FormList,
     cond_id: crate::PPConditionId,
     state: &mut PreprocessorState,
+    expansion: Option<&dyn ConditionExpansion>,
 ) -> ProcessedCondition {
     use crate::form_list::PPCondition;
 
@@ -709,14 +1089,45 @@ pub(crate) fn process_pp_condition(
     let lower_if_or_elif = |state: &mut PreprocessorState,
                             expr_ast: &ast::Expr|
      -> (ConditionLowerResult, BTreeSet<Name>) {
-        lower_condition_expr(
-            db,
-            file_id,
-            cond_id,
+        let Some(expansion) = expansion else {
+            return lower_condition_expr(
+                db,
+                file_id,
+                cond_id,
+                expr_ast,
+                state.module_name().cloned(),
+                Some(&state.define_attr_macros),
+            );
+        };
+        let macro_names = expr_ast
+            .syntax()
+            .descendants()
+            .filter_map(ast::MacroCallExpr::cast)
+            .filter_map(|call| call.name())
+            .map(|name| name.as_name())
+            .collect();
+        let result = match expansion.expand(
+            InFile::new(file_id, form_list[cond_id].form_id()),
             expr_ast,
-            state.module_name().cloned(),
-            Some(&state.define_attr_macros),
-        )
+            state,
+        ) {
+            Ok(expr) => {
+                lower_condition_expr(
+                    db,
+                    file_id,
+                    cond_id,
+                    &expr,
+                    None,
+                    Some(&FxHashMap::default()),
+                )
+                .0
+            }
+            Err(error) => ConditionLowerResult {
+                expr: ConditionExpr::Invalid,
+                diagnostics: vec![error],
+            },
+        };
+        (result, macro_names)
     };
 
     match &form_list[cond_id] {
@@ -731,8 +1142,7 @@ pub(crate) fn process_pp_condition(
             ProcessedCondition::default()
         }
         PPCondition::If { form_id, .. } => {
-            let source = db.parse(file_id).tree();
-            let pp_if = form_id.get(&source);
+            let pp_if = form_id.get_ast(db, file_id);
             let Some(expr_ast) = pp_if.cond() else {
                 // No condition expression, treat as invalid (push inactive frame)
                 state.enter_if(&ConditionExpr::Invalid);
@@ -748,8 +1158,7 @@ pub(crate) fn process_pp_condition(
             }
         }
         PPCondition::Elif { form_id, .. } => {
-            let source = db.parse(file_id).tree();
-            let pp_elif = form_id.get(&source);
+            let pp_elif = form_id.get_ast(db, file_id);
             let Some(expr_ast) = pp_elif.cond() else {
                 state.enter_elif(&ConditionExpr::Invalid);
                 return ProcessedCondition::default();
@@ -825,6 +1234,9 @@ fn collect_defined_names(expr: &ConditionExpr, names: &mut BTreeSet<Name>) {
     }
 }
 
+// Match the nesting limit in elp_epp.erl.
+const MAX_INCLUDE_DEPTH: u8 = 8;
+
 /// Process a preprocessor directive (-define, -undef, -include, -include_lib).
 fn process_pp_directive(
     db: &dyn DefDatabase,
@@ -833,7 +1245,8 @@ fn process_pp_directive(
     directive_id: crate::PPDirectiveId,
     state: &mut PreprocessorState,
     env: &MacroEnvironment,
-    include_envs: &mut FxHashMap<IncludeAttributeId, Arc<MacroEnvironment>>,
+    analysis: &mut PreprocessorAnalysis,
+    expansion: Option<&dyn ConditionExpansion>,
 ) -> Option<PreprocessorFailure> {
     use crate::form_list::PPDirective;
 
@@ -845,6 +1258,12 @@ fn process_pp_directive(
     match &form_list[directive_id] {
         PPDirective::Define(define_id) => {
             let define = &form_list[*define_id];
+            let predefined = define.name.with_arity(None);
+            if env.predefined_macros.contains(&predefined)
+                && state.external_bindings.contains(&predefined)
+            {
+                return Some(PreprocessorFailure::RedefinedPredefined(*predefined.name()));
+            }
             let definition = InFile::new(file_id, *define_id);
             state.define_macro(define.name.clone(), Some(definition));
         }
@@ -853,11 +1272,13 @@ fn process_pp_directive(
             state.undefine_macro(&macro_name);
         }
         PPDirective::Include(include_id) => {
+            let include = InFile::new(file_id, *include_id);
+            if env.expanded_forms && env.include_depth >= MAX_INCLUDE_DEPTH {
+                analysis.include_depth_errors.push(vec![include]);
+                return None;
+            }
             // Resolve the include and process it recursively
-            if let Some(included_file_id) =
-                db.resolve_include(env.orig_app, InFile::new(file_id, *include_id))
-            {
-                // Guard against cycles
+            if let Some(included_file_id) = db.resolve_include(env.orig_app, include) {
                 if included_file_id != file_id || env.expanded_forms {
                     // Create an environment for the included file that inherits
                     // the current module name context and originating app identity
@@ -865,6 +1286,14 @@ fn process_pp_directive(
                     include_env.externally_defined = state.defined_macros().clone();
                     if env.expanded_forms {
                         include_env.expanded_forms = true;
+                        include_env.include_depth = env.include_depth + 1;
+                        include_env.expanded_value_source = env.expanded_value_source;
+                        include_env.predefined_macros = env.predefined_macros.clone();
+                        include_env.inherited_overrides = state.overrides.clone();
+                        include_env.inherited_module_declared = state.module_declared;
+                        include_env.inherited_overrides.file = None;
+                        include_env.inherited_external_bindings =
+                            Some(state.external_bindings.clone());
                         include_env.inherited_definitions = state
                             .define_attr_macros()
                             .iter()
@@ -880,14 +1309,23 @@ fn process_pp_directive(
 
                     let include_env = Arc::new(include_env);
                     // Record the environment used for this include
-                    include_envs.insert(*include_id, Arc::clone(&include_env));
+                    analysis
+                        .include_envs
+                        .insert(*include_id, Arc::clone(&include_env));
 
                     // Recursively analyze the included file
-                    let include_analysis =
-                        db.file_preprocessor_analysis(included_file_id, include_env);
+                    let include_analysis = match expansion {
+                        Some(expansion) => expansion.analyze_include(included_file_id, include_env),
+                        None => db.file_preprocessor_analysis(included_file_id, include_env),
+                    };
 
                     // Merge the final state from the included file
                     if env.expanded_forms {
+                        if let Some(chain) = include_analysis.include_depth_errors.first() {
+                            let mut chain = chain.clone();
+                            chain.push(include);
+                            analysis.include_depth_errors.push(chain);
+                        }
                         if let Some((_, failure)) = include_analysis.first_failure {
                             return Some(failure);
                         }
@@ -898,6 +1336,14 @@ fn process_pp_directive(
                             (*final_state.defined).clone(),
                             (*final_state.define_attr_macros).clone(),
                         );
+                        state.external_bindings = final_state.external_bindings.clone();
+                        state.module_declared = final_state.module_declared;
+                        state.overrides.module = final_state.overrides.module;
+                        state.overrides.module_string = final_state.overrides.module_string;
+                        state.module_name = state.overrides.module;
+                        if !state.external_bindings.contains(&BuiltInMacro::FILE.name()) {
+                            state.overrides.file = None;
+                        }
                         return None;
                     }
                     if let Some(ref final_state) = include_analysis.final_state {

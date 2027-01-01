@@ -156,6 +156,29 @@ mod tests {
     }
 
     #[test]
+    fn detects_private_call_in_unchecked_cast() {
+        crate::tests::check_filtered_diagnostics(
+            r#"
+//- /src/main.erl
+-module(main).
+-export([main/0]).
+-define(UNCHECKED_CAST(Expr, Type), (Expr :> Type)).
+
+main() ->
+    ?UNCHECKED_CAST(dep:private(), atom()).
+%%  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ warning: W0026: Function 'dep:private/0' is not exported.
+%%                                       | 💡 Export the function `private/0`
+%%                                       | 💡 <suppression>
+
+//- /src/dep.erl
+-module(dep).
+private() -> ok.
+            "#,
+            &|diagnostic| diagnostic.code == elp_ide_db::DiagnosticCode::UnexportedFunction,
+        )
+    }
+
+    #[test]
     fn test_private_same_module() {
         check_diagnostics(
             r#"

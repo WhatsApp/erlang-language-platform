@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # Cargo.toml and Cargo.lock are generated from the upstream build, so
+  # Dependabot pull requests against them cannot be merged. Alerts still apply.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 0
+    ignore:
+      - dependency-name: "*"

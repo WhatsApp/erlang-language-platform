@@ -338,7 +338,6 @@ impl RootDatabase {
     }
 
     pub fn resolved_includes(&self, file_id: FileId) -> Option<Includes> {
-        let source_file = self.parse(file_id).tree();
         // Context for T171541590
         let _ = stdx::panic_context::enter(format!("\nresolved_includes: {file_id:?}"));
         let project = self.file_app(file_id)?.project(self);
@@ -350,7 +349,7 @@ impl RootDatabase {
             .filter_map(|(idx, include)| {
                 let resolved =
                     self.resolve_include(self.file_app(file_id), InFile::new(file_id, idx))?;
-                let range = include.form_id().get(&source_file).syntax().text_range();
+                let range = include.form_id().range(self, file_id);
                 let line_col = line_index.line_col(range.start());
                 if let Some(p) = Includes::app_file_path(self, resolved, root_abs) {
                     let target_path = p.to_string();

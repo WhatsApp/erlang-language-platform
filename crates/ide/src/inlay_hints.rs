@@ -17,7 +17,6 @@ use elp_syntax::TextRange;
 use hir::Semantic;
 use itertools::Itertools;
 use smallvec::SmallVec;
-use smallvec::smallvec;
 mod param_name;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,7 +48,7 @@ pub enum InlayTooltip {
 
 #[derive(Default)]
 pub struct InlayHintLabel {
-    pub parts: SmallVec<[InlayHintLabelPart; 1]>,
+    pub parts: SmallVec<InlayHintLabelPart, 1>,
 }
 
 impl InlayHintLabel {
@@ -59,11 +58,11 @@ impl InlayHintLabel {
         linked_location: Option<FileRange>,
     ) -> InlayHintLabel {
         InlayHintLabel {
-            parts: smallvec![InlayHintLabelPart {
+            parts: SmallVec::from([InlayHintLabelPart {
                 text: s.into(),
                 linked_location,
                 tooltip,
-            }],
+            }]),
         }
     }
 
@@ -110,11 +109,11 @@ impl InlayHintLabel {
 impl From<String> for InlayHintLabel {
     fn from(s: String) -> Self {
         Self {
-            parts: smallvec![InlayHintLabelPart {
+            parts: SmallVec::from([InlayHintLabelPart {
                 text: s,
                 linked_location: None,
                 tooltip: None,
-            }],
+            }]),
         }
     }
 }
@@ -122,11 +121,11 @@ impl From<String> for InlayHintLabel {
 impl From<&str> for InlayHintLabel {
     fn from(s: &str) -> Self {
         Self {
-            parts: smallvec![InlayHintLabelPart {
+            parts: SmallVec::from([InlayHintLabelPart {
                 text: s.into(),
                 linked_location: None,
                 tooltip: None,
-            }],
+            }]),
         }
     }
 }

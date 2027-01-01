@@ -303,7 +303,7 @@ pub fn parse_all(
                             &diag,
                             &analysis,
                             diags.file_id,
-                            relative_path,
+                            &relative_path,
                             args.use_cli_severity,
                             args.format,
                             cli,

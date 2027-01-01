@@ -19,7 +19,7 @@ package object tc {
     val empty: Env = Map.empty
   }
 
-  case class Options(unlimitedRefinement: Option[Boolean] = None)
+  case class Options(unlimitedRefinement: Option[Boolean] = None, isTestModule: Boolean = false)
 
   val noOptions: Options = Options()
 

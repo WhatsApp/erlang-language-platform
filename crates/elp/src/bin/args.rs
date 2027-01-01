@@ -44,6 +44,7 @@ use crate::explain_cli::Explain;
 use crate::glean::Glean;
 use crate::lint_cli::Lint;
 use crate::lint_compare::LintCompare;
+use crate::lint_compare_exact::LintCompareExact;
 use crate::lint_list_cli::LintList;
 use crate::shell::Shell;
 use crate::ssr_cli::Ssr;
@@ -85,6 +86,16 @@ Examples:
     elp search --format json 'foo(_@@Args)'
 
 A bare PATTERN is shorthand for `ssr: PATTERN.`. Prefix with `LABEL:ssr: ` to tag matches.
+
+With --ast-grep, patterns use ast-grep syntax instead (https://ast-grep.github.io/guide/pattern-syntax.html):
+    $NAME    match any single node; reuse a name to require the two matches be equal
+    $$$NAME  match zero or more sibling nodes
+    elp search --ast-grep 'io:format($FMT, $$$ARGS)'
+
+With --ast-grep-rule FILE, search with ast-grep YAML rules (https://ast-grep.github.io/reference/yaml.html).
+
+Rewrite matches with --rewrite TEMPLATE (or a rule's `fix`); --apply writes them to the files:
+    elp search --ast-grep 'lists:append($A, $B)' --rewrite '$A ++ $B' --apply
 
 Full syntax guide: https://whatsapp.github.io/erlang-language-platform/docs/structural-search";
 
@@ -133,6 +144,9 @@ pub enum Command {
     /// Diff two `elp lint --format=json` JSONL artifacts.
     #[command(name = "lint-compare")]
     LintCompare(LintCompare),
+
+    #[command(name = "lint-compare-exact", hide = true)]
+    LintCompareExact(LintCompareExact),
     /// Search Erlang code structurally using SSR (Structural Search and Replace) patterns.
     #[command(name = "search", about = SSR_DESCR, after_help = SSR_FOOTER)]
     Search(Ssr),

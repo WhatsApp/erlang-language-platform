@@ -846,6 +846,35 @@ should_not_match() -> #foo{a = 1}.
     }
 
     #[test]
+    fn test_functions_gen_statem_next_state_from_maybe() {
+        check(
+            r#"
+        //- /src/main.erl
+        -module(main).
+        -behaviour(gen_statem).
+        -export([init/1, callback_mode/0, idle/3, busy/3]).
+
+        init([]) -> {ok, busy, #{}}.
+
+        callback_mode() -> state_functions.
+
+        busy(cast, Result, Data) ->
+            maybe
+                {ok, NextData} ?= Result,
+                {next_state, idle, NextData}
+        %%                   ^^^^
+            else
+                _ -> {next_state, idle, Data}
+        %%                        ^^^^
+            end.
+
+          idle~(_, _, Data) -> {keep_state, Data}.
+        %%^^^^def
+        "#,
+        );
+    }
+
+    #[test]
     fn test_functions_gen_statem_handle_event_function() {
         // With `handle_event_function`, states are not function names.
         check(

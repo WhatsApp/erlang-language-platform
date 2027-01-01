@@ -375,6 +375,7 @@ impl Server {
         };
 
         // Run config-based initialisation
+        this.configure_logging(&config);
         this.update_configuration(config);
         this
     }
@@ -1502,14 +1503,18 @@ impl Server {
         );
     }
 
+    fn configure_logging(&self, config: &Config) {
+        self.logger.reconfigure(LOGGER_NAME, config.log_filter());
+        self.logger.reconfigure("default", config.log_filter());
+    }
+
     fn update_configuration(&mut self, config: Config) {
         let _p = tracing::info_span!("Server::update_configuration").entered();
         let _phase = watchdog::phase("update_configuration");
+        if self.config.log_setting() != config.log_setting() {
+            self.configure_logging(&config);
+        }
         self.config = Arc::new(config);
-
-        self.logger
-            .reconfigure(LOGGER_NAME, self.config.log_filter());
-        self.logger.reconfigure("default", self.config.log_filter());
 
         // Read the lint config file. Take the project-root path under the lock, then
         // release it before the synchronous file read + apply, so the main loop never
@@ -2277,6 +2282,7 @@ fn report_db_write_stall(elapsed: Duration, started_at: SystemTime, num_changed_
 mod event_debug_tests {
     use elp_base_db::assert_eq_expected;
     use elp_project_model::otp::Otp;
+    use elp_project_model::test_fixture::fixture_abs_path;
 
     use super::*;
 
@@ -2284,7 +2290,7 @@ mod event_debug_tests {
     fn fetch_project_debug_omits_graph_but_keeps_spinner() {
         let payload = "project_payload".repeat(1_000);
         let project = Project::empty(Otp {
-            lib_dir: AbsPathBuf::try_from(format!("/{payload}").as_str()).unwrap(),
+            lib_dir: fixture_abs_path(&format!("/{payload}")),
         });
         let mut progress = ProgressManager::default();
         let spinner = progress.begin_spinner("Loading projects".to_string());

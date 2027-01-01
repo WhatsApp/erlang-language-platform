@@ -914,25 +914,31 @@ impl Analysis {
     }
 
     pub fn annotations(&self, file_id: FileId) -> Cancellable<Vec<Annotation>> {
-        self.with_db(|db| match &*diagnostics::ct_info(db, file_id) {
-            CommonTestInfo::Result { all, groups } => {
-                annotations::ct_annotations(db, file_id, all, groups)
+        self.with_db(|db| {
+            let ct_info = diagnostics::ct_info(db, file_id);
+            match ct_info.testcases_lenient() {
+                Some(testcases) => {
+                    annotations::ct_annotations(db, file_id, testcases.all, testcases.groups)
+                }
+                None => annotations::ct_annotations(
+                    db,
+                    file_id,
+                    &FxHashSet::default(),
+                    &FxHashMap::default(),
+                ),
             }
-            _ => annotations::ct_annotations(
-                db,
-                file_id,
-                &FxHashSet::default(),
-                &FxHashMap::default(),
-            ),
         })
     }
 
     pub fn runnables(&self, file_id: FileId) -> Cancellable<Vec<Runnable>> {
-        self.with_db(|db| match &*diagnostics::ct_info(db, file_id) {
-            CommonTestInfo::Result { all, groups } => {
-                runnables::runnables(db, file_id, all, groups)
+        self.with_db(|db| {
+            let ct_info = diagnostics::ct_info(db, file_id);
+            match ct_info.testcases_lenient() {
+                Some(testcases) => {
+                    runnables::runnables(db, file_id, testcases.all, testcases.groups)
+                }
+                None => Vec::new(),
             }
-            _ => Vec::new(),
         })
     }
 

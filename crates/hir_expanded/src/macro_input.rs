@@ -77,6 +77,7 @@ pub(crate) struct MacroInputData {
     /// Identifies the defined macro by `DefineId` in the owning paired `FormList`;
     /// otherwise `None`.
     definition: Option<DefinitionData>,
+    /// Calls in source order, indexed by the offset of their question mark.
     calls: Vec<CallData>,
 }
 
@@ -260,6 +261,11 @@ struct ScannedArguments {
     call_end: usize,
 }
 
+enum ExpectedClose {
+    Token(SyntaxKind),
+    FunHead,
+}
+
 fn scan_macro_arguments<T: MacroTokenLike>(
     tokens: &[T],
     opening: usize,
@@ -276,6 +282,19 @@ fn scan_macro_arguments<T: MacroTokenLike>(
         let token = &tokens[index];
         if !token.kind().is_trivia() {
             call_end = index + 1;
+        }
+        if matches!(expected_closes.last(), Some(ExpectedClose::FunHead)) {
+            // EPP decides whether `fun(...)` opens a block after its parentheses.
+            match token.kind() {
+                SyntaxKind::ANON_WHEN | SyntaxKind::ANON_DASH_GT => {
+                    expected_closes.pop();
+                    expected_closes.push(ExpectedClose::Token(SyntaxKind::ANON_END));
+                }
+                SyntaxKind::ANON_COMMA | SyntaxKind::ANON_RPAREN => {
+                    expected_closes.pop();
+                }
+                _ => {}
+            }
         }
         if expected_closes.is_empty() {
             match token.kind() {
@@ -298,7 +317,8 @@ fn scan_macro_arguments<T: MacroTokenLike>(
         }
         if let Some(close) = opening_delimiter(tokens, index) {
             expected_closes.push(close);
-        } else if expected_closes.last() == Some(&token.kind()) {
+        } else if matches!(expected_closes.last(), Some(ExpectedClose::Token(close)) if *close == token.kind())
+        {
             expected_closes.pop();
         }
         index += 1;
@@ -318,7 +338,7 @@ fn has_non_trivia<T: MacroTokenLike>(tokens: &[T]) -> bool {
     tokens.iter().any(|token| !token.kind().is_trivia())
 }
 
-fn opening_delimiter<T: MacroTokenLike>(tokens: &[T], index: usize) -> Option<SyntaxKind> {
+fn opening_delimiter<T: MacroTokenLike>(tokens: &[T], index: usize) -> Option<ExpectedClose> {
     let token = &tokens[index];
     match token.kind() {
         SyntaxKind::ANON_LPAREN => Some(SyntaxKind::ANON_RPAREN),
@@ -331,40 +351,51 @@ fn opening_delimiter<T: MacroTokenLike>(tokens: &[T], index: usize) -> Option<Sy
         | SyntaxKind::ANON_MAYBE
         | SyntaxKind::ANON_RECEIVE
         | SyntaxKind::ANON_TRY => Some(SyntaxKind::ANON_END),
-        SyntaxKind::ANON_FUN if fun_opens_block(tokens, index) => Some(SyntaxKind::ANON_END),
+        SyntaxKind::ANON_FUN => return fun_delimiter(tokens, index),
         // Native `elp_epp:macro_arg/3` treats reserved `cond` as an unconditional
         // block opener. Keep that behaviour rather than treating it as an atom.
         _ if token.text() == "cond" => Some(SyntaxKind::ANON_END),
         _ => None,
     }
+    .map(ExpectedClose::Token)
 }
 
-fn fun_opens_block<T: MacroTokenLike>(tokens: &[T], index: usize) -> bool {
+fn fun_delimiter<T: MacroTokenLike>(tokens: &[T], index: usize) -> Option<ExpectedClose> {
     let mut following = tokens[index + 1..]
         .iter()
         .filter(|token| !token.kind().is_trivia());
     match following.next().map(MacroTokenLike::kind) {
-        Some(SyntaxKind::ANON_LPAREN) => true,
-        Some(SyntaxKind::VAR) => {
-            following.next().map(MacroTokenLike::kind) == Some(SyntaxKind::ANON_LPAREN)
+        Some(SyntaxKind::ANON_LPAREN) => Some(ExpectedClose::FunHead),
+        Some(SyntaxKind::VAR)
+            if following.next().map(MacroTokenLike::kind) == Some(SyntaxKind::ANON_LPAREN) =>
+        {
+            Some(ExpectedClose::Token(SyntaxKind::ANON_END))
         }
-        _ => false,
+        _ => None,
     }
 }
 
 mod context;
+pub use context::BuiltInMacroKind;
 pub use context::ExpandedForm;
+pub use context::ExpandedFunctionClause;
 pub use context::ExpandedProjection;
 pub use context::ExpandedTokenId;
 pub use context::ExpandedTokenOrigin;
 pub use context::ExpansionError;
 pub use context::ExpansionId;
 pub use context::FormExpansion;
+pub use context::LocalFunctionDefinitions;
 pub use context::MacroBoundary;
+pub use context::MacroBoundaryIndex;
 pub use context::MacroBoundaryKind;
 pub use context::MacroContextError;
 pub use context::ParsedExpandedForm;
 pub use context::ParsedProjection;
+pub use context::include_depth_errors;
+pub(crate) use context::local_function_definitions;
+pub use context::macro_directive_errors;
+pub use context::test_only_form_ranges;
 
 #[cfg(test)]
 mod tests;

@@ -12,6 +12,9 @@ use elp_ide_db::elp_base_db::assert_eq_expected;
 use elp_ide_db::elp_base_db::fixture::WithFixture;
 
 use super::*;
+use crate::tests::FileAnnotations;
+use crate::tests::assert_fixture_annotations;
+use crate::tests::convert_diagnostics_to_annotations;
 
 struct FixedProducer;
 
@@ -34,6 +37,10 @@ impl Linter for FixedProducer {
 }
 
 impl ExpandedLinter for FixedProducer {
+    fn as_linter(&self) -> &dyn Linter {
+        self
+    }
+
     fn diagnostics(
         &self,
         ctx: &ExpandedLinterContext<'_>,
@@ -305,6 +312,595 @@ g() -> (.
             .flatten()
             .any(|diagnostic| diagnostic.code == DiagnosticCode::SyntaxError)
     );
+}
+
+#[test]
+fn cyclic_include_diagnostic_points_to_the_skipped_directive() {
+    use std::sync::Arc;
+
+    use elp_ide_db::elp_base_db::LineEndings;
+
+    let (mut db, fixture) = ExpandedDatabase::with_fixture(
+        r#"
+        //- /app/src/main.erl
+        -module(main).
+        -include("a.hrl").
+        f() -> 3 * ?EXPR.
+        //- /app/src/a.hrl
+        -include("b.hrl").
+        -define(EXPR, 1 + 2).
+        //- /app/src/b.hrl
+        -include("a.hrl").
+        "#,
+    );
+    let file = fixture.file_id();
+    let config = config(&["W0039"]);
+    let trigger = DiagnosticsTrigger::Change;
+    let result = native_diagnostics(&db, &config, &trigger, file).unwrap();
+    let code = DiagnosticCode::ExpandedErlangService("E1509".to_owned());
+    let diagnostic = result.normal.iter().find(|d| d.code == code).unwrap();
+    assert_eq_expected!(Severity::Error, diagnostic.severity);
+    assert!(diagnostic.message.contains("A cycle in the include chain"));
+    let text = db.file(file).text(&db);
+    assert_eq_expected!("\"a.hrl\"", &text[diagnostic.range]);
+    let related = diagnostic.related_info.as_ref().unwrap();
+    assert_eq_expected!(8, related.len());
+    let skipped = related.last().unwrap();
+    assert_eq_expected!(fixture.files[2], skipped.file_id);
+    assert_eq_expected!("Include skipped at the nesting limit", skipped.message);
+    assert!(
+        result
+            .normal
+            .iter()
+            .any(|d| d.code == DiagnosticCode::MacroPrecedenceEscape),
+        "Expanded lint still analyzes the clause after the include",
+    );
+
+    db.file(skipped.file_id)
+        .set_contents(&mut db, Some((Arc::from(""), LineEndings::Unix)));
+    let result = native_diagnostics(&db, &config, &trigger, file).unwrap();
+    assert_eq_expected!(
+        vec![DiagnosticCode::MacroPrecedenceEscape],
+        result
+            .normal
+            .into_iter()
+            .map(|d| d.code)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[track_caller]
+fn check_expanded_diagnostics(config: &DiagnosticsConfig, source: &str) {
+    let (db, fixture) = ExpandedDatabase::with_fixture(source);
+    let file = fixture.file_id();
+    let diagnostics = native_diagnostics(&db, config, &DiagnosticsTrigger::Cli, file)
+        .expect("the expanded diagnostic fixture must complete");
+    let actual = convert_diagnostics_to_annotations(diagnostics.iter().cloned().collect());
+    let files = [FileAnnotations::new(&fixture, file, actual)];
+    assert_fixture_annotations(&db, source, fixture.files.len(), &files);
+}
+
+#[test]
+fn w0047_legacy_and_expanded_agree_on_static_targets() {
+    let source = r#"
+//- /app/src/main.erl
+-module(main).
+-export([check/1]).
+-include("call_imports.hrl").
+-define(COLLECT(), erlang:garbage_collect()).
+check(Module) ->
+    erlang:garbage_collect(),
+%%  ^^^^^^^^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+    garbage_collect(),
+%%  ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+    garbage_collect(self()),
+    garbage_collect(self(), []),
+%%  ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+    garbage_collect(a, b, c),
+    other:garbage_collect(),
+    Module:garbage_collect(),
+    ?COLLECT(),
+%%  ^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+    {fun erlang:garbage_collect/0,
+%%       ^^^^^^^^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+     fun garbage_collect/0}.
+%%       ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+garbage_collect(_) -> ok.
+garbage_collect(_, _, _) -> ok.
+//- /app/src/call_imports.hrl
+-compile({no_auto_import, [garbage_collect/1]}).
+-ifdef(NEVER_DEFINED).
+-import(other, [garbage_collect/0]).
+-else.
+-import(erlang, [garbage_collect/0]).
+-endif.
+"#;
+    let config = config(&["W0047"]).set_include_fixes(false);
+    let (db, fixture) = RootDatabase::with_fixture(source);
+    let file = fixture.file_id();
+    let diagnostics =
+        super::super::native_diagnostics(&db, &config, &DiagnosticsTrigger::Cli, &Vec::new(), file);
+    let actual = convert_diagnostics_to_annotations(diagnostics.iter().cloned().collect());
+    let files = [FileAnnotations::new(&fixture, file, actual)];
+    assert_fixture_annotations(&db, source, fixture.files.len(), &files);
+    check_expanded_diagnostics(&config, source);
+}
+
+#[test]
+fn w0047_deduplicates_generated_calls_at_the_written_location() {
+    check_expanded_diagnostics(
+        &config(&["W0047"]).set_include_fixes(false),
+        r#"
+-module(main).
+-export([f/1, direct/0]).
+-define(CLAUSES, f(first) -> garbage_collect(); f(second) -> fun erlang:garbage_collect/0).
+    ?CLAUSES.
+%%  ^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+direct() -> garbage_collect().
+%%          ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+"#,
+    );
+}
+
+#[test]
+fn w0047_scans_only_active_local_function_definitions() {
+    check_expanded_diagnostics(
+        &config(&["W0047"]).set_include_fixes(false),
+        r#"
+//- /app/src/main.erl
+-module(main).
+-include("functions.hrl").
+-ifdef(NEVER_DEFINED).
+inactive() -> garbage_collect().
+-else.
+active() -> garbage_collect().
+%%          ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+-endif.
+//- /app/src/functions.hrl
+from_header() -> garbage_collect().
+"#,
+    );
+}
+
+#[test]
+fn w0047_finds_a_call_inside_an_expanded_checked_cast() {
+    check_expanded_diagnostics(
+        &config(&["W0047"]).set_include_fixes(false),
+        r#"
+-module(main).
+-export([f/0]).
+-define(CHECKED_CAST(Expr, Type), (Expr :: Type)).
+f() -> ?CHECKED_CAST(garbage_collect(), boolean()).
+%%                   ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+"#,
+    );
+}
+
+#[test]
+fn w0047_finds_a_call_inside_an_expanded_unchecked_cast() {
+    check_expanded_diagnostics(
+        &config(&["W0047"]).set_include_fixes(false),
+        r#"
+-module(main).
+-export([f/0]).
+-define(UNCHECKED_CAST(Expr, Type), (Expr :> Type)).
+-define(DYNAMIC_CAST(Expr), ?UNCHECKED_CAST(Expr, dynamic())).
+f() -> ?DYNAMIC_CAST(garbage_collect()).
+%%                   ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+"#,
+    );
+}
+
+#[test]
+fn w0047_returns_partial_findings_with_an_expansion_failure() {
+    let source = r#"
+-module(main).
+-export([f/0, g/0]).
+f() -> garbage_collect().
+%%     ^^^^^^^^^^^^^^^ warning: W0047: Avoid forcing garbage collection.
+g() -> ?MISSING.
+"#;
+    let (db, fixture) = ExpandedDatabase::with_fixture(source);
+    let file = fixture.file_id();
+    let config = config(&["W0047"]).set_include_fixes(false);
+    let (diagnostics, failure) =
+        native_diagnostics_with_unavailable(&db, &config, &DiagnosticsTrigger::Cli, file).unwrap();
+    assert!(matches!(
+        failure,
+        Some(ExpandedLintError::UnavailableForm {
+            file_id,
+            error: ExpansionError::Context(MacroContextError::Unresolved { name }),
+        }) if file_id == file && name.as_str() == "MISSING"
+    ));
+    let actual = convert_diagnostics_to_annotations(diagnostics.iter().cloned().collect());
+    let files = [FileAnnotations::new(&fixture, file, actual)];
+    assert_fixture_annotations(&db, source, fixture.files.len(), &files);
+}
+
+#[test]
+fn w0047_uses_configured_call_patterns_on_expanded_hir() {
+    let (db, file) = fixture(
+        "-module(main).\nf(Module) -> {erlang:garbage_collect(), other:garbage_collect(), Module:garbage_collect()}.\n",
+    );
+    let mut lint = LintConfig::default();
+    lint.linters.insert(
+        DiagnosticCode::NoGarbageCollect,
+        LinterConfig {
+            severity: Some(Severity::Error),
+            config: Some(LinterTraitConfig::FunctionCallLinterConfig(
+                FunctionCallLinterConfig {
+                    include: Some(vec![FunctionMatch::mfa("other", "garbage_collect", 0)]),
+                    exclude: Some(vec![FunctionMatch::mfa("erlang", "garbage_collect", 0)]),
+                },
+            )),
+            ..LinterConfig::default()
+        },
+    );
+    let config = DiagnosticsConfig::default()
+        .configure_diagnostics(&lint, &["W0047".to_owned()], &[])
+        .unwrap();
+    let result = native_diagnostics(&db, &config, &DiagnosticsTrigger::Cli, file).unwrap();
+    let [diagnostic] = result.normal.as_slice() else {
+        panic!("expected one configured match, got {:?}", result.normal);
+    };
+    assert_eq_expected!(Severity::Error, diagnostic.severity(false));
+    assert_eq_expected!(
+        "other:garbage_collect",
+        &db.file(file).text(&db)[diagnostic.range]
+    );
+}
+
+#[test]
+fn w0047_typed_patterns_fail_explicitly_for_inclusion_and_exclusion() {
+    let (db, file) = fixture("-module(main).\nf() -> erlang:garbage_collect().\n");
+    let code = DiagnosticCode::NoGarbageCollect;
+    let typed = FunctionMatch::typed_mfa("erlang", "garbage_collect", vec![]);
+    for call_config in [
+        FunctionCallLinterConfig {
+            include: Some(vec![typed.clone()]),
+            exclude: None,
+        },
+        FunctionCallLinterConfig {
+            include: None,
+            exclude: Some(vec![typed]),
+        },
+    ] {
+        let mut lint = LintConfig::default();
+        lint.linters.insert(
+            code.clone(),
+            LinterConfig {
+                config: Some(LinterTraitConfig::FunctionCallLinterConfig(call_config)),
+                ..LinterConfig::default()
+            },
+        );
+        let config = DiagnosticsConfig::default()
+            .configure_diagnostics(&lint, &["W0047".to_owned()], &[])
+            .unwrap();
+        assert_eq_expected!(
+            Err(ExpandedLintError::UnsupportedMode(
+                "typed function-call lint patterns"
+            )),
+            native_diagnostics(&db, &config, &DiagnosticsTrigger::Cli, file).map(|_| ())
+        );
+    }
+}
+
+#[track_caller]
+fn check_w0053_parity(config: &DiagnosticsConfig, source: &str) {
+    let (db, fixture) = RootDatabase::with_fixture(source);
+    let file = fixture.file_id();
+    let diagnostics =
+        super::super::native_diagnostics(&db, config, &DiagnosticsTrigger::Cli, &Vec::new(), file);
+    let actual = convert_diagnostics_to_annotations(diagnostics.iter().cloned().collect());
+    let files = [FileAnnotations::new(&fixture, file, actual)];
+    assert_fixture_annotations(&db, source, fixture.files.len(), &files);
+    check_expanded_diagnostics(config, source);
+}
+
+#[test]
+fn w0014_legacy_and_expanded_agree_on_cross_node_calls() {
+    let source = r#"
+-module(main).
+-export([f/1]).
+-define(REMOTE(Node), rpc:call(Node, sample, ping, [])).
+f(Node) ->
+    spawn(fun() -> ok end),
+    spawn(Node, fun() -> ok end),
+%%  ^^^^^ error: W0014: Production code must not use cross node eval (e.g. `rpc:call()`)
+    ?REMOTE(Node),
+%%  ^^^^^^^^^^^^^ error: W0014: Production code must not use cross node eval (e.g. `rpc:call()`)
+    erpc:call(Node, sample, ping, []),
+%%  ^^^^^^^^^ error: W0014: Production code must not use cross node eval (e.g. `rpc:call()`)
+    other:call(Node, sample, ping, []),
+    % elp:ignore W0014
+    rpc:call(Node, sample, ping, []).
+"#;
+    let mut lint = LintConfig::default();
+    lint.linters.insert(
+        DiagnosticCode::CrossNodeEval,
+        LinterConfig {
+            config: Some(LinterTraitConfig::FunctionCallLinterConfig(
+                FunctionCallLinterConfig {
+                    include: Some(vec![FunctionMatch::m("erpc")]),
+                    ..FunctionCallLinterConfig::default()
+                },
+            )),
+            ..LinterConfig::default()
+        },
+    );
+    let config = DiagnosticsConfig::default()
+        .configure_diagnostics(&lint, &["W0014".to_owned()], &[])
+        .unwrap()
+        .set_include_fixes(false);
+    let (db, fixture) = RootDatabase::with_fixture(source);
+    let file = fixture.file_id();
+    let diagnostics =
+        super::super::native_diagnostics(&db, &config, &DiagnosticsTrigger::Cli, &Vec::new(), file);
+    let actual = convert_diagnostics_to_annotations(diagnostics.iter().cloned().collect());
+    let files = [FileAnnotations::new(&fixture, file, actual)];
+    assert_fixture_annotations(&db, source, fixture.files.len(), &files);
+    check_expanded_diagnostics(&config, source);
+}
+
+#[test]
+fn w0049_legacy_and_expanded_agree_on_set_constructors() {
+    let source = r#"
+//- /app/src/main.erl
+-module(main).
+-export([f/0]).
+-define(NEW(), sets:new()).
+f() ->
+    sets:new(),
+%%  ^^^^^^^^ warning: W0049: Prefer `[{version, 2}]` when constructing a set.
+    sets:from_list([]),
+%%  ^^^^^^^^^^^^^^ warning: W0049: Prefer `[{version, 2}]` when constructing a set.
+    ?NEW(),
+%%  ^^^^^^ warning: W0049: Prefer `[{version, 2}]` when constructing a set.
+    sets:new([{version, 2}]),
+    sets:from_list([], [{version, 2}]),
+    % elp:ignore W0049
+    sets:new().
+"#;
+    // Exercise positive matching even on OTP versions where v2 is the default.
+    let mut lint = LintConfig::default();
+    lint.linters.insert(
+        DiagnosticCode::SetsVersion2,
+        LinterConfig {
+            is_enabled: Some(true),
+            ..LinterConfig::default()
+        },
+    );
+    let config = DiagnosticsConfig::default()
+        .configure_diagnostics(&lint, &["W0049".to_owned()], &[])
+        .unwrap()
+        .set_include_fixes(false);
+    let (db, fixture) = RootDatabase::with_fixture(source);
+    let file = fixture.file_id();
+    let diagnostics =
+        super::super::native_diagnostics(&db, &config, &DiagnosticsTrigger::Cli, &Vec::new(), file);
+    let actual = convert_diagnostics_to_annotations(diagnostics.iter().cloned().collect());
+    let files = [FileAnnotations::new(&fixture, file, actual)];
+    assert_fixture_annotations(&db, source, fixture.files.len(), &files);
+    check_expanded_diagnostics(&config, source);
+}
+
+#[test]
+fn w0050_legacy_and_expanded_agree_on_size_calls() {
+    // The shared matcher also matches a local `size/1` today, even with
+    // auto-import disabled. Keep that Legacy behavior in this port.
+    let source = r#"
+//- /app/src/main.erl
+-module(main).
+-export([f/0]).
+-define(SIZE(X), erlang:size(X)).
+f() ->
+    erlang:size({}),
+%%  ^^^^^^^^^^^ warning: W0050: Avoid using the `size/1` BIF.
+    size(<<>>),
+%%  ^^^^ warning: W0050: Avoid using the `size/1` BIF.
+    ?SIZE({}),
+%%  ^^^^^^^^^ warning: W0050: Avoid using the `size/1` BIF.
+    other:size({}),
+    % elp:ignore W0050
+    erlang:size({}).
+//- /app/src/local_size.erl
+-module(local_size).
+-compile({no_auto_import, [size/1]}).
+-export([f/0]).
+f() -> {size({}), size({}, {})}.
+%%      ^^^^ warning: W0050: Avoid using the `size/1` BIF.
+size(_) -> ok.
+size(_, _) -> ok.
+//- /opt/lib/stdlib-3.17/src/erlang.erl otp_app:/opt/lib/stdlib-3.17
+-module(erlang).
+-export([size/1]).
+size(_) -> 42.
+"#;
+    let config = config(&["W0050"]).set_include_fixes(false);
+    let (legacy, fixture) = RootDatabase::with_fixture(source);
+    let (expanded, _) = ExpandedDatabase::with_fixture(source);
+    let files = fixture
+        .files
+        .iter()
+        .take(2)
+        .map(|&file| {
+            let legacy = super::super::native_diagnostics(
+                &legacy,
+                &config,
+                &DiagnosticsTrigger::Cli,
+                &Vec::new(),
+                file,
+            );
+            let expanded = native_diagnostics(&expanded, &config, &DiagnosticsTrigger::Cli, file)
+                .expect("W0050 must run on Expanded");
+            let legacy = convert_diagnostics_to_annotations(legacy.iter().cloned().collect());
+            let expanded = convert_diagnostics_to_annotations(expanded.iter().cloned().collect());
+            assert_eq!(
+                legacy, expanded,
+                "both backends must report the same findings"
+            );
+            FileAnnotations::new(&fixture, file, legacy)
+        })
+        .collect::<Vec<_>>();
+    assert_fixture_annotations(&legacy, source, fixture.files.len(), &files);
+}
+
+#[test]
+fn w0053_legacy_and_expanded_agree_on_static_targets_and_suppression() {
+    check_w0053_parity(
+        &config(&["W0053"]),
+        r#"
+//- /app/src/main.erl
+-module(main).
+-export([check/2]).
+-include("logging.hrl").
+check(Module, Function) ->
+    error_logger:error_msg("oops"),
+%%  ^^^^^^^^^^^^^^^^^^^^^^ error: W0053: The `error_logger` module is deprecated.
+%%                       | 💡 <suppression>
+    error_logger:warning_msg("~p", [oops]),
+%%  ^^^^^^^^^^^^^^^^^^^^^^^^ error: W0053: The `error_logger` module is deprecated.
+%%                         | 💡 <suppression>
+    error_msg("imported"),
+%%  ^^^^^^^^^^^^^^^^^^^^^ error: W0053: The `error_logger` module is deprecated.
+%%                      | 💡 <suppression>
+    ?LOG(),
+%%  ^^^^^^ error: W0053: The `error_logger` module is deprecated.
+%%       | 💡 <suppression>
+    {fun error_logger:error_msg/1,
+%%       ^^^^^^^^^^^^^^^^^^^^^^ error: W0053: The `error_logger` module is deprecated.
+%%                            | 💡 <suppression>
+     fun error_msg/1},
+%%   ^^^^^^^^^^^^^^^ error: W0053: The `error_logger` module is deprecated.
+%%                 | 💡 <suppression>
+    Module:error_msg("dynamic module"),
+    error_logger:Function("dynamic function"),
+%%  ^^^^^^^^^^^^^^^^^^^^^ error: W0053: The `error_logger` module is deprecated.
+%%                      | 💡 <suppression>
+    other:error_msg("other module"),
+    warning_msg("local"),
+    % elp:ignore W0053
+    error_logger:error_msg("suppressed").
+warning_msg(_) -> ok.
+//- /app/src/logging.hrl
+-import(error_logger, [error_msg/1]).
+-define(LOG(), error_logger:info_msg("macro")).
+//- /app/src/error_logger.erl
+-module(error_logger).
+-export([error_msg/1, warning_msg/2, info_msg/1]).
+error_msg(_) -> ok.
+warning_msg(_, _) -> ok.
+info_msg(_) -> ok.
+"#,
+    );
+}
+
+#[test]
+fn w0053_legacy_and_expanded_agree_on_configured_patterns_and_severity() {
+    let mut lint = LintConfig::default();
+    lint.linters.insert(
+        DiagnosticCode::NoErrorLogger,
+        LinterConfig {
+            severity: Some(Severity::Warning),
+            config: Some(LinterTraitConfig::FunctionCallLinterConfig(
+                FunctionCallLinterConfig {
+                    include: Some(vec![FunctionMatch::mfa("other", "error_msg", 1)]),
+                    exclude: Some(vec![FunctionMatch::mfa("error_logger", "error_msg", 1)]),
+                },
+            )),
+            ..LinterConfig::default()
+        },
+    );
+    let config = DiagnosticsConfig::default()
+        .configure_diagnostics(&lint, &["W0053".to_owned()], &[])
+        .unwrap()
+        .set_include_fixes(false);
+    check_w0053_parity(
+        &config,
+        r#"
+-module(main).
+-export([f/1]).
+f(Module) ->
+    error_logger:error_msg("excluded"),
+    error_logger:warning_msg("still included"),
+%%  ^^^^^^^^^^^^^^^^^^^^^^^^ warning: W0053: The `error_logger` module is deprecated.
+    other:error_msg("added"),
+%%  ^^^^^^^^^^^^^^^ warning: W0053: The `error_logger` module is deprecated.
+    other:error_msg(),
+    Module:error_msg("dynamic").
+"#,
+    );
+}
+
+#[test]
+fn w0053_preserves_test_file_and_test_section_policy() {
+    for (source, expected_default, expected_including_tests) in [
+        (
+            "//- /app/test/main_SUITE.erl extra:test\n-module(main_SUITE).\nf() -> error_logger:error_msg(\"test\").\n",
+            0,
+            1,
+        ),
+        (
+            "//- /app/src/main.erl macros:[TEST]\n-module(main).\nf() -> error_logger:error_msg(\"production\").\n-ifdef(TEST).\ng() -> error_logger:error_msg(\"test\").\n-endif.\n",
+            1,
+            2,
+        ),
+    ] {
+        for (include_tests, expected_count) in [
+            (None, expected_default),
+            (Some(true), expected_including_tests),
+        ] {
+            let mut lint = LintConfig::default();
+            lint.linters.insert(
+                DiagnosticCode::NoErrorLogger,
+                LinterConfig {
+                    include_tests,
+                    ..LinterConfig::default()
+                },
+            );
+            let config = DiagnosticsConfig::default()
+                .configure_diagnostics(&lint, &["W0053".to_owned()], &[])
+                .unwrap()
+                .set_include_fixes(false);
+            let (legacy, fixture) = RootDatabase::with_fixture(source);
+            let legacy = super::super::native_diagnostics(
+                &legacy,
+                &config,
+                &DiagnosticsTrigger::Cli,
+                &Vec::new(),
+                fixture.file_id(),
+            );
+            let (expanded, fixture) = ExpandedDatabase::with_fixture(source);
+            let expanded = native_diagnostics(
+                &expanded,
+                &config,
+                &DiagnosticsTrigger::Cli,
+                fixture.file_id(),
+            )
+            .expect("W0053 test policy is supported");
+            assert_eq_expected!(expected_count, legacy.normal.len());
+            assert_eq_expected!(expected_count, expanded.normal.len());
+            for (legacy, expanded) in legacy.normal.iter().zip(&expanded.normal) {
+                assert_eq!(
+                    (
+                        &legacy.code,
+                        &legacy.message,
+                        legacy.range,
+                        legacy.severity,
+                        legacy.cli_severity
+                    ),
+                    (
+                        &expanded.code,
+                        &expanded.message,
+                        expanded.range,
+                        expanded.severity,
+                        expanded.cli_severity
+                    ),
+                    "both backends apply the same test policy"
+                );
+            }
+        }
+    }
 }
 
 #[test]

@@ -9,182 +9,48 @@ on:
     # The website is built by build-website.yml.
     paths-ignore:
       - 'website/**'
-  release:
-    types: [published]
   workflow_dispatch: {}
 
-# Restrict the default GITHUB_TOKEN. Jobs needing more override this below.
+# A newer push to the same branch or pull request supersedes a running build.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Restrict the default GITHUB_TOKEN: this workflow only reads the repo.
 permissions:
   contents: read
 
-env:
-  EDB_VERSION: 1.0.0
-  ERLFMT_VERSION: 1.8.0
-
 jobs:
-  ci:
-    # Release runs attach binaries and the .vsix to the GitHub release.
-    permissions:
-      contents: write
+  # Every supported OTP version, on Linux x64.
+  otp-versions:
+    name: ci (${{ matrix.platform-arch }}, ${{ matrix.otp-version }})
     strategy:
       fail-fast: false
       matrix:
-        platform-arch: [ubuntu-22.04-x64, ubuntu-22.04-arm, macos-15-x64, macos-latest-arm, windows-2022-x64]
-        otp-version: ['27.3', '28.5', '29.1']
+        platform-arch: [ubuntu-22.04-x64]
+        otp-version: ['27.3', '28.5', '29.2']
         include:
-          - otp-version: '27.3'
-            brew-otp-version: 27
-            vscode-publish: true
-            choco-otp-version: 27.3.4
-          - otp-version: '28.5'
-            brew-otp-version: 28
-            vscode-publish: false
-            choco-otp-version: 28.5.0
-          - otp-version: '29.1'
-            brew-otp-version: 29
-            vscode-publish: false
-            choco-otp-version: 29.1.1
-          - platform-arch: ubuntu-22.04-x64
-            platform: ubuntu-22.04
+          - platform: ubuntu-22.04
             os: linux
             target: x86_64-unknown-linux-gnu
             vscode-target: linux-x64
-          - platform-arch: ubuntu-22.04-arm
-            platform: ubuntu-22.04-arm
-            os: linux
-            target: aarch64-unknown-linux-gnu
-            vscode-target: linux-arm64
-          - platform-arch: macos-15-x64
-            platform: macos-15-intel
-            os: macos
-            target: x86_64-apple-darwin
-            vscode-target: darwin-x64
-          - platform-arch: macos-latest-arm
-            platform: macos-latest
-            os: macos
-            target: aarch64-apple-darwin
-            vscode-target: darwin-arm64
-          - platform-arch: windows-2022-x64
-            platform: windows-2022
-            os: windows
-            target: x86_64-pc-windows-msvc
-            vscode-target: win32-x64
     runs-on: ${{ matrix.platform }}
-    steps:
+    steps: &ci-steps
       - name: Checkout erlang-language-platform
         uses: "actions/checkout@v6"
-      - name: Set up GraalVM
-        uses: graalvm/setup-graalvm@v1
-        with:
-          # 17.0.12 is the last Oracle GraalVM for JDK 17 under the GFTC;
-          # asking for '17' resolves to it with a warning.
-          java-version: '17.0.12'
-          distribution: 'graalvm'
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Set up SBT
-        uses: sbt/setup-sbt@v1
-        with:
-          sbt-runner-version: 1.10.10
-      - name: Set up rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          target: ${{ matrix.target }}
-          components: rustfmt
-      - name: Set up cross-compiler
-        if: matrix.platform-arch == 'ubuntu-22.04-arm'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y crossbuild-essential-arm64
-      # buck2's prebuilt -gnu binaries are now built on a very recent Ubuntu and
-      # link against glibc 2.38/2.39, which the ubuntu-22.04 runners (glibc 2.35)
-      # do not provide. Install the statically-linked musl build instead, which
-      # has no glibc dependency. The test projects use buck2's bundled prelude
-      # (see test/test_projects/.buckconfig), so no prelude checkout is needed.
-      - name: Install Buck2 (Linux, static musl build)
-        if: matrix.os == 'linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          case "${{ matrix.target }}" in
-            x86_64-unknown-linux-gnu)  buck2_target=x86_64-unknown-linux-musl ;;
-            aarch64-unknown-linux-gnu) buck2_target=aarch64-unknown-linux-musl ;;
-            *) echo "unexpected buck2 target: ${{ matrix.target }}" >&2; exit 1 ;;
-          esac
-          mkdir -p "$HOME/.buck2-bin"
-          curl --location --silent --show-error --fail --retry 5 \
-            "https://github.com/facebook/buck2/releases/download/latest/buck2-${buck2_target}.zst" \
-            -o "$HOME/.buck2-bin/buck2.zst"
-          zstd -d "$HOME/.buck2-bin/buck2.zst" -o "$HOME/.buck2-bin/buck2"
-          chmod +x "$HOME/.buck2-bin/buck2"
-          echo "$HOME/.buck2-bin" >> "$GITHUB_PATH"
-      - name: Verify Buck2 (Linux)
-        if: matrix.os == 'linux'
-        shell: bash
-        run: buck2 --version
-      # macOS/Windows prebuilt buck2 binaries have no glibc issue, so use the
-      # upstream action there.
-      - name: Install Buck2 (macOS/Windows)
-        if: matrix.os != 'linux'
-        uses: dtolnay/install-buck2@latest
-      # The arm64 runner image (since ~2026-05-31) reports ImageOS=ubuntu22-arm64,
-      # which erlef/setup-beam's OS map does not recognise (it only knows ubuntu22 /
-      # ubuntu24, with the arch chosen separately). Override it back to the
-      # recognised value so setup-beam fetches the arm64 OTP build as it did before.
-      - name: Work around setup-beam ImageOS mapping on arm runner
-        if: matrix.platform-arch == 'ubuntu-22.04-arm'
-        run: echo "ImageOS=ubuntu22" >> "$GITHUB_ENV"
-        shell: bash
-      - id: setup-erlang
-        uses: ./.github/actions/setup-erlang
+      - uses: ./.github/actions/build-elp
         with:
           os: ${{ matrix.os }}
+          target: ${{ matrix.target }}
           otp-version: ${{ matrix.otp-version }}
-          brew-otp-version: ${{ matrix.brew-otp-version}}
-      - name: Assemble eqwalizer.jar (No Windows)
-        if: matrix.os != 'windows'
-        working-directory: eqwalizer/eqwalizer
-        run: "sbt assembly"
-      - name: Assemble eqwalizer.jar (Windows Only)
-        if: matrix.os == 'windows'
-        working-directory: eqwalizer\eqwalizer
-        run: "sbt assembly"
-        shell: bash
-      - name: Assemble eqwalizer binary (No Windows)
-        if: matrix.os != 'windows'
-        working-directory: eqwalizer/eqwalizer
-        run: 'native-image -H:IncludeResources=application.conf --no-server --no-fallback -jar target/scala-3.6.4/eqwalizer.jar eqwalizer'
-      - name: Assemble eqwalizer binary (Windows Only)
-        if: matrix.os == 'windows'
-        working-directory: eqwalizer\eqwalizer
-        run: 'native-image -H:IncludeResources=application.conf --no-server --no-fallback -jar target\scala-3.6.4\eqwalizer.jar eqwalizer'
       - name: Ensure elp is formatted
         run: 'cargo fmt -- --check'
-      - name: Configure Environment (No Windows)
-        if: matrix.os != 'windows'
-        run: |
-          echo "EQWALIZER_DIR=${{ github.workspace }}/eqwalizer/eqwalizer" >> $GITHUB_ENV
-          echo "ELP_EQWALIZER_PATH=${{ github.workspace }}/eqwalizer/eqwalizer/eqwalizer" >> $GITHUB_ENV
-      - name: Configure Environment (Windows Only)
-        if: matrix.os == 'windows'
-        run: |
-          echo "EQWALIZER_DIR=${{ github.workspace }}\eqwalizer\eqwalizer" >> $env:GITHUB_ENV
-          echo "ELP_EQWALIZER_PATH=${{ github.workspace }}\eqwalizer\eqwalizer\eqwalizer.exe" >> $env:GITHUB_ENV
+      - uses: ./.github/actions/setup-buck2
+        with:
+          os: ${{ matrix.os }}
+          target: ${{ matrix.target }}
       - name: Test elp
-        # Do not run the tests in case of cross-compilation or on Windows
-        if: matrix.platform-arch != 'macos-latest-arm' && matrix.os != 'windows'
         run: 'cargo test --workspace --target ${{ matrix.target }}'
-      - name: Build elp (No Windows)
-        if: matrix.os != 'windows'
-        run: 'cargo build --release  --target ${{ matrix.target }} --config target.aarch64-unknown-linux-gnu.linker=\"aarch64-linux-gnu-gcc\"'
-      - name: Build elp (Windows Only)
-        if: matrix.os == 'windows'
-        run: 'cargo build --release --target ${{ matrix.target }} --no-default-features'
-      - name: Add elp to path (No Windows)
-        if: matrix.os != 'windows'
-        run: 'echo "$GITHUB_WORKSPACE/target/${{ matrix.target}}/release" >> $GITHUB_PATH'
-      - name: Add elp to path (Windows Only)
-        if: matrix.os == 'windows'
-        run: '"$env:GITHUB_WORKSPACE\target\${{ matrix.target }}\release" | Out-File -FilePath "$env:GITHUB_PATH" -Append'
       - name: Upload elp binary (No Windows)
         if: matrix.os != 'windows'
         uses: "actions/upload-artifact@v6"
@@ -209,113 +75,16 @@ jobs:
         with:
           name: eqwalizer-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}
           path: .\eqwalizer\eqwalizer\eqwalizer.exe
-      # The tarball is named after the release asset it becomes: the upload
-      # action names each asset after the file's basename.
-      - name: Make elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz (No Windows)
-        if: matrix.os != 'windows'
-        run: 'tar -zcvf elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz -C target/${{ matrix.target}}/release/ elp'
-      - name: Make elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz (Windows Only)
-        if: matrix.os == 'windows'
-        run: 'tar -zcvf elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz -C target\${{ matrix.target}}\release elp.exe'
-      # `overwrite_files` (the default) replaces an asset that is already
-      # attached, so re-running a release workflow does not die here the way
-      # actions/upload-release-asset did with a 422 Validation Failed.
-      - name: Upload release elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz
-        if: ${{ github.event_name == 'release' }}
-        uses: "softprops/action-gh-release@v3"
+      - uses: ./.github/actions/package-extension
         with:
-          tag_name: ${{ github.event.release.tag_name }}
-          files: elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.tar.gz
-          fail_on_unmatched_files: true
-      - name: Setup Node
-        uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - name: Install VSCE
-        run: npm install -g vsce
-      - name: Install OVSX
-        run: npm install -g ovsx
-      - name: Prepare VS Code Extension to host binaries (No Windows)
-        if: matrix.os != 'windows'
-        run: mkdir -p editors/code/bin
-      - name: Prepare VS Code Extension to host binaries (Windows Only)
-        if: matrix.os == 'windows'
-        run: if not exist "editors\code\bin" mkdir "editors\code\bin"
-        shell: cmd
-      - name: Fetch EDB ${{ env.EDB_VERSION }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl --location --silent --show-error --fail --retry 5 \
-            "https://github.com/WhatsApp/edb/releases/download/${EDB_VERSION}/edb-${EDB_VERSION}.tar.gz" \
-            -o edb.tar.gz
-          mkdir -p edb
-          tar -xzf edb.tar.gz -C edb --strip-components=1
-      # The launcher requires OTP 28+ and bash.
-      - name: Verify EDB
-        if: matrix.os != 'windows' && matrix.otp-version != '27.3'
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Without a subcommand, edb prints its usage and exits 1.
-          usage=$(./edb/edb || true)
-          grep -q 'Usage:' <<<"$usage"
-      - name: Package EDB into VS Code Extension
-        shell: bash
-        run: cp -R edb/. editors/code/bin/
-      - name: Build erlfmt ${{ env.ERLFMT_VERSION }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          curl --location --silent --show-error --fail --retry 5 \
-            "https://repo.hex.pm/tarballs/erlfmt-${ERLFMT_VERSION}.tar" \
-            -o erlfmt.tar
-          mkdir -p erlfmt
-          tar -xOf erlfmt.tar contents.tar.gz | tar -xz -C erlfmt
-          cd erlfmt
-          if [ "$RUNNER_OS" = "Windows" ]; then rebar3.cmd as release escriptize; else rebar3 as release escriptize; fi
-          escript _build/release/bin/erlfmt --version | grep -q "erlfmt version ${ERLFMT_VERSION}"
-      - name: Package erlfmt into VS Code Extension
-        shell: bash
-        run: cp erlfmt/_build/release/bin/erlfmt editors/code/bin/
-      - name: Package eqWAlizer binary into VS Code Extension (No Windows)
-        if: matrix.os != 'windows'
-        run: cp eqwalizer/eqwalizer/eqwalizer editors/code/bin
-      - name: Package eqWAlizer binary into VS Code Extension (Windows Only)
-        if: matrix.os == 'windows'
-        run: cp eqwalizer\eqwalizer\eqwalizer.exe editors\code\bin
-      - name: Package ELP binary into VS Code Extension (No Windows)
-        if: matrix.os != 'windows'
-        run: cp target/${{ matrix.target}}/release/elp editors/code/bin
-      - name: Package ELP binary into VS Code Extension (Windows Only)
-        if: matrix.os == 'windows'
-        run: cp target\${{ matrix.target}}\release\elp.exe editors\code\bin
-      - name: Ensure binaries are executable
-        run: chmod -R +x editors/code/bin
-      - name: npm install
-        working-directory: editors/code
-        run: npm install
-      - name: npm run compile
-        working-directory: editors/code
-        run: npm run compile
+          os: ${{ matrix.os }}
+          target: ${{ matrix.target }}
+          vscode-target: ${{ matrix.vscode-target }}
+          otp-version: ${{ matrix.otp-version }}
       - name: Test VS Code Extension
         if: matrix.platform-arch == 'ubuntu-22.04-x64'
         working-directory: editors/code
         run: xvfb-run -a npm test
-      - name: Package Extension
-        working-directory: editors/code
-        run: vsce package --target ${{ matrix.vscode-target }}
-      - name: Rename Package
-        working-directory: editors/code
-        run: mv erlang-language-platform-*.vsix erlang-language-platform.vsix
-      - name: Check EDB is bundled in the extension (No Windows)
-        if: matrix.os != 'windows'
-        working-directory: editors/code
-        run: test "$(unzip -Z1 erlang-language-platform.vsix | grep -cE '^extension/bin/(otp-2[89]/)?edb$')" -eq 3
-      - name: Check erlfmt is bundled in the extension (No Windows)
-        if: matrix.os != 'windows'
-        working-directory: editors/code
-        run: unzip -Z1 erlang-language-platform.vsix | grep -qx 'extension/bin/erlfmt'
       - name: Upload Extension (No Windows)
         if: matrix.os != 'windows'
         uses: "actions/upload-artifact@v6"
@@ -328,26 +97,26 @@ jobs:
         with:
           name: elp-${{ matrix.os}}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.vsix
           path: editors\code\erlang-language-platform.vsix
-      # The asset is named after the file's basename, and
-      # erlang-language-platform.vsix keeps its name for the vsce/ovsx publish
-      # steps below, so copy it to the asset name rather than renaming it.
-      - name: Copy Extension Package to its release asset name
-        if: ${{ github.event_name == 'release' }}
-        working-directory: editors/code
-        shell: bash
-        run: 'cp erlang-language-platform.vsix elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.vsix'
-      - name: Upload Extension Package
-        if: ${{ github.event_name == 'release' }}
-        uses: "softprops/action-gh-release@v3"
-        with:
-          tag_name: ${{ github.event.release.tag_name }}
-          files: editors/code/elp-${{ matrix.os }}-${{ matrix.target }}-otp-${{ matrix.otp-version }}.vsix
-          fail_on_unmatched_files: true
-      - name: Publish extension to marketplace
-        working-directory: editors/code
-        if: ${{ github.event_name == 'release' && matrix.vscode-publish && matrix.os != 'windows' }}
-        run: vsce publish -p ${{ secrets.VSCE_PAT }} --packagePath erlang-language-platform.vsix
-      - name: Publish extension to OpenVSX marketplace
-        working-directory: editors/code
-        if: ${{ github.event_name == 'release' && matrix.vscode-publish && matrix.os != 'windows' }}
-        run: ovsx publish -p ${{ secrets.OVSX_PAT }} --packagePath erlang-language-platform.vsix
+
+  # Apple silicon macOS and Windows, on the latest OTP version. Linux arm64 and
+  # Intel macOS are only built by release.yml.
+  platforms:
+    name: ci (${{ matrix.platform-arch }}, ${{ matrix.otp-version }})
+    strategy:
+      fail-fast: false
+      matrix:
+        platform-arch: [macos-latest-arm, windows-2022-x64]
+        otp-version: ['29.2']
+        include:
+          - platform-arch: macos-latest-arm
+            platform: macos-latest
+            os: macos
+            target: aarch64-apple-darwin
+            vscode-target: darwin-arm64
+          - platform-arch: windows-2022-x64
+            platform: windows-2022
+            os: windows
+            target: x86_64-pc-windows-msvc
+            vscode-target: win32-x64
+    runs-on: ${{ matrix.platform }}
+    steps: *ci-steps

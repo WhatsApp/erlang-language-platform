@@ -142,6 +142,27 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_macro_in_macro_generated_function() {
+        // The macro call's argument is lowered into both clauses, but is
+        // reported once.
+        let config = DiagnosticsConfig::default()
+            .enable(DiagnosticCode::HirUnresolvedMacro)
+            .disable(DiagnosticCode::UndefinedFunction);
+        check_diagnostics_with_config(
+            config,
+            r#"
+            -module(main).
+            -define(P(_X), p(a) -> ok; p(b) -> ?UNDEFINED_IN_CLAUSE).
+            %%                                 ^^^^^^^^^^^^^^^^^^^^ warning: W0057: undefined macro 'UNDEFINED_IN_CLAUSE'
+            %%                                                    | 💡 <suppression>
+            ?P(?UNDEFINED_IN_ARG).
+            %% ^^^^^^^^^^^^^^^^^ warning: W0057: undefined macro 'UNDEFINED_IN_ARG'
+            %%                 | 💡 <suppression>
+            "#,
+        );
+    }
+
+    #[test]
     fn unresolved_macro_with_arity() {
         let config = DiagnosticsConfig::default()
             .enable(DiagnosticCode::HirUnresolvedMacro)

@@ -10,6 +10,8 @@
 
 //! Simple logger that logs using lsp logs using `env_logger` filter syntax
 
+use std::sync::Arc;
+
 use crossbeam_channel::Sender;
 use elp_log::Builder;
 use elp_log::Filter;
@@ -47,9 +49,12 @@ impl ReconfigureLog for LspLogger {
         &self.filter
     }
 
-    fn reconfigure(&mut self, mut filter: Builder) {
+    fn reconfigured(&self, mut filter: Builder) -> Arc<dyn ReconfigureLog> {
         filter_server_logs(&mut filter);
-        self.filter = filter.build();
+        Arc::new(Self {
+            filter: filter.build(),
+            sender: self.sender.clone(),
+        })
     }
 
     fn write(&self, record: &log::Record) {
@@ -65,7 +70,7 @@ impl ReconfigureLog for LspLogger {
 
         let params = LogMessageParams { kind: typ, message };
         let not = lsp_server::Notification::new(LogMessageNotification::METHOD.to_string(), params);
-        self.sender.send(not.into()).unwrap();
+        let _ = self.sender.send(not.into());
     }
 
     fn flush(&self) {}
@@ -92,7 +97,7 @@ mod tests {
         let lsp_logger = LspLogger::new(sender, None);
 
         let logger = Logger::default();
-        logger.register_logger("test", Box::new(lsp_logger));
+        logger.register_logger("test", Arc::new(lsp_logger));
         logger.install();
 
         log::error!("An error occured!");

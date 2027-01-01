@@ -198,8 +198,10 @@ impl EqwalizerExe {
         } else {
             let extension = env!("ELP_EQWALIZER_EXT").to_string();
             let eqwalizer_src = include_bytes!(env!("ELP_EQWALIZER_PATH"));
+            let suffix = if extension == "exe" { ".exe" } else { "" };
             let mut temp_file = Builder::new()
                 .prefix("eqwalizer")
+                .suffix(suffix)
                 .tempfile()
                 .expect("eqwalizer temp executable should be writable");
             temp_file
@@ -238,7 +240,7 @@ impl EqwalizerExe {
                 env!("ELP_EQWALIZER_JAVA").into(),
                 vec!["-Xss40M".into(), "-jar".into(), path.into()],
             ),
-            "" => (path, vec![]),
+            "" | "exe" => (path, vec![]),
             _ => panic!("Unknown eqwalizer executable {path:?}"),
         };
 
@@ -441,8 +443,13 @@ fn get_module_diagnostics(
         .ok_or(anyhow::Error::msg(format!(
             "no eqWAlizer handle for module {module}"
         )))?;
+    let is_test = db
+        .module_index(project)
+        .file_for_module(&ModuleName::new(&module))
+        .and_then(|file_id| db.is_test_suite_or_test_helper(file_id))
+        .unwrap_or(false);
     let mut handle = handle_mutex.lock();
-    handle.send(&MsgToEqWAlizer::ELPEnteringModule, db)?;
+    handle.send(&MsgToEqWAlizer::ELPEnteringModule { is_test }, db)?;
     match serve_eqwalizer(&mut handle, db, project, |msg, handle| match msg {
         MsgFromEqWAlizer::ValidateType { ty } => {
             log::debug!("received from eqwalizer: ValidateType");

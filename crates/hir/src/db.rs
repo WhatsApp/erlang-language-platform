@@ -30,8 +30,8 @@ use crate::DefMap;
 use crate::DefineId;
 use crate::FormList;
 use crate::FunctionBody;
-use crate::FunctionClauseBody;
 use crate::FunctionClauseId;
+use crate::FunctionFormBody;
 use crate::ImplicitCall;
 use crate::InFile;
 use crate::InFileAstPtr;
@@ -73,25 +73,16 @@ pub trait DefDatabase:
 
     fn file_form_list_interned(&self, fid: InternedFileId) -> Arc<FormList>;
 
-    fn function_body_with_source(
-        &self,
-        function_id: InFile<FunctionDefId>,
-    ) -> (Arc<FunctionBody>, Vec<Arc<BodySourceMap>>);
-
-    fn function_body_with_source_interned(
-        &self,
-        fid: crate::InternedInFileFunctionDef,
-    ) -> (Arc<FunctionBody>, Vec<Arc<BodySourceMap>>);
-
-    fn function_clause_body_with_source(
+    /// Lowered HIR and source map for one written function form.
+    fn function_form_body_with_source(
         &self,
         function_clause_id: InFile<FunctionClauseId>,
-    ) -> (Arc<FunctionClauseBody>, Arc<BodySourceMap>);
+    ) -> (Arc<FunctionFormBody>, Arc<BodySourceMap>);
 
-    fn function_clause_body_with_source_interned(
+    fn function_form_body_with_source_interned(
         &self,
         fid: crate::InternedInFileFunctionClause,
-    ) -> (Arc<FunctionClauseBody>, Arc<BodySourceMap>);
+    ) -> (Arc<FunctionFormBody>, Arc<BodySourceMap>);
 
     fn record_body_with_source(
         &self,
@@ -181,15 +172,15 @@ pub trait DefDatabase:
 
     fn function_body_interned(&self, fid: crate::InternedInFileFunctionDef) -> Arc<FunctionBody>;
 
-    fn function_clause_body(
+    fn function_form_body(
         &self,
         function_clause_id: InFile<FunctionClauseId>,
-    ) -> Arc<FunctionClauseBody>;
+    ) -> Arc<FunctionFormBody>;
 
-    fn function_clause_body_interned(
+    fn function_form_body_interned(
         &self,
         fid: crate::InternedInFileFunctionClause,
-    ) -> Arc<FunctionClauseBody>;
+    ) -> Arc<FunctionFormBody>;
     fn type_body(&self, type_alias_id: InFile<TypeAliasId>) -> Arc<TypeBody>;
     fn type_body_interned(&self, fid: crate::InternedInFileTypeAlias) -> Arc<TypeBody>;
 
@@ -328,7 +319,7 @@ pub trait DefDatabase:
     fn def_map_local_interned(&self, fid: InternedFileId) -> Arc<DefMap>;
 
     /// Returns the macro names defined externally (e.g., via `-D` command line flags)
-    /// for a given file, based on its application's configuration.
+    /// for a given file, in sorted order, based on its application's configuration.
     fn file_external_defines(&self, file_id: FileId) -> Arc<Vec<Name>>;
 
     fn file_external_defines_interned(&self, fid: InternedFileId) -> Arc<Vec<Name>>;
@@ -351,32 +342,18 @@ where
         file_form_list_interned_tracked(self, fid)
     }
 
-    fn function_body_with_source(
-        &self,
-        function_id: InFile<FunctionDefId>,
-    ) -> (Arc<FunctionBody>, Vec<Arc<BodySourceMap>>) {
-        FunctionBody::function_body_with_source_dispatch(self, function_id)
-    }
-
-    fn function_body_with_source_interned(
-        &self,
-        fid: crate::InternedInFileFunctionDef,
-    ) -> (Arc<FunctionBody>, Vec<Arc<BodySourceMap>>) {
-        function_body_with_source_interned_tracked(self, fid)
-    }
-
-    fn function_clause_body_with_source(
+    fn function_form_body_with_source(
         &self,
         function_clause_id: InFile<FunctionClauseId>,
-    ) -> (Arc<FunctionClauseBody>, Arc<BodySourceMap>) {
-        FunctionClauseBody::function_clause_body_with_source_dispatch(self, function_clause_id)
+    ) -> (Arc<FunctionFormBody>, Arc<BodySourceMap>) {
+        FunctionFormBody::function_form_body_with_source_dispatch(self, function_clause_id)
     }
 
-    fn function_clause_body_with_source_interned(
+    fn function_form_body_with_source_interned(
         &self,
         fid: crate::InternedInFileFunctionClause,
-    ) -> (Arc<FunctionClauseBody>, Arc<BodySourceMap>) {
-        function_clause_body_with_source_interned_tracked(self, fid)
+    ) -> (Arc<FunctionFormBody>, Arc<BodySourceMap>) {
+        function_form_body_with_source_interned_tracked(self, fid)
     }
 
     fn record_body_with_source(
@@ -503,21 +480,21 @@ where
     }
 
     fn function_body_interned(&self, fid: crate::InternedInFileFunctionDef) -> Arc<FunctionBody> {
-        function_body_inner(self, fid)
+        function_body_interned_tracked(self, fid)
     }
 
-    fn function_clause_body(
+    fn function_form_body(
         &self,
         function_clause_id: InFile<FunctionClauseId>,
-    ) -> Arc<FunctionClauseBody> {
-        function_clause_body_dispatch(self, function_clause_id)
+    ) -> Arc<FunctionFormBody> {
+        function_form_body_dispatch(self, function_clause_id)
     }
 
-    fn function_clause_body_interned(
+    fn function_form_body_interned(
         &self,
         fid: crate::InternedInFileFunctionClause,
-    ) -> Arc<FunctionClauseBody> {
-        function_clause_body_inner(self, fid)
+    ) -> Arc<FunctionFormBody> {
+        function_form_body_inner(self, fid)
     }
 
     fn type_body(&self, type_alias_id: InFile<TypeAliasId>) -> Arc<TypeBody> {
@@ -765,19 +742,11 @@ fn file_form_list_interned_tracked(db: &dyn DefDatabase, fid: InternedFileId) ->
 }
 
 #[salsa::tracked(returns(clone))]
-fn function_body_with_source_interned_tracked(
-    db: &dyn DefDatabase,
-    fid: crate::InternedInFileFunctionDef,
-) -> (Arc<FunctionBody>, Vec<Arc<BodySourceMap>>) {
-    FunctionBody::function_body_with_source_inner(db, fid)
-}
-
-#[salsa::tracked(returns(clone))]
-fn function_clause_body_with_source_interned_tracked(
+fn function_form_body_with_source_interned_tracked(
     db: &dyn DefDatabase,
     fid: crate::InternedInFileFunctionClause,
-) -> (Arc<FunctionClauseBody>, Arc<BodySourceMap>) {
-    FunctionClauseBody::function_clause_body_with_source_inner(db, fid)
+) -> (Arc<FunctionFormBody>, Arc<BodySourceMap>) {
+    FunctionFormBody::function_form_body_with_source_inner(db, fid)
 }
 
 #[salsa::tracked(returns(clone))]
@@ -931,31 +900,30 @@ fn function_body_dispatch(
 }
 
 #[salsa::tracked(returns(clone))]
-fn function_body_inner(
+fn function_body_interned_tracked(
     db: &dyn DefDatabase,
     fid: crate::InternedInFileFunctionDef,
 ) -> Arc<FunctionBody> {
-    let function_id = fid.value(db);
-    db.function_body_with_source(function_id).0
+    FunctionBody::function_body_inner(db, fid)
 }
 
-fn function_clause_body_dispatch(
+fn function_form_body_dispatch(
     db: &dyn DefDatabase,
     function_clause_id: InFile<FunctionClauseId>,
-) -> Arc<FunctionClauseBody> {
-    db.function_clause_body_interned(crate::InternedInFileFunctionClause::new(
+) -> Arc<FunctionFormBody> {
+    db.function_form_body_interned(crate::InternedInFileFunctionClause::new(
         db,
         function_clause_id,
     ))
 }
 
 #[salsa::tracked(returns(clone))]
-fn function_clause_body_inner(
+fn function_form_body_inner(
     db: &dyn DefDatabase,
     fid: crate::InternedInFileFunctionClause,
-) -> Arc<FunctionClauseBody> {
+) -> Arc<FunctionFormBody> {
     let function_clause_id = fid.value(db);
-    db.function_clause_body_with_source(function_clause_id).0
+    db.function_form_body_with_source(function_clause_id).0
 }
 
 fn type_body_dispatch(db: &dyn DefDatabase, type_alias_id: InFile<TypeAliasId>) -> Arc<TypeBody> {
@@ -1069,5 +1037,6 @@ fn file_external_defines_inner(db: &dyn DefDatabase, fid: InternedFileId) -> Arc
         }));
     }
 
+    names.sort_unstable();
     Arc::new(names)
 }

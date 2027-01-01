@@ -8,12 +8,18 @@
  * above-listed licenses.
  */
 
+use std::any::Any;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str;
+use std::sync::Arc;
 use std::thread;
 
+use anyhow::Context;
 use anyhow::Result;
+use anyhow::anyhow;
 use anyhow::bail;
 use clap::ValueHint;
 use clap_complete::engine::ArgValueCompleter;
@@ -26,18 +32,23 @@ use elp::convert;
 use elp::memory_usage::MemoryUsage;
 use elp::otp_file_to_ignore;
 use elp::sort_by_file_size_descending;
+use elp_ast_grep::AstGrepPattern;
+use elp_ast_grep::AstGrepRule;
 use elp_eqwalizer::Mode;
 use elp_ide::Analysis;
 use elp_ide::AnalysisHost;
+use elp_ide::TextRange;
+use elp_ide::TextSize;
 use elp_ide::diagnostics;
+use elp_ide::diagnostics::AstGrepSearch;
 use elp_ide::diagnostics::DiagnosticsConfig;
 use elp_ide::diagnostics::LintConfig;
 use elp_ide::diagnostics::LintsFromConfig;
 use elp_ide::diagnostics::MatchSsr;
 use elp_ide::diagnostics::SsrPattern;
+use elp_ide::diff::diff_from_textedit;
 use elp_ide::elp_ide_db::DiagnosticCode;
 use elp_ide::elp_ide_db::LineCol;
-use elp_ide::elp_ide_db::elp_base_db::AbsPath;
 use elp_ide::elp_ide_db::elp_base_db::FileId;
 use elp_ide::elp_ide_db::elp_base_db::ModuleName;
 use elp_ide::elp_ide_db::elp_base_db::Project;
@@ -99,6 +110,42 @@ pub struct Ssr {
     )]
     pub format: Format,
 
+    #[arg(
+        long,
+        hide = true,
+        conflicts_with_all = ["ast_grep", "ast_grep_rules", "dump_config"],
+        help = "Include expanded expression captures and searched-file records in SSR JSON"
+    )]
+    pub expand_captures: bool,
+
+    /// Search with ast-grep patterns (`$NAME`, `$$$NAME`) instead of SSR patterns.
+    /// They match the source as written: macros are not expanded.
+    #[arg(
+        long = "ast-grep",
+        conflicts_with_all = ["macro_strategy", "paren_strategy", "dump_config"]
+    )]
+    pub ast_grep: bool,
+
+    /// Search with the ast-grep YAML rules in FILE
+    /// (https://ast-grep.github.io/reference/yaml.html). Implies `--ast-grep`.
+    #[arg(
+        long = "ast-grep-rule",
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath,
+        conflicts_with_all = ["macro_strategy", "paren_strategy", "dump_config"]
+    )]
+    pub ast_grep_rules: Vec<PathBuf>,
+
+    /// Rewrite each match of the ast-grep patterns with TEMPLATE, in which
+    /// metavariables stand for what they matched. Rules rewrite with their
+    /// `fix`. Rewrites are shown as a diff unless `--apply` is given.
+    #[arg(long, value_name = "TEMPLATE")]
+    pub rewrite: Option<String>,
+
+    /// Write the rewrites to the files instead of showing them.
+    #[arg(long)]
+    pub apply: bool,
+
     /// Macro expansion strategy (default: expand)
     #[arg(long = "macros", value_name = "STRATEGY")]
     pub macro_strategy: Option<MacroStrategyArg>,
@@ -141,8 +188,8 @@ pub struct Ssr {
 
     /// SSR specs to use. Each accepts `PATTERN`, `ssr: PATTERN.`, or
     /// `LABEL:ssr: PATTERN.` forms; the LABEL surfaces as `patternLabel` in
-    /// JSON output.
-    #[arg(value_name = "SSR_SPECS", required = true)]
+    /// JSON output. With `--ast-grep`, each is an ast-grep pattern.
+    #[arg(value_name = "SSR_SPECS", required_unless_present = "ast_grep_rules")]
     pub ssr_specs: Vec<String>,
 }
 
@@ -152,6 +199,14 @@ fn parse_macro_strategy(macro_strategy: Option<MacroStrategyArg>) -> MacroStrate
         Some(MacroStrategyArg::Expand) | None => MacroStrategy::Expand,
         Some(MacroStrategyArg::VisibleExpand) => MacroStrategy::ExpandButIncludeMacroCall,
     }
+}
+
+/// How each file is searched.
+#[derive(Clone)]
+enum Searcher {
+    /// The SSR patterns, as ad-hoc lints of this config.
+    Ssr(DiagnosticsConfig),
+    AstGrep(Arc<AstGrepSearch>),
 }
 
 impl Ssr {
@@ -210,6 +265,107 @@ pub fn run_ssr_command(
     let start_time = timer.start_time();
     let memory_start = MemoryUsage::now();
 
+    let is_ast_grep = args.ast_grep || !args.ast_grep_rules.is_empty();
+    if args.expand_captures
+        && (!matches!(args.format, Format::Json | Format::ImplicitJson)
+            || matches!(
+                args.macro_strategy,
+                Some(MacroStrategyArg::NoExpand | MacroStrategyArg::VisibleExpand)
+            ))
+    {
+        bail!("--expand-captures requires JSON output and --macros expand");
+    }
+    if args.rewrite.is_some() && !is_ast_grep {
+        bail!("--rewrite needs --ast-grep or --ast-grep-rule: SSR patterns have no rewrites");
+    }
+    if args.rewrite.is_some() && args.ssr_specs.is_empty() {
+        bail!("--rewrite needs an ast-grep pattern to rewrite: rules rewrite with their `fix`");
+    }
+    if args.apply && !is_ast_grep {
+        bail!("--apply needs --ast-grep or --ast-grep-rule: SSR patterns have no rewrites");
+    }
+    let searcher = if is_ast_grep {
+        Searcher::AstGrep(Arc::new(ast_grep_search(args)?))
+    } else {
+        let diagnostics_config = ssr_diagnostics_config(args)?;
+        if args.dump_config {
+            let result = toml::to_string::<LintsFromConfig>(
+                &diagnostics_config
+                    .ad_hoc_lints()
+                    .cloned()
+                    .unwrap_or_default(),
+            )?;
+            // This is a subsection of .elp_lint.toml, add subsection prefix
+            let result = result.replace("[[lints]]", "[[ad_hoc_lints.lints]]");
+            writeln!(cli, "\n# Add this to your .elp_lint.toml")?;
+            writeln!(cli, "{}", result)?;
+            return Ok(());
+        }
+        Searcher::Ssr(diagnostics_config)
+    };
+
+    // Load the project
+    let mut loaded = load_project(args, cli, query_config)?;
+    telemetry::report_elapsed_time("ssr operational", start_time);
+    #[cfg(buck_build)]
+    let operation = timer.start_operation();
+
+    let r = run_ssr(cli, &mut loaded, &searcher, args, use_color);
+
+    #[cfg(buck_build)]
+    timer.report_done("ssr done", Default::default(), Some(operation.finish()));
+
+    let memory_end = MemoryUsage::now();
+    let memory_used = memory_end - memory_start;
+
+    // Print memory usage at the end if requested and format is normal
+    if args.is_format_normal() && args.report_system_stats {
+        let (analysis_host, file_map) = loaded.into_parts();
+        print_memory_usage(analysis_host, file_map, cli)?;
+        writeln!(cli, "{}", memory_used)?;
+    }
+    r
+}
+
+/// Compiles the ast-grep patterns and loads the ast-grep rule files.
+fn ast_grep_search(args: &Ssr) -> Result<AstGrepSearch> {
+    let patterns = args
+        .ssr_specs
+        .iter()
+        .map(|pattern| {
+            let pattern = AstGrepPattern::try_new(pattern)
+                .map_err(|e| anyhow!("invalid ast-grep pattern '{pattern}': {e}"))?;
+            match &args.rewrite {
+                Some(template) => pattern
+                    .try_with_rewrite(template)
+                    .map_err(|e| anyhow!("invalid rewrite '{template}': {e}")),
+                None => Ok(pattern),
+            }
+        })
+        .collect::<Result<_>>()?;
+    let rules = args
+        .ast_grep_rules
+        .iter()
+        .map(|path| {
+            let yaml = std::fs::read_to_string(path)
+                .with_context(|| format!("could not read '{}'", path.display()))?;
+            AstGrepRule::from_yaml(&yaml)
+                .with_context(|| format!("invalid ast-grep rule file '{}'", path.display()))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    if args.apply && args.rewrite.is_none() && !rules.iter().any(AstGrepRule::has_fix) {
+        bail!(
+            "--apply needs --rewrite TEMPLATE or a rule with a `fix`: there is nothing to rewrite"
+        );
+    }
+    Ok(AstGrepSearch { patterns, rules })
+}
+
+/// Validates the SSR patterns and builds a config running them as ad-hoc lints.
+fn ssr_diagnostics_config(args: &Ssr) -> Result<DiagnosticsConfig> {
     // Validate all SSR patterns early
     let analysis_host = AnalysisHost::default();
     let analysis = analysis_host.analysis();
@@ -246,53 +402,19 @@ pub fn run_ssr_command(
     // Build the diagnostics config. Derive the filter from the code itself so
     // it cannot drift from `DiagnosticCode::as_code`.
     let ssr_match_code = DiagnosticCode::AdHoc("ssr-match".to_string()).as_code();
-    let diagnostics_config = DiagnosticsConfig::default()
+    let mut diagnostics_config = DiagnosticsConfig::default()
         .configure_diagnostics(&lint_config, &[ssr_match_code], &[])?
         .set_include_generated(args.include_generated)
         .set_experimental(false)
         .set_use_cli_severity(false);
-
-    if args.dump_config {
-        let result = toml::to_string::<LintsFromConfig>(
-            &diagnostics_config
-                .ad_hoc_lints()
-                .cloned()
-                .unwrap_or_default(),
-        )?;
-        // This is a subsection of .elp_lint.toml, add subsection prefix
-        let result = result.replace("[[lints]]", "[[ad_hoc_lints.lints]]");
-        writeln!(cli, "\n# Add this to your .elp_lint.toml")?;
-        writeln!(cli, "{}", result)?;
-        return Ok(());
-    }
-
-    // Load the project
-    let mut loaded = load_project(args, cli, query_config)?;
-    telemetry::report_elapsed_time("ssr operational", start_time);
-    #[cfg(buck_build)]
-    let operation = timer.start_operation();
-
-    let r = run_ssr(cli, &mut loaded, &diagnostics_config, args, use_color);
-
-    #[cfg(buck_build)]
-    timer.report_done("ssr done", Default::default(), Some(operation.finish()));
-
-    let memory_end = MemoryUsage::now();
-    let memory_used = memory_end - memory_start;
-
-    // Print memory usage at the end if requested and format is normal
-    if args.is_format_normal() && args.report_system_stats {
-        let (analysis_host, file_map) = loaded.into_parts();
-        print_memory_usage(analysis_host, file_map, cli)?;
-        writeln!(cli, "{}", memory_used)?;
-    }
-    r
+    diagnostics_config.ssr_expanded_captures = args.expand_captures;
+    Ok(diagnostics_config)
 }
 
-pub fn run_ssr(
+fn run_ssr(
     cli: &mut dyn Cli,
     loaded: &mut LoadResult,
-    diagnostics_config: &DiagnosticsConfig,
+    searcher: &Searcher,
     args: &Ssr,
     use_color: bool,
 ) -> Result<()> {
@@ -312,12 +434,21 @@ pub fn run_ssr(
                 if args.is_format_normal() {
                     writeln!(cli, "file specified: {}", file_name.display())?;
                 }
-                let path_buf = Utf8PathBuf::from_path_buf(dunce::canonicalize(file_name).unwrap())
-                    .expect("UTF8 conversion failed");
-                let path = AbsPath::assert(&path_buf);
-                let path = path.as_os_str().to_str().unwrap();
+                let canonical = dunce::canonicalize(file_name).with_context(|| {
+                    format!("Could not resolve requested file '{}'", file_name.display())
+                })?;
+                let path_buf = Utf8PathBuf::from_path_buf(canonical)
+                    .map_err(|path| anyhow!("Requested file '{}' is not UTF-8", path.display()))?;
+                let file_id = loaded
+                    .file_id(&VfsPath::new_real_path(path_buf.to_string()))
+                    .with_context(|| {
+                        format!(
+                            "Requested file '{}' is not part of the loaded project",
+                            file_name.display()
+                        )
+                    })?;
                 (
-                    loaded.file_id(&VfsPath::new_real_path(path.to_string())),
+                    Some(file_id),
                     path_buf.as_path().file_name().map(ModuleName::new),
                 )
             }
@@ -326,6 +457,7 @@ pub fn run_ssr(
     };
 
     let mut match_count = 0;
+    let mut next_match_index = 0;
 
     match (file_id, name) {
         (None, _) => {
@@ -335,11 +467,12 @@ pub fn run_ssr(
                 cli,
                 &analysis,
                 &project,
-                diagnostics_config,
+                searcher,
                 args,
                 use_color,
                 loaded,
                 &mut match_count,
+                &mut next_match_index,
             )?;
         }
         (Some(file_id), Some(name)) => {
@@ -349,9 +482,9 @@ pub fn run_ssr(
             {
                 panic!("Module {} does not belong to app {}", name.as_str(), app)
             }
-            if let Some(diag) = do_parse_one(&analysis, diagnostics_config, file_id, &name, args)? {
-                match_count = 1;
-                print_single_result(cli, loaded, &diag, args, use_color)?;
+            if let Some(diag) = do_parse_one(&analysis, searcher, file_id, &name, args)? {
+                match_count = usize::from(!diag.2.is_empty());
+                print_single_result(cli, loaded, &diag, args, use_color, &mut next_match_index)?;
             }
         }
         (Some(file_id), _) => {
@@ -375,59 +508,111 @@ fn do_parse_all_streaming(
     cli: &mut dyn Cli,
     analysis: &Analysis,
     project: &Project,
-    config: &DiagnosticsConfig,
+    searcher: &Searcher,
     args: &Ssr,
     use_color: bool,
     loaded: &mut LoadResult,
     match_count: &mut usize,
+    next_match_index: &mut usize,
 ) -> Result<()> {
-    let module_index = analysis.module_index(*project).unwrap();
+    let module_index = analysis
+        .module_index(*project)
+        .context("Could not enumerate modules for project search")?;
     let app_name = args.app.as_ref().map(|name| AppName(name.to_string()));
 
-    // Create a channel for streaming results
-    let (tx, rx) = unbounded();
-
-    // Spawn a thread to process modules in parallel and send results
     let analysis_clone = analysis.clone();
-    let config_clone = config.clone();
+    let searcher_clone = searcher.clone();
     let args_clone = args.clone();
 
     // Collect modules into an owned vector
     let mut modules: Vec<_> = module_index
         .iter_own()
-        .map(|(name, file_id)| (name.as_str().to_string(), file_id))
+        .flat_map(|(name, file_id)| {
+            let duplicates = if !args.expand_captures {
+                None
+            } else {
+                module_index.duplicated_modules(name)
+            };
+            std::iter::once(file_id)
+                .chain(
+                    duplicates
+                        .into_iter()
+                        .flatten()
+                        .filter(move |id| *id != file_id),
+                )
+                .map(move |id| (name.as_str().to_string(), id))
+        })
         .collect();
 
     // Sort biggest modules first to reduce long-tail in parallel processing
     sort_by_file_size_descending(analysis, &mut modules, |m| m.1);
 
-    thread::spawn(move || {
-        modules
-            .into_iter()
-            .par_bridge()
-            .map_with((analysis_clone, tx), |(db, tx), (module_name, file_id)| {
-                if !otp_file_to_ignore(db, file_id)
-                    && !matches!(db.file_app_type(file_id), Ok(Some(app_type)) if app_type.is_dep())
-                    && (app_name.is_none()
-                        || db.file_app_name(file_id).ok().as_ref() == Some(&app_name))
-                    && let Ok(Some(result)) =
-                        do_parse_one(db, &config_clone, file_id, &module_name, &args_clone)
-                {
-                    // Send result through channel
-                    let _ = tx.send(result);
+    search_modules_streaming(
+        modules,
+        analysis_clone,
+        move |db, module_name, file_id| {
+            let should_search = !otp_file_to_ignore(db, file_id)
+                && !matches!(db.file_app_type(file_id), Ok(Some(app_type)) if app_type.is_dep())
+                && (app_name.is_none()
+                    || db.file_app_name(file_id).ok().as_ref() == Some(&app_name));
+            if !should_search {
+                return Ok(None);
+            }
+            do_parse_one(db, &searcher_clone, file_id, module_name, &args_clone)
+        },
+        |result| {
+            *match_count += usize::from(!result.2.is_empty());
+            print_single_result(cli, loaded, &result, args, use_color, next_match_index)
+        },
+    )
+}
+
+fn search_modules_streaming<T, S>(
+    modules: Vec<(String, FileId)>,
+    state: S,
+    search: impl Fn(&mut S, &str, FileId) -> Result<Option<T>> + Send + Sync + 'static,
+    emit: impl FnMut(T) -> Result<()>,
+) -> Result<()>
+where
+    T: Send + 'static,
+    S: Clone + Send + 'static,
+{
+    let (tx, rx) = unbounded();
+    let producer = thread::spawn(move || {
+        modules.into_iter().par_bridge().try_for_each_with(
+            (state, tx),
+            |(state, tx), (module_name, file_id)| {
+                let result =
+                    catch_unwind(AssertUnwindSafe(|| search(state, &module_name, file_id)))
+                        .map_err(search_worker_panic)
+                        .and_then(|result| result)
+                        .with_context(|| {
+                            format!("Failed to search module '{module_name}' ({file_id:?})")
+                        })?;
+                if let Some(result) = result {
+                    tx.send(result)
+                        .map_err(|_| anyhow!("Project search output channel closed"))?;
                 }
-            })
-            .for_each(|_| {}); // Consume the iterator
-        // Channel is dropped here, signaling end of results
+                Ok(())
+            },
+        )
     });
 
-    // Process and print results as they arrive from the channel
-    for result in rx {
-        *match_count += 1;
-        print_single_result(cli, loaded, &result, args, use_color)?;
-    }
+    let output_result = rx.into_iter().try_for_each(emit);
+    let producer_result = producer
+        .join()
+        .map_err(search_worker_panic)
+        .and_then(|result| result);
+    output_result.and(producer_result)
+}
 
-    Ok(())
+fn search_worker_panic(payload: Box<dyn Any + Send>) -> anyhow::Error {
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("non-string panic payload");
+    anyhow!("Project search worker panicked: {message}")
 }
 
 fn print_single_result(
@@ -436,26 +621,31 @@ fn print_single_result(
     result: &(String, FileId, Vec<diagnostics::Diagnostic>),
     args: &Ssr,
     use_color: bool,
+    next_match_index: &mut usize,
 ) -> Result<()> {
     let (name, file_id, diags) = result;
 
     if args.is_format_machine_readable() {
+        let vfs_path = &loaded.file_path(*file_id);
+        let analysis = loaded.analysis();
+        let root_path = analysis
+            .project_root(*file_id)?
+            .with_context(|| format!("No project root for {vfs_path}"))?;
+        let relative_path = reporting::get_relative_path(&root_path, vfs_path);
+        if args.expand_captures {
+            let coverage = serde_json::json!({"kind": "searched_file", "path": relative_path});
+            writeln!(cli, "{coverage}")?;
+        }
         for diag in diags {
-            let vfs_path = &loaded.file_path(*file_id);
-            let analysis = loaded.analysis();
-            let root_path = &analysis
-                .project_root(*file_id)
-                .unwrap_or_else(|_err| panic!("could not find the project root"))
-                .unwrap_or_else(|| panic!("could not find the project root"));
-            let relative_path = reporting::get_relative_path(root_path, vfs_path);
             print_diagnostic_line(
                 diag,
                 &analysis,
                 *file_id,
-                relative_path,
+                &relative_path,
                 false,
                 args.format,
                 cli,
+                next_match_index,
             )?;
         }
     } else {
@@ -491,7 +681,7 @@ fn print_single_result(
 
             // Only show path when showing source context
             let path_to_show = if show_source {
-                Some(relative_path)
+                Some(relative_path.as_path())
             } else {
                 None
             };
@@ -523,7 +713,89 @@ fn print_single_result(
             }
         }
     }
+
+    let text = loaded.analysis().file_text(*file_id)?;
+    if let Some(Rewritten {
+        text: rewritten,
+        skipped,
+    }) = rewrite_text(&text, *file_id, diags)
+    {
+        let skipped_note = match skipped {
+            0 => None,
+            1 => Some("1 overlapping rewrite skipped".to_string()),
+            n => Some(format!("{n} overlapping rewrites skipped")),
+        };
+        if args.apply {
+            let vfs_path = loaded.file_path(*file_id);
+            let path = vfs_path
+                .as_path()
+                .with_context(|| format!("cannot rewrite '{vfs_path}': not a file on disk"))?;
+            std::fs::write(path, rewritten)
+                .with_context(|| format!("could not write '{vfs_path}'"))?;
+            if args.is_format_normal() {
+                match &skipped_note {
+                    Some(note) => writeln!(cli, "    rewritten, {note}")?,
+                    None => writeln!(cli, "    rewritten")?,
+                }
+            } else if let Some(note) = &skipped_note {
+                writeln!(cli.err(), "{vfs_path}: {note}")?;
+            }
+        } else if args.is_format_normal() {
+            if let (_, Some(unified)) = diff_from_textedit(&text, &rewritten) {
+                write!(cli, "{unified}")?;
+            }
+            if let Some(note) = &skipped_note {
+                writeln!(cli, "    {note}")?;
+            }
+        }
+    }
     Ok(())
+}
+
+/// A file's text with the rewrites of its matches applied.
+struct Rewritten {
+    text: String,
+    /// Rewrites left out because they overlap an earlier one.
+    skipped: usize,
+}
+
+/// `text` with the rewrites of `diags` applied, or `None` without any. A
+/// rewrite overlapping an earlier one (a match nested in another match) is
+/// skipped and counted.
+fn rewrite_text(
+    text: &str,
+    file_id: FileId,
+    diags: &[diagnostics::Diagnostic],
+) -> Option<Rewritten> {
+    let mut indels: Vec<_> = diags
+        .iter()
+        .filter_map(|diag| {
+            let fix = diag.fixes.as_ref()?.first()?;
+            fix.source_change.as_ref()?.source_file_edits.get(&file_id)
+        })
+        .flat_map(|edit| edit.iter())
+        .collect();
+    if indels.is_empty() {
+        return None;
+    }
+    indels.sort_by_key(|indel| indel.delete.start());
+    let mut rewritten = String::with_capacity(text.len());
+    let mut cursor = TextSize::from(0);
+    let mut skipped = 0;
+    for indel in indels {
+        if indel.delete.start() < cursor {
+            skipped += 1;
+            continue;
+        }
+        rewritten.push_str(&text[TextRange::new(cursor, indel.delete.start())]);
+        rewritten.push_str(&indel.insert);
+        cursor = indel.delete.end();
+    }
+    rewritten.push_str(&text[TextRange::new(cursor, TextSize::of(text))]);
+    Some(Rewritten {
+        text: rewritten,
+        skipped,
+    })
 }
 
 fn load_project(
@@ -542,7 +814,7 @@ fn load_project(
 }
 fn do_parse_one(
     db: &Analysis,
-    config: &DiagnosticsConfig,
+    searcher: &Searcher,
     file_id: FileId,
     name: &str,
     args: &Ssr,
@@ -551,17 +823,22 @@ fn do_parse_one(
         return Ok(None);
     }
 
-    // Run only the SSR lint configured in the lint config's ad-hoc lints
-    let diagnostics = db.with_db(|database| {
-        let sema = Semantic::new(database);
-        let mut diags = Vec::new();
-        if let Some(lints) = config.ad_hoc_lints() {
-            lints.get_diagnostics(&mut diags, &sema, file_id, config);
+    let diagnostics = match searcher {
+        // Run only the SSR lint configured in the lint config's ad-hoc lints
+        Searcher::Ssr(config) => db.with_db(|database| {
+            let sema = Semantic::new(database);
+            let mut diags = Vec::new();
+            if let Some(lints) = config.ad_hoc_lints() {
+                lints.get_diagnostics(&mut diags, &sema, file_id, config);
+            }
+            diags
+        })?,
+        Searcher::AstGrep(search) => {
+            diagnostics::ast_grep_diagnostics(search, file_id, &db.file_text(file_id)?)
         }
-        diags
-    })?;
+    };
 
-    if !diagnostics.is_empty() {
+    if !diagnostics.is_empty() || args.expand_captures {
         let res = (name.to_string(), file_id, diagnostics);
         Ok(Some(res))
     } else {
@@ -595,13 +872,25 @@ fn print_diagnostic_line(
     use_cli_severity: bool,
     format: Format,
     cli: &mut dyn Cli,
+    next_match_index: &mut usize,
 ) -> Result<(), anyhow::Error> {
     let line_index = analysis.line_index(file_id)?;
-    let converted_diagnostic =
+    let mut converted_diagnostic =
         convert::ide_to_arc_diagnostic(&line_index, path, diagnostic, use_cli_severity);
+    if let Some(fix) = convert::extract_arc_fix(
+        diagnostic,
+        &line_index,
+        file_id,
+        &analysis.file_text(file_id)?,
+    ) {
+        converted_diagnostic = converted_diagnostic.with_replacement(fix.original, fix.replacement);
+    }
     let line = match format {
         Format::Github => converted_diagnostic.to_github_workflow_command(),
         Format::Human | Format::Json | Format::ImplicitJson => {
+            if converted_diagnostic.set_ssr_match_index(*next_match_index) {
+                *next_match_index += 1;
+            }
             serde_json::to_string(&converted_diagnostic).unwrap_or_else(|err| {
                 panic!("print_diagnostics_json failed for '{converted_diagnostic:?}': {err}")
             })
@@ -864,9 +1153,601 @@ fn print_line_with_markers(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use clap::Parser;
+    use elp::build::fixture;
+    use elp::cli::Fake;
     use elp_ide::elp_ide_db::elp_base_db::assert_eq_expected;
 
     use super::*;
+
+    const STREAMING_FIXTURE: &str = r#"
+        //- /app_a/src/good.erl app:app_a
+        -module(good).
+        run() -> audit:emit(first, second).
+        //- /app_a/src/bad.erl app:app_a
+        -module(bad).
+        run() -> audit:emit(third, fourth).
+    "#;
+
+    fn streaming_args(pattern: &str) -> Ssr {
+        let args =
+            crate::args::Args::try_parse_from(["elp", "search", "--format", "json", pattern])
+                .expect("search arguments should parse");
+        let Some(crate::args::Command::Search(args)) = args.command else {
+            panic!("expected search command");
+        };
+        args
+    }
+
+    fn ssr_json(fixture_text: &str, pattern: &str) -> Vec<serde_json::Value> {
+        let mut loaded = fixture::load_result(fixture_text);
+        let args = streaming_args(pattern);
+        let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+        let mut cli = Fake::default();
+        run_ssr(&mut cli, &mut loaded, &searcher, &args, false).unwrap();
+        let (stdout, stderr) = cli.to_strings();
+        assert_eq_expected!("", stderr);
+        stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("search must emit JSONL"))
+            .collect()
+    }
+
+    const CAPTURE_FIXTURE: &str = r#"
+        //- /app_a/src/probe.erl app:app_a include_path:/app_a/include
+        -module(probe).
+        -include("probe.hrl").
+        run() -> audit:emit(direct, literal), ?TWICE().
+        //- /app_a/include/probe.hrl app:app_a
+        -define(TWICE(), begin
+            audit:emit(header_one, literal),
+            audit:emit(header_two, literal)
+        end).
+    "#;
+
+    #[test]
+    fn ssr_json_resolves_selected_values_and_attests_no_match_files() {
+        let mut loaded = fixture::load_result(
+            r#"
+            //- /app_a/src/probe.erl app:app_a include_path:/app_a/include
+            -module(probe).
+            -include("probe.hrl").
+            run() -> ?LOG(?EVENT).
+            //- /app_a/src/no_hits.erl app:app_a
+            -module(no_hits).
+            run() -> ok.
+            //- /app_a/include/probe.hrl app:app_a
+            -define(EVENT, expanded_event).
+            -define(LOG(E), audit:emit(audit:table(pii, E), [{interop_safe, allowed}])).
+        "#,
+        );
+        let args = crate::args::Args::try_parse_from([
+            "elp",
+            "search",
+            "--format=json",
+            "--expand-captures",
+            "audit:emit(_@Table, _@Options)",
+        ])
+        .expect("resolved capture arguments should parse");
+        let Some(crate::args::Command::Search(args)) = args.command else {
+            panic!("expected search command");
+        };
+        let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+        let mut cli = Fake::default();
+        run_ssr(&mut cli, &mut loaded, &searcher, &args, false).unwrap();
+        let (stdout, stderr) = cli.to_strings();
+        assert_eq_expected!("", stderr);
+        let rows: Vec<serde_json::Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(rows.iter().any(|row| row["kind"] == "searched_file"
+            && row["path"].as_str().unwrap().ends_with("no_hits.erl")));
+        let row = rows.iter().find(|row| row.get("ssr").is_some()).unwrap();
+        assert!(row["path"].as_str().unwrap().ends_with("probe.erl"));
+        let captures = row["ssr"]["captures"].as_array().unwrap();
+        let capture = |name| captures.iter().find(|c| c["name"] == name).unwrap();
+        let expected_table = serde_json::json!({"kind": "remote_call", "module": "audit", "function": "table", "args": [{"kind":"atom", "value":"pii"}, {"kind":"atom", "value":"expanded_event"}]});
+        assert_eq_expected!(expected_table, capture("_@Table")["expanded"]);
+        let expected_options = serde_json::json!({"kind": "list", "tail": null, "items": [{"kind":"tuple", "items":[{"kind":"atom", "value":"interop_safe"}, {"kind":"atom", "value":"allowed"}]}]});
+        assert_eq_expected!(expected_options, capture("_@Options")["expanded"]);
+        assert!(
+            capture("_@Table")["origin"]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("probe.hrl")
+        );
+    }
+
+    #[test]
+    fn ssr_json_atom_and_header_capture_origins() {
+        let rows = ssr_json(CAPTURE_FIXTURE, "audit:'@Fn'(_@A, _@B)");
+        assert_eq_expected!(3, rows.len());
+        for row in &rows {
+            let captures = row["ssr"]["captures"].as_array().unwrap();
+            let names: Vec<_> = captures
+                .iter()
+                .map(|c| c["name"].as_str().unwrap())
+                .collect();
+            assert_eq_expected!(vec!["@Fn", "_@A", "_@B"], names);
+            assert_eq_expected!(Some("atom"), captures[0]["kind"].as_str());
+            assert_eq_expected!(Some("emit"), captures[0]["elements"][0]["text"].as_str());
+            assert_eq_expected!(Some("literal"), captures[2]["elements"][0]["text"].as_str());
+            assert_eq_expected!(1, captures[0]["elements"].as_array().unwrap().len());
+        }
+        let expanded: Vec<_> = rows
+            .iter()
+            .filter(|r| {
+                r["ssr"]["origin"]["path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("probe.hrl")
+            })
+            .collect();
+        assert_eq_expected!(2, expanded.len());
+        assert_eq!(
+            expanded[0]["line"], expanded[1]["line"],
+            "both navigate to the same macro call"
+        );
+        assert_eq!(
+            expanded[0]["char"], expanded[1]["char"],
+            "both navigate to the same macro call"
+        );
+        assert_ne!(expanded[0]["ssr"]["origin"], expanded[1]["ssr"]["origin"]);
+        assert_ne!(
+            expanded[0]["ssr"]["matchIndex"],
+            expanded[1]["ssr"]["matchIndex"]
+        );
+        for row in expanded {
+            assert_eq_expected!(0, row["placeholders"].as_array().unwrap().len());
+            for capture in row["ssr"]["captures"].as_array().unwrap() {
+                assert!(
+                    capture["origin"]["path"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("probe.hrl")
+                );
+                assert!(
+                    capture["elements"][0]["origin"]["path"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("probe.hrl")
+                );
+            }
+        }
+        let direct = rows
+            .iter()
+            .find(|r| {
+                r["ssr"]["origin"]["path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("probe.erl")
+            })
+            .unwrap();
+        assert_eq_expected!(2, direct["placeholders"].as_array().unwrap().len());
+        assert_eq_expected!(Some("A"), direct["placeholders"][0]["name"].as_str());
+        assert_eq_expected!(Some("direct"), direct["placeholders"][0]["text"].as_str());
+    }
+
+    #[test]
+    fn ssr_json_glob_elements_and_explicit_empty_binding() {
+        let rows = ssr_json(
+            r#"
+            //- /app_a/src/probe.erl app:app_a
+            -module(probe).
+            run() -> audit:emit(z, a), audit:emit().
+        "#,
+            "audit:emit(_@@Args)",
+        );
+        assert_eq_expected!(2, rows.len());
+        let capture = &rows[0]["ssr"]["captures"][0];
+        assert_eq_expected!(Some("_@@Args"), capture["name"].as_str());
+        assert_eq_expected!(Some("glob"), capture["kind"].as_str());
+        let texts: Vec<_> = capture["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["text"].as_str().unwrap())
+            .collect();
+        assert_eq_expected!(vec!["z", "a"], texts);
+        let empty = &rows[1]["ssr"]["captures"][0];
+        assert_eq_expected!(Some("_@@Args"), empty["name"].as_str());
+        assert_eq_expected!(0, empty["elements"].as_array().unwrap().len());
+        let expected_offset = "-module(probe).\nrun() -> audit:emit(z, a), audit:emit".len() as u64;
+        assert_eq_expected!(Some(expected_offset), empty["origin"]["start"].as_u64());
+        assert_eq_expected!(Some(expected_offset), empty["origin"]["end"].as_u64());
+    }
+
+    #[test]
+    fn ssr_json_empty_glob_origin_requires_a_source_anchor() {
+        let fixture = "//- /app_a/src/probe.erl app:app_a\n-module(probe).\nrun() -> {}, [], #{}, audit:emit(fixed).\n";
+        for pattern in ["{_@@Empty}", "[_@@Empty]", "#{_@@Empty => _}"] {
+            let rows = ssr_json(fixture, pattern);
+            assert_eq_expected!(1, rows.len(), "{pattern}");
+            let capture = &rows[0]["ssr"]["captures"][0];
+            assert_eq_expected!(Some("_@@Empty"), capture["name"].as_str());
+            assert_eq_expected!(0, capture["elements"].as_array().unwrap().len());
+            assert_eq_expected!(serde_json::Value::Null, capture["origin"], "{pattern}");
+        }
+
+        let rows = ssr_json(fixture, "audit:emit(fixed, _@@Empty)");
+        assert_eq_expected!(1, rows.len());
+        let expected_offset =
+            "-module(probe).\nrun() -> {}, [], #{}, audit:emit(fixed".len() as u64;
+        let origin = &rows[0]["ssr"]["captures"][0]["origin"];
+        assert_eq_expected!(Some(expected_offset), origin["start"].as_u64());
+        assert_eq_expected!(Some(expected_offset), origin["end"].as_u64());
+    }
+
+    #[test]
+    fn ssr_json_reordered_glob_has_no_aggregate_origin() {
+        let rows = ssr_json(
+            r#"
+            //- /app_a/src/probe.erl app:app_a include_path:/app_a/include
+            -module(probe).
+            -include("probe.hrl").
+            run() -> ?SWAP(first, second).
+            //- /app_a/include/probe.hrl app:app_a
+            -define(SWAP(A, B), audit:emit(B, A)).
+        "#,
+            "audit:emit(_@@Args)",
+        );
+        assert_eq_expected!(1, rows.len());
+        let capture = &rows[0]["ssr"]["captures"][0];
+        assert!(capture["origin"].is_null());
+        let elements = capture["elements"].as_array().unwrap();
+        assert_eq_expected!(2, elements.len());
+        assert_eq_expected!(Some("second"), elements[0]["text"].as_str());
+        assert_eq_expected!(Some("first"), elements[1]["text"].as_str());
+        assert!(
+            elements[0]["origin"]["start"].as_u64().unwrap()
+                > elements[1]["origin"]["start"].as_u64().unwrap()
+        );
+    }
+
+    #[test]
+    fn ssr_json_repeated_captures_and_separate_namespaces() {
+        let rows = ssr_json(
+            r#"
+            //- /app_a/src/probe.erl app:app_a
+            -module(probe).
+            run(X) -> audit:emit(X, X).
+        "#,
+            "audit:'@A'(_@A, _@A)",
+        );
+        assert_eq_expected!(1, rows.len());
+        let captures = rows[0]["ssr"]["captures"].as_array().unwrap();
+        assert_eq_expected!(3, captures.len());
+        assert_eq_expected!(Some("@A"), captures[0]["name"].as_str());
+        assert_eq_expected!(Some("_@A"), captures[1]["name"].as_str());
+        assert_eq_expected!(Some("_@A"), captures[2]["name"].as_str());
+        assert_eq_expected!(Some(0), captures[1]["occurrence"].as_u64());
+        assert_eq_expected!(Some(1), captures[2]["occurrence"].as_u64());
+        assert_ne!(captures[1]["origin"], captures[2]["origin"]);
+        let anonymous = ssr_json(STREAMING_FIXTURE, "audit:emit(_@_, _@_)");
+        assert!(
+            anonymous
+                .iter()
+                .all(|r| r["ssr"]["captures"].as_array().unwrap().is_empty())
+        );
+        let anonymous_glob = ssr_json(STREAMING_FIXTURE, "audit:emit(_@@_)");
+        assert_eq_expected!(2, anonymous_glob.len());
+        assert!(
+            anonymous_glob
+                .iter()
+                .all(|r| r["ssr"]["captures"].as_array().unwrap().is_empty())
+        );
+    }
+
+    #[test]
+    fn ssr_json_distinguishes_nested_expansions_at_one_call_site() {
+        let rows = ssr_json(
+            r#"
+            //- /app_a/src/probe.erl app:app_a include_path:/app_a/include
+            -module(probe).
+            -include("probe.hrl").
+            run() -> ?TWICE().
+            //- /app_a/include/probe.hrl app:app_a
+            -define(ONCE(), audit:emit(value, literal)).
+            -define(TWICE(), begin ?ONCE(), ?ONCE() end).
+        "#,
+            "audit:emit(_@A, _@B)",
+        );
+        assert_eq_expected!(2, rows.len());
+        assert_eq!(
+            rows[0]["line"], rows[1]["line"],
+            "both navigate to the outer macro call"
+        );
+        assert_eq!(
+            rows[0]["char"], rows[1]["char"],
+            "both navigate to the outer macro call"
+        );
+        assert_ne!(rows[0]["ssr"]["origin"], rows[1]["ssr"]["origin"]);
+        assert_ne!(rows[0]["ssr"]["matchIndex"], rows[1]["ssr"]["matchIndex"]);
+    }
+
+    fn streaming_injected_failure(panic: bool) {
+        let mut loaded = fixture::load_result(STREAMING_FIXTURE);
+        let analysis = loaded.analysis();
+        let project = loaded.project_input;
+        let modules = ["good", "bad"]
+            .into_iter()
+            .map(|name| {
+                let file_id = analysis.module_file_id(project, name).unwrap().unwrap();
+                (name.to_owned(), file_id)
+            })
+            .collect();
+        let args = streaming_args("audit:emit(_@A, _@B)");
+        let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+        let worker_args = args.clone();
+        let (printed_tx, printed_rx) = unbounded();
+        let mut cli = Fake::default();
+        let mut next_match_index = 0;
+        let result = search_modules_streaming(
+            modules,
+            analysis,
+            move |db, name, file_id| {
+                if name == "bad" {
+                    printed_rx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("the good module must be streamed before producer completion");
+                    if panic {
+                        panic!("injected worker panic");
+                    }
+                    bail!("injected module analysis failure");
+                }
+                do_parse_one(db, &searcher, file_id, name, &worker_args)
+            },
+            |result| {
+                print_single_result(
+                    &mut cli,
+                    &mut loaded,
+                    &result,
+                    &args,
+                    false,
+                    &mut next_match_index,
+                )?;
+                printed_tx.send(()).unwrap();
+                Ok(())
+            },
+        );
+        let outcome = crate::handle_res(
+            result.map(|()| crate::CommandOutcome::NotApplicable),
+            cli.err(),
+        );
+        assert_eq_expected!(101, outcome.process_exit_code());
+        let (stdout, stderr) = cli.to_strings();
+        let rows: Vec<serde_json::Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("partial output must remain valid JSONL"))
+            .collect();
+        assert_eq_expected!(1, rows.len());
+        assert_eq_expected!(Some("app_a/src/good.erl"), rows[0]["path"].as_str());
+        assert!(stderr.contains("Failed to search module 'bad'"), "{stderr}");
+        let expected_failure = if panic {
+            "Project search worker panicked: injected worker panic"
+        } else {
+            "injected module analysis failure"
+        };
+        assert!(stderr.contains(expected_failure), "{stderr}");
+    }
+
+    #[test]
+    fn streaming_module_error_fails_after_valid_output() {
+        streaming_injected_failure(false);
+    }
+
+    #[test]
+    fn streaming_worker_panic_fails_after_valid_output() {
+        streaming_injected_failure(true);
+    }
+
+    #[test]
+    fn streaming_producer_panic_after_channel_eof_fails() {
+        struct PanicAfterSearch;
+        impl Drop for PanicAfterSearch {
+            fn drop(&mut self) {
+                panic!("injected producer teardown panic");
+            }
+        }
+
+        let panic_after_search = PanicAfterSearch;
+        let result = search_modules_streaming::<(), _>(
+            Vec::new(),
+            (),
+            move |_, _, _| {
+                let _ = &panic_after_search;
+                Ok(None)
+            },
+            |()| Ok(()),
+        );
+        let mut stderr = Vec::new();
+        let outcome = crate::handle_res(
+            result.map(|()| crate::CommandOutcome::NotApplicable),
+            &mut stderr,
+        );
+        assert_eq_expected!(101, outcome.process_exit_code());
+        assert_eq_expected!(
+            "Project search worker panicked: injected producer teardown panic\n",
+            String::from_utf8(stderr).unwrap()
+        );
+    }
+
+    #[test]
+    fn streaming_no_hits_is_success() {
+        let mut loaded = fixture::load_result(STREAMING_FIXTURE);
+        let args = streaming_args("missing:call(_@A)");
+        let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+        let mut cli = Fake::default();
+        let result = run_ssr(&mut cli, &mut loaded, &searcher, &args, false);
+        let outcome = crate::handle_res(
+            result.map(|()| crate::CommandOutcome::NotApplicable),
+            cli.err(),
+        );
+        assert_eq_expected!(0, outcome.process_exit_code());
+        let (stdout, stderr) = cli.to_strings();
+        assert_eq_expected!("", stdout);
+        assert_eq_expected!("", stderr);
+    }
+
+    #[test]
+    fn ssr_json_match_indices_are_unique_in_output_order() {
+        for module in [None, Some("good")] {
+            let mut loaded = fixture::load_result(STREAMING_FIXTURE);
+            let mut args = streaming_args("audit:emit(_@A, _@B)");
+            args.module = module.map(str::to_owned);
+            args.ssr_specs.extend([
+                "same:ssr: audit:emit(_@A, _@_).".to_owned(),
+                "same:ssr: audit:emit(_@_, _@B).".to_owned(),
+            ]);
+            let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+            let mut cli = Fake::default();
+            run_ssr(&mut cli, &mut loaded, &searcher, &args, false).unwrap();
+            let (stdout, stderr) = cli.to_strings();
+            assert_eq_expected!("", stderr);
+            let rows: Vec<serde_json::Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let expected_count = if module.is_some() { 3 } else { 6 };
+            assert_eq_expected!(expected_count, rows.len());
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq_expected!(Some(i as u64), row["ssr"]["matchIndex"].as_u64());
+            }
+            let missing_labels = rows
+                .iter()
+                .filter(|row| row.get("patternLabel").is_none())
+                .count();
+            let repeated_labels = rows
+                .iter()
+                .filter(|row| row["patternLabel"] == "same")
+                .count();
+            assert_eq_expected!(expected_count / 3, missing_labels);
+            assert_eq_expected!(expected_count * 2 / 3, repeated_labels);
+        }
+    }
+
+    #[test]
+    fn streaming_complete_search_emits_all_modules() {
+        let mut loaded = fixture::load_result(STREAMING_FIXTURE);
+        let args = streaming_args("audit:emit(_@A, _@B)");
+        let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+        let mut cli = Fake::default();
+        let result = run_ssr(&mut cli, &mut loaded, &searcher, &args, false);
+        let outcome = crate::handle_res(
+            result.map(|()| crate::CommandOutcome::NotApplicable),
+            cli.err(),
+        );
+        assert_eq_expected!(0, outcome.process_exit_code());
+        let (stdout, stderr) = cli.to_strings();
+        let mut paths: Vec<String> = stdout
+            .lines()
+            .map(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                row["path"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        paths.sort();
+        assert_eq_expected!(vec!["app_a/src/bad.erl", "app_a/src/good.erl"], paths);
+        assert_eq_expected!("", stderr);
+    }
+
+    #[test]
+    fn streaming_output_failure_joins_producer() {
+        let loaded = fixture::load_result(STREAMING_FIXTURE);
+        let file_id = loaded
+            .analysis()
+            .module_file_id(loaded.project_input, "good")
+            .unwrap()
+            .unwrap();
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = finished.clone();
+        let (consumed_tx, consumed_rx) = unbounded();
+        let result = search_modules_streaming(
+            vec![("first".to_owned(), file_id), ("last".to_owned(), file_id)],
+            (),
+            move |_, name, _| {
+                if name == "last" {
+                    consumed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    worker_finished.store(true, Ordering::SeqCst);
+                    return Ok(None);
+                }
+                Ok(Some(()))
+            },
+            |()| {
+                consumed_tx.send(()).unwrap();
+                bail!("injected output failure");
+            },
+        );
+        assert_eq_expected!("injected output failure", result.unwrap_err().to_string());
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "producer must finish before returning an output error"
+        );
+    }
+
+    #[test]
+    fn explicit_file_outside_loaded_project_or_missing_fails_without_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        for exists in [false, true] {
+            let path = dir.path().join("external.erl");
+            if exists {
+                std::fs::write(&path, "run() -> audit:emit(outside, scope).").unwrap();
+            }
+            let mut loaded = fixture::load_result(STREAMING_FIXTURE);
+            let mut args = streaming_args("audit:emit(_@A, _@B)");
+            args.file = Some(path.clone());
+            let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+            let mut cli = Fake::default();
+            let result = run_ssr(&mut cli, &mut loaded, &searcher, &args, false);
+            let outcome = crate::handle_res(
+                result.map(|()| crate::CommandOutcome::NotApplicable),
+                cli.err(),
+            );
+            assert_eq_expected!(101, outcome.process_exit_code());
+            let (stdout, stderr) = cli.to_strings();
+            assert_eq_expected!("", stdout);
+            assert!(stderr.contains(path.to_str().unwrap()), "{stderr}");
+            let expected = if exists {
+                "is not part of the loaded project"
+            } else {
+                "Could not resolve requested file"
+            };
+            assert!(stderr.contains(expected), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn explicit_loaded_file_search_remains_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let path = root.join("good.erl");
+        std::fs::write(&path, "run() -> audit:emit(first, second).").unwrap();
+        let mut loaded = fixture::load_result(&format!(
+            "//- {}/good.erl app:app_a\n-module(good).\nrun() -> audit:emit(first, second).\n\
+             //- {}/bad.erl app:app_a\n-module(bad).\nrun() -> audit:emit(third, fourth).\n",
+            root.display(),
+            root.display()
+        ));
+        let mut args = streaming_args("audit:emit(_@A, _@B)");
+        args.file = Some(path);
+        let searcher = Searcher::Ssr(ssr_diagnostics_config(&args).unwrap());
+        let mut cli = Fake::default();
+        let result = run_ssr(&mut cli, &mut loaded, &searcher, &args, false);
+        assert!(result.is_ok(), "{result:?}");
+        let (stdout, stderr) = cli.to_strings();
+        let rows: Vec<serde_json::Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq_expected!(1, rows.len());
+        assert!(rows[0]["path"].as_str().unwrap().ends_with("good.erl"));
+        assert_eq_expected!("", stderr);
+    }
 
     #[test]
     fn normalize_ssr_pattern_bare_pattern() {

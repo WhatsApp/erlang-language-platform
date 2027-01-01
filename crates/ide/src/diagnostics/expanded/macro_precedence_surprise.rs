@@ -15,6 +15,7 @@
 
 use elp_hir_expanded::macro_input::ExpansionError;
 use elp_hir_expanded::macro_input::MacroBoundary;
+use elp_hir_expanded::macro_input::MacroBoundaryIndex;
 use elp_hir_expanded::macro_input::MacroBoundaryKind;
 use elp_hir_expanded::macro_input::ParsedExpandedForm;
 use elp_hir_expanded::macro_input::ParsedProjection;
@@ -142,7 +143,7 @@ struct Operator {
 }
 
 struct Escape<'form> {
-    boundary: MacroBoundary<'form>,
+    boundary: &'form MacroBoundary<'form>,
     written: FileRange,
     source: FileRange,
     occurrence: TextRange,
@@ -228,7 +229,7 @@ fn operators(parsed: &ParsedExpandedForm<'_>) -> Vec<Operator> {
 }
 
 fn separator_escapes(
-    parsed: &ParsedExpandedForm<'_>,
+    boundaries: &MacroBoundaryIndex<'_>,
     projection: &ParsedProjection<'_>,
     list: &SyntaxNode,
     separator: SyntaxKind,
@@ -242,11 +243,11 @@ fn separator_escapes(
             continue;
         }
         let separator_range = token.text_range();
-        let Some(boundary) = parsed.immediate_boundary(separator_range) else {
+        let Some(boundary) = boundaries.immediate_boundary(separator_range) else {
             continue;
         };
-        let Some(occurrence) = parsed
-            .occurrence_ranges(&boundary)?
+        let Some(occurrence) = boundaries
+            .occurrence_ranges(boundary)?
             .into_iter()
             .find(|range| range.contains_range(separator_range))
         else {
@@ -276,6 +277,10 @@ fn boundary_escapes(
     parsed: &ParsedExpandedForm<'_>,
 ) -> Result<Vec<PrecedenceMatch>, ExpansionError> {
     let projection = parsed.projection();
+    let boundaries = parsed.boundary_index();
+    if boundaries.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut exact_expressions = FxHashSet::default();
     let mut matches = Vec::new();
     for node in parsed.syntax().descendants() {
@@ -303,7 +308,7 @@ fn boundary_escapes(
             // A separator splice cannot be parenthesized. Keep this finding
             // ahead of any operator finding at the same call.
             matches.extend(
-                separator_escapes(parsed, &projection, &node, separator)?
+                separator_escapes(&boundaries, &projection, &node, separator)?
                     .into_iter()
                     .filter(|matched| matched.range.file_id == file_id),
             );
@@ -311,7 +316,7 @@ fn boundary_escapes(
     }
     let mut escapes: Vec<Escape<'_>> = Vec::new();
     for operator in operators(parsed) {
-        let Some(boundary) = parsed.immediate_boundary(operator.token) else {
+        let Some(boundary) = boundaries.immediate_boundary(operator.token) else {
             continue;
         };
         if projection
@@ -344,14 +349,14 @@ fn boundary_escapes(
         }
         let mut sealed = false;
         for &(open, close) in &operator.sealing_parentheses {
-            sealed |= parsed.range_is_from_definition(open, &boundary)?
-                && parsed.range_is_from_definition(close, &boundary)?;
+            sealed |= parsed.range_is_from_definition(open, boundary)?
+                && parsed.range_is_from_definition(close, boundary)?;
         }
         if sealed {
             continue;
         }
-        let Some(occurrence) = parsed
-            .occurrence_ranges(&boundary)?
+        let Some(occurrence) = boundaries
+            .occurrence_ranges(boundary)?
             .into_iter()
             .find(|range| range.contains_range(operator.token))
         else {
@@ -361,7 +366,7 @@ fn boundary_escapes(
         {
             continue;
         }
-        let written = projection.boundary_range(&boundary)?;
+        let written = projection.boundary_range(boundary)?;
         let source = projection
             .range(occurrence, SourceRangePurpose::Substitutable)?
             .unwrap_or(written);
@@ -448,6 +453,112 @@ mod tests {
     use crate::tests::FileAnnotations;
     use crate::tests::assert_fixture_annotations;
     use crate::tests::convert_diagnostics_to_annotations;
+
+    #[test]
+    fn reports_file_macro_errors_and_lints_later_forms() {
+        let source = r#"//- /app/src/main.erl
+-module(main).
+-define(M, 1 + 2).
+-undef(FILE).
+-file("skipped.erl",1).
+undefined() -> ?FILE.
+first() -> 3 * ?M.
+-define(FILE, again).
+-file("generated/next.erl",1).
+-define(FILE(X,Y), X).
+second() -> {?FILE, 4 * ?M}.
+"#;
+        let (db, fixture) = ExpandedDatabase::with_fixture(source);
+        let file_id = fixture.files[0];
+        let (diagnostics, unavailable) = native_diagnostics_with_unavailable(
+            &db,
+            &w0039_config(),
+            &DiagnosticsTrigger::Cli,
+            file_id,
+        )
+        .unwrap();
+        assert!(unavailable.is_none());
+        let text = db.file(file_id).text(&db);
+        let mut errors: Vec<_> = diagnostics
+            .normal
+            .iter()
+            .filter(|diagnostic| {
+                matches!(diagnostic.code, DiagnosticCode::ExpandedErlangService(_))
+            })
+            .map(|diagnostic| {
+                (
+                    diagnostic.range.start(),
+                    diagnostic.code.as_code(),
+                    &text[diagnostic.range],
+                )
+            })
+            .collect();
+        errors.sort_by_key(|(offset, _, _)| *offset);
+        assert_eq_expected!(
+            vec![
+                ("expanded:E1501".to_owned(), r#"-file("skipped.erl",1)."#),
+                ("expanded:E1507".to_owned(), "?FILE"),
+                ("expanded:E1513".to_owned(), "-define(FILE(X,Y), X)."),
+            ],
+            errors
+                .into_iter()
+                .map(|(_, code, source)| (code, source))
+                .collect::<Vec<_>>()
+        );
+        assert_eq_expected!(
+            2,
+            diagnostics
+                .normal
+                .iter()
+                .filter(|diagnostic| diagnostic.code == DiagnosticCode::MacroPrecedenceEscape)
+                .count()
+        );
+    }
+
+    #[test]
+    fn reports_module_macro_errors_and_lints_later_forms() {
+        let (db, fixture) = ExpandedDatabase::with_fixture(
+            r#"//- /app/src/main.erl
+-define(ADD, 1 + 2).
+early() -> ?MODULE.
+-define(MODULE_STRING, wrong).
+-module(?MISSING).
+-module(recovered).
+-module(duplicate).
+-define(MODULE(X), X).
+later() -> {?MODULE, ?MODULE_STRING, 3 * ?ADD}.
+"#,
+        );
+        let file_id = fixture.files[0];
+        let (diagnostics, unavailable) = native_diagnostics_with_unavailable(
+            &db,
+            &w0039_config(),
+            &DiagnosticsTrigger::Cli,
+            file_id,
+        )
+        .unwrap();
+        assert!(unavailable.is_none());
+        let text = db.file(file_id).text(&db);
+        let mut reports: Vec<_> = diagnostics.normal.iter().collect();
+        reports.sort_by_key(|diagnostic| diagnostic.range.start());
+        assert_eq_expected!(
+            vec![
+                ("expanded:E1507".to_owned(), "?MODULE"),
+                (
+                    "expanded:E1513".to_owned(),
+                    "-define(MODULE_STRING, wrong).",
+                ),
+                ("expanded:P1798".to_owned(), "-module(?MISSING)."),
+                ("expanded:L1202".to_owned(), "-module(duplicate)."),
+                ("expanded:E1513".to_owned(), "-define(MODULE(X), X)."),
+                ("W0039".to_owned(), "?ADD"),
+            ],
+            reports
+                .into_iter()
+                .map(|diagnostic| { (diagnostic.code.as_code(), &text[diagnostic.range]) })
+                .collect::<Vec<_>>()
+        );
+    }
 
     fn w0039_config() -> DiagnosticsConfig {
         DiagnosticsConfig::default()
@@ -1154,6 +1265,84 @@ mod tests {
     }
 
     #[test]
+    fn w0039_declarative_fixture_checks_both_fixes_on_both_backends() {
+        let source = r#"
+            -module(main).
+            -define(ADD(B, C), B + C).
+            -define(RATE(T, I), round(T * I)).
+            -define(SAFE, (1 + 2)).
+            call(A, B, C) -> A * ?ADD(B, C).
+            %%                   ^^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                            | 💡 Add parens to macro call
+            %%                            | 💡 <suppression>
+            argument() -> ?RATE(_T = 30, 60).
+            %%            ^^^^^^^^^^^^^^^^^^ warning: W0039: The macro expansion can have unexpected precedence here
+            %%                             | 💡 Add parens to macro argument
+            %%                             | 💡 <suppression>
+            safe(A) -> A * ?SAFE.
+        "#;
+        let (expanded_db, expanded_fixture, expanded) = check_fixture(source);
+        let (legacy_db, legacy_fixture) = RootDatabase::with_fixture(source);
+        let legacy = crate::diagnostics::native_diagnostics(
+            &legacy_db,
+            &w0039_config(),
+            &DiagnosticsTrigger::Cli,
+            &Vec::new(),
+            legacy_fixture.file_id(),
+        )
+        .normal;
+        let files = [FileAnnotations::new(
+            &legacy_fixture,
+            legacy_fixture.file_id(),
+            convert_diagnostics_to_annotations(legacy.clone()),
+        )];
+        assert_fixture_annotations(&legacy_db, source, legacy_fixture.files.len(), &files);
+
+        let expected = trim_indent(
+            r#"
+            -module(main).
+            -define(ADD(B, C), B + C).
+            -define(RATE(T, I), round(T * I)).
+            -define(SAFE, (1 + 2)).
+            call(A, B, C) -> A * (?ADD(B, C)).
+            argument() -> ?RATE((_T = 30), 60).
+            safe(A) -> A * ?SAFE.
+            "#,
+        );
+        for (file, mut text, mut diagnostics) in [
+            (
+                legacy_fixture.file_id(),
+                legacy_db
+                    .file(legacy_fixture.file_id())
+                    .text(&legacy_db)
+                    .to_string(),
+                legacy,
+            ),
+            (
+                expanded_fixture.file_id(),
+                expanded_db
+                    .file(expanded_fixture.file_id())
+                    .text(&expanded_db)
+                    .to_string(),
+                expanded,
+            ),
+        ] {
+            diagnostics.sort_by_key(|diagnostic| std::cmp::Reverse(diagnostic.range.start()));
+            for diagnostic in diagnostics {
+                let fix = diagnostic
+                    .fixes
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .find(|fix| fix.id.0 == "macro_precedence_add_parens")
+                    .unwrap();
+                fix.source_change.as_ref().unwrap().source_file_edits[&file].apply(&mut text);
+            }
+            assert_eq_expected!(expected, text);
+        }
+    }
+
+    #[test]
     fn expanded_w0039_same_base_legacy_metadata_and_fixes_agree() {
         use elp_ide_db::RootDatabase;
 
@@ -1250,14 +1439,17 @@ f(A) -> A * ?M.
 
     #[test]
     fn expanded_w0039_generated_sections_and_severity_follow_legacy_gates() {
-        let source = r#"%% @partially-generated
+        let source = concat!(
+            "%% \x40partially-generated",
+            r#"
 -module(main).
 -define(M, 1 + 2).
 g(A) -> A * ?M.
 % BEGIN MANUAL SECTION
 f(A) -> A * ?M.
 % END MANUAL SECTION
-"#;
+"#
+        );
         let (db, fixture) = ExpandedDatabase::with_fixture(source);
         let mut lint = LintConfig::default();
         lint.linters.insert(
@@ -1391,5 +1583,214 @@ f(A) -> A * ?M.
             f(A) -> A * ?M.
             "#,
         );
+    }
+
+    #[test]
+    fn expanded_w0039_with_line_preserves_independent_physical_fixes() {
+        let source = r#"-module(main).
+-define(AT, ?LINE).
+-define(M, 1 + 2).
+f() -> {?AT, 3 * ?M}.
+"#;
+        let result = diagnostics(source);
+        assert_eq_expected!(vec!["?M".to_owned()], slices(source));
+        let fix = &result[0].fixes.as_ref().unwrap()[0];
+        assert_eq_expected!("macro_precedence_add_parens", fix.id.0);
+        let change = fix.source_change.as_ref().unwrap();
+        assert_eq_expected!(1, change.source_file_edits.len());
+        let mut edited = source.to_owned();
+        change
+            .source_file_edits
+            .values()
+            .next()
+            .unwrap()
+            .apply(&mut edited);
+        let expected = source.replace("3 * ?M", "3 * (?M)");
+        assert_eq_expected!(expected, edited);
+        assert!(diagnostics(&edited).is_empty());
+    }
+
+    #[test]
+    fn expanded_w0039_function_context_preserves_independent_physical_fixes() {
+        let source = r#"-module(main).
+-define(ARGS,A,B).
+-define(M, 1 + 2).
+f(?ARGS) -> {?FUNCTION_NAME, ?FUNCTION_ARITY, 3 * ?M}.
+"#;
+        let result = diagnostics(source);
+        assert_eq_expected!(vec!["?M".to_owned()], slices(source));
+        let fix = &result[0].fixes.as_ref().unwrap()[0];
+        assert_eq_expected!("macro_precedence_add_parens", fix.id.0);
+        let change = fix.source_change.as_ref().unwrap();
+        assert_eq_expected!(1, change.source_file_edits.len());
+        let mut edited = source.to_owned();
+        change
+            .source_file_edits
+            .values()
+            .next()
+            .unwrap()
+            .apply(&mut edited);
+        let expected = source.replace("3 * ?M", "3 * (?M)");
+        assert_eq_expected!(expected, edited);
+        assert!(diagnostics(&edited).is_empty());
+    }
+
+    #[test]
+    fn expanded_w0039_runtime_dictionary_preserves_independent_physical_fixes() {
+        let source = r#"-module(main).
+-define(M, 1 + 2).
+f() -> {?MACHINE,?OTP_RELEASE,?'LINE',3 * ?M}.
+"#;
+        let result = diagnostics(source);
+        assert_eq_expected!(vec!["?M".to_owned()], slices(source));
+        let fix = &result[0].fixes.as_ref().unwrap()[0];
+        assert_eq_expected!("macro_precedence_add_parens", fix.id.0);
+        let mut edited = source.to_owned();
+        fix.source_change
+            .as_ref()
+            .unwrap()
+            .source_file_edits
+            .values()
+            .next()
+            .unwrap()
+            .apply(&mut edited);
+        let expected = source.replace("3 * ?M", "3 * (?M)");
+        assert_eq_expected!(expected, edited);
+        assert!(diagnostics(&edited).is_empty());
+    }
+
+    #[test]
+    fn expanded_w0039_configured_literals_preserve_independent_physical_fixes() {
+        use elp_ide_db::elp_base_db::SourceDatabase;
+        use elp_ide_db::elp_base_db::salsa::Setter;
+
+        let fixture = r#"//- /src/main.erl macros:[{VALUE,'A + B'}]
+-module(main).
+-define(M, 1 + 2).
+f() -> {?VALUE, 3 * ?M}.
+"#;
+        let (mut db, file) = ExpandedDatabase::with_single_file(fixture);
+        let source = db.file(file).text(&db);
+        let diagnostics = fixture_diagnostics(&db, file);
+        assert_eq_expected!(1, diagnostics.len());
+        let diagnostic = &diagnostics[0];
+        assert_eq_expected!("?M", &source[diagnostic.range]);
+        let fix = &diagnostic.fixes.as_ref().unwrap()[0];
+        assert_eq_expected!("macro_precedence_add_parens", fix.id.0);
+        let mut edited = source.to_string();
+        fix.source_change.as_ref().unwrap().source_file_edits[&file].apply(&mut edited);
+        let expected = source.replace("3 * ?M", "3 * (?M)");
+        assert_eq_expected!(expected, edited);
+        db.file(file).set_text(&mut db).to(Arc::from(edited));
+        assert!(fixture_diagnostics(&db, file).is_empty());
+    }
+
+    #[test]
+    fn expanded_w0039_configured_dictionary_keeps_independent_physical_fixes() {
+        use elp_ide_db::elp_base_db::SourceDatabase;
+        use elp_ide_db::elp_base_db::salsa::Setter;
+
+        let fixture = r#"//- /src/main.erl macros:[{FUNCTION_NAME,configured,redefine}]
+-module(main).
+-define(M, 1 + 2).
+f() -> {?'FUNCTION_NAME',?FUNCTION_NAME,3 * ?M}.
+"#;
+        let (mut db, file) = ExpandedDatabase::with_single_file(fixture);
+        let source = db.file(file).text(&db);
+        let diagnostics = fixture_diagnostics(&db, file);
+        assert_eq_expected!(1, diagnostics.len());
+        let diagnostic = &diagnostics[0];
+        assert_eq_expected!("?M", &source[diagnostic.range]);
+        let fix = &diagnostic.fixes.as_ref().unwrap()[0];
+        assert_eq_expected!("macro_precedence_add_parens", fix.id.0);
+        let mut edited = source.to_string();
+        fix.source_change.as_ref().unwrap().source_file_edits[&file].apply(&mut edited);
+        assert_eq_expected!(source.replace("3 * ?M", "3 * (?M)"), edited);
+        db.file(file).set_text(&mut db).to(Arc::from(edited));
+        assert!(fixture_diagnostics(&db, file).is_empty());
+    }
+
+    #[test]
+    fn expanded_w0039_active_file_name_preserves_independent_physical_fixes() {
+        let source = r#"-module(main).
+-define(NAME, ?FILE).
+-define(M, 1 + 2).
+-file("generated/header.hrl",17).
+f() -> {?NAME, 3 * ?M}.
+"#;
+        assert_eq_expected!(vec!["?M".to_owned()], slices(source));
+        let result = diagnostics(source);
+        let fix = &result[0].fixes.as_ref().unwrap()[0];
+        assert_eq_expected!("macro_precedence_add_parens", fix.id.0);
+        let mut edited = source.to_owned();
+        fix.source_change
+            .as_ref()
+            .unwrap()
+            .source_file_edits
+            .values()
+            .next()
+            .unwrap()
+            .apply(&mut edited);
+        assert_eq_expected!(source.replace("3 * ?M", "3 * (?M)"), edited);
+        assert!(diagnostics(&edited).is_empty());
+    }
+
+    #[test]
+    fn expanded_w0039_module_context_preserves_independent_physical_fixes() {
+        let source = r#"-module(chosen).
+-define(PAIR,{?MODULE,?MODULE_STRING}).
+-define(M,1 + 2).
+f() -> {?PAIR,3 * ?M}.
+"#;
+        assert_eq_expected!(vec!["?M".to_owned()], slices(source));
+        let result = diagnostics(source);
+        let fix = &result[0].fixes.as_ref().unwrap()[0];
+        assert_eq_expected!("macro_precedence_add_parens", fix.id.0);
+        let mut edited = source.to_owned();
+        fix.source_change
+            .as_ref()
+            .unwrap()
+            .source_file_edits
+            .values()
+            .next()
+            .unwrap()
+            .apply(&mut edited);
+        assert_eq_expected!(source.replace("3 * ?M", "3 * (?M)"), edited);
+        assert!(diagnostics(&edited).is_empty());
+    }
+
+    #[test]
+    fn expanded_w0039_standalone_header_context_preserves_physical_fixes() {
+        let analyze = |source: &str| {
+            let (db, fixture) = ExpandedDatabase::with_fixture(&format!(
+                r#"//- /app/include/context.hrl
+{source}"#
+            ));
+            let config = DiagnosticsConfig::default()
+                .configure_diagnostics(&LintConfig::default(), &["W0039".to_owned()], &[])
+                .unwrap();
+            native_diagnostics(&db, &config, &DiagnosticsTrigger::Cli, fixture.files[0])
+                .unwrap()
+                .normal
+        };
+        let source = r#"-define(PAIR,{?MODULE,?MODULE_STRING}).
+-define(M,1 + 2).
+f() -> {?PAIR,3 * ?M}.
+"#;
+        let result = analyze(source);
+        assert_eq_expected!(1, result.len());
+        let fix = &result[0].fixes.as_ref().unwrap()[0];
+        assert_eq_expected!("macro_precedence_add_parens", fix.id.0);
+        let mut edited = source.to_owned();
+        fix.source_change
+            .as_ref()
+            .unwrap()
+            .source_file_edits
+            .values()
+            .next()
+            .unwrap()
+            .apply(&mut edited);
+        assert_eq_expected!(source.replace("3 * ?M", "3 * (?M)"), edited);
+        assert!(analyze(&edited).is_empty());
     }
 }

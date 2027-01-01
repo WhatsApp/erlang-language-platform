@@ -339,13 +339,15 @@ mod tests {
     use elp_ide::elp_ide_db::elp_base_db::SourceDatabase;
     use elp_ide::elp_ide_db::elp_base_db::VfsPath;
     use elp_ide::elp_ide_db::elp_base_db::assert_eq_expected;
+    use elp_ide::elp_ide_db::elp_base_db::fixture::fixture_vfs_path;
     use elp_ide::elp_ide_db::elp_base_db::lower;
     use elp_project_model::AppName;
     use elp_project_model::Project;
     use elp_project_model::ProjectAppData;
     use elp_project_model::otp::Otp;
+    use elp_project_model::test_fixture::fixture_abs_path;
+    use elp_project_model::test_fixture::fixture_display_path;
     use fxhash::FxHashSet;
-    use vfs::AbsPathBuf;
     use vfs::FileId;
 
     use super::bundled_files;
@@ -364,7 +366,12 @@ mod tests {
         fn apply(&mut self, changes: &[(&str, Option<&str>)]) -> Vec<(FileId, ChangeKind)> {
             let pending = changes
                 .iter()
-                .map(|(path, text)| (path_of(path), text.map(|text| text.as_bytes().to_vec())))
+                .map(|(path, text)| {
+                    (
+                        fixture_vfs_path(path),
+                        text.map(|text| text.as_bytes().to_vec()),
+                    )
+                })
                 .collect();
             let changes = file_changes(&self.db, &self.file_map, pending);
             let changed = changes
@@ -391,15 +398,11 @@ mod tests {
         }
     }
 
-    fn path_of(path: &str) -> VfsPath {
-        VfsPath::new_real_path(path.to_string())
-    }
-
     #[test]
     fn identical_contents_record_no_change() {
         let mut files = Files::default();
         let created = files.apply(&[("/a.erl", Some("-module(a)."))]);
-        let file_id = files.file_id(&path_of("/a.erl")).unwrap();
+        let file_id = files.file_id(&fixture_vfs_path("/a.erl")).unwrap();
         assert_eq_expected!(vec![(file_id, ChangeKind::Create)], created);
 
         let reloaded = files.apply(&[("/a.erl", Some("-module(a)."))]);
@@ -425,10 +428,10 @@ mod tests {
         let file_id = FileId::from_raw(0);
         assert_eq_expected!(vec![(file_id, ChangeKind::Create)], changed);
         assert_eq_expected!("-module(last).", files.text(file_id));
-        assert_eq_expected!(None, files.file_id(&path_of("/b.erl")));
+        assert_eq_expected!(None, files.file_id(&fixture_vfs_path("/b.erl")));
         assert_eq_expected!(
             FileId::from_raw(1),
-            files.file_map.intern(&files.db, path_of("/b.erl"))
+            files.file_map.intern(&files.db, fixture_vfs_path("/b.erl"))
         );
     }
 
@@ -436,23 +439,23 @@ mod tests {
     fn a_deleted_file_is_emptied_and_keeps_its_id() {
         let mut files = Files::default();
         files.apply(&[("/a.erl", Some("-module(a)."))]);
-        let file_id = files.file_id(&path_of("/a.erl")).unwrap();
+        let file_id = files.file_id(&fixture_vfs_path("/a.erl")).unwrap();
 
         let deleted = files.apply(&[("/a.erl", None)]);
         assert_eq_expected!(vec![(file_id, ChangeKind::Delete)], deleted);
         assert_eq_expected!("", files.text(file_id));
-        assert_eq_expected!(None, files.file_id(&path_of("/a.erl")));
+        assert_eq_expected!(None, files.file_id(&fixture_vfs_path("/a.erl")));
 
         let recreated = files.apply(&[("/a.erl", Some("-module(a)."))]);
         assert_eq_expected!(vec![(file_id, ChangeKind::Create)], recreated);
-        assert_eq_expected!(Some(file_id), files.file_id(&path_of("/a.erl")));
+        assert_eq_expected!(Some(file_id), files.file_id(&fixture_vfs_path("/a.erl")));
     }
 
     #[test]
     fn a_recreated_file_keeps_its_file() {
         let mut files = Files::default();
         files.apply(&[("/a.erl", Some("-module(a)."))]);
-        let file_id = files.file_id(&path_of("/a.erl")).unwrap();
+        let file_id = files.file_id(&fixture_vfs_path("/a.erl")).unwrap();
         let file = files.db.file(file_id);
 
         files.apply(&[("/a.erl", None)]);
@@ -472,7 +475,7 @@ mod tests {
     fn a_change_of_line_endings_alone_is_a_modification() {
         let mut files = Files::default();
         files.apply(&[("/a.erl", Some("-module(a).\n"))]);
-        let file_id = files.file_id(&path_of("/a.erl")).unwrap();
+        let file_id = files.file_id(&fixture_vfs_path("/a.erl")).unwrap();
 
         let modified = files.apply(&[("/a.erl", Some("-module(a).\r\n"))]);
         assert_eq_expected!(vec![(file_id, ChangeKind::Modify)], modified);
@@ -484,7 +487,7 @@ mod tests {
     fn a_change_back_to_unix_line_endings_is_a_modification() {
         let mut files = Files::default();
         files.apply(&[("/a.erl", Some("-module(a).\r\n"))]);
-        let file_id = files.file_id(&path_of("/a.erl")).unwrap();
+        let file_id = files.file_id(&fixture_vfs_path("/a.erl")).unwrap();
 
         let modified = files.apply(&[("/a.erl", Some("-module(a).\n"))]);
         assert_eq_expected!(vec![(file_id, ChangeKind::Modify)], modified);
@@ -494,17 +497,17 @@ mod tests {
     #[test]
     fn a_listed_file_has_its_app_before_it_loads() {
         let mut files = Files::default();
-        let listed = AbsPathBuf::assert("/app/src/listed.erl".into());
+        let listed = fixture_abs_path("/app/src/listed.erl");
         let mut app = ProjectAppData::fixture_app_data(
             AppName("app".to_string()),
-            AbsPathBuf::assert("/app".into()),
+            fixture_abs_path("/app"),
             vec![],
-            vec![AbsPathBuf::assert("/app/src".into())],
+            vec![fixture_abs_path("/app/src")],
             vec![],
         );
         app.srcs = vec![listed.clone()];
         let mut project = Project::empty(Otp {
-            lib_dir: AbsPathBuf::assert("/otp".into()),
+            lib_dir: fixture_abs_path("/otp"),
         });
         project.add_apps(vec![app]);
         let projects = [project];
@@ -519,7 +522,10 @@ mod tests {
                 .map(|app| app.name(&files.db).clone())
         };
         let expected_app = Some(AppName("app".to_string()));
-        assert_eq_expected!(None, files.file_id(&path_of("/app/src/listed.erl")));
+        assert_eq_expected!(
+            None,
+            files.file_id(&fixture_vfs_path("/app/src/listed.erl"))
+        );
         assert_eq_expected!(expected_app, app_name(&files), "before the file loads");
 
         files.apply(&[("/app/src/listed.erl", Some("-module(listed)."))]);
@@ -529,12 +535,10 @@ mod tests {
     #[test]
     fn the_directories_of_an_otp_projects_apps_are_not_watched() {
         let otp = Otp {
-            lib_dir: AbsPathBuf::assert("/otp/lib".into()),
+            lib_dir: fixture_abs_path("/otp/lib"),
         };
-        let app = ProjectAppData::otp_app_data(
-            "stdlib-1.0",
-            &AbsPathBuf::assert("/otp/lib/stdlib-1.0".into()),
-        );
+        let app =
+            ProjectAppData::otp_app_data("stdlib-1.0", &fixture_abs_path("/otp/lib/stdlib-1.0"));
         let otp_project = Project::otp(otp.clone(), vec![app.clone()]);
 
         assert_eq_expected!(
@@ -543,7 +547,9 @@ mod tests {
         );
         assert!(
             watch_paths_for_app(&Project::empty(otp), &app)
-                .contains(&"/otp/lib/stdlib-1.0/src/**/*.{e,h}rl".to_string()),
+                .iter()
+                .map(fixture_display_path)
+                .any(|path| path == "/otp/lib/stdlib-1.0/src/**/*.{e,h}rl"),
             "the same app of another project should have its directories watched"
         );
     }
@@ -552,12 +558,12 @@ mod tests {
     fn bundled_files_come_once_per_otp_installation() {
         let project = |lib_dir: &str| {
             Project::empty(Otp {
-                lib_dir: AbsPathBuf::assert(lib_dir.into()),
+                lib_dir: fixture_abs_path(lib_dir),
             })
         };
         let projects = [project("/otp1"), project("/otp1"), project("/otp2")];
         let paths: Vec<String> = bundled_files(&ProjectApps::new(&projects, IncludeOtp::Yes))
-            .map(|(path, _)| path.to_string())
+            .map(|(path, _)| fixture_display_path(path))
             .collect();
 
         let unique: FxHashSet<&String> = paths.iter().collect();
@@ -578,13 +584,13 @@ mod tests {
     fn include_dirs_become_part_of_the_app_file_set() {
         let app = ProjectAppData::fixture_app_data(
             AppName("appA".to_string()),
-            AbsPathBuf::assert("/project/apps/appA".into()),
-            vec![AbsPathBuf::assert("/project/inc".into())],
-            vec![AbsPathBuf::assert("/project/apps/appA/src".into())],
+            fixture_abs_path("/project/apps/appA"),
+            vec![fixture_abs_path("/project/inc")],
+            vec![fixture_abs_path("/project/apps/appA/src")],
             vec![],
         );
         let mut project = Project::empty(Otp {
-            lib_dir: AbsPathBuf::assert("/otp/lib".into()),
+            lib_dir: fixture_abs_path("/otp/lib"),
         });
         project.add_apps(vec![app]);
         let projects = [project];
@@ -602,11 +608,15 @@ mod tests {
         // One set per app, plus a catch-all set for files outside every app.
         assert_eq_expected!(2, file_sets.len());
         assert!(
-            file_sets[0].file_for_path(&path_of(app_file)).is_some(),
+            file_sets[0]
+                .file_for_path(&fixture_vfs_path(app_file))
+                .is_some(),
             "file under the app src dir should be in the app's file set"
         );
         assert!(
-            file_sets[0].file_for_path(&path_of(include_file)).is_some(),
+            file_sets[0]
+                .file_for_path(&fixture_vfs_path(include_file))
+                .is_some(),
             "file under an external include dir should be in the app's file set"
         );
     }

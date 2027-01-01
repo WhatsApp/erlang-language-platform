@@ -249,9 +249,18 @@ impl Otp {
 
     /// OTP 29 added the `is_integer/3` guard BIF.
     pub fn supports_is_integer_3() -> bool {
+        Self::release_at_least(29)
+    }
+
+    /// OTP 29 added multi-valued comprehensions (EEP 78).
+    pub fn supports_multi_valued_comprehensions() -> bool {
+        Self::release_at_least(29)
+    }
+
+    fn release_at_least(release: u32) -> bool {
         Self::version()
             .and_then(|v| v.parse::<u32>().ok())
-            .is_some_and(|v| v >= 29)
+            .is_some_and(|v| v >= release)
     }
 
     pub fn discover(path: Utf8PathBuf, otp_config: &OtpConfig) -> (Otp, Vec<ProjectAppData>) {

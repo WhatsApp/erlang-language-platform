@@ -78,6 +78,14 @@ impl Database {
         file_form_list_with_source(self, file_id)
     }
 
+    /// Return the local function definitions selected by the Expanded preprocessor.
+    pub fn def_map_local(
+        &self,
+        file_id: FileId,
+    ) -> Result<Arc<macro_input::LocalFunctionDefinitions>, macro_input::ExpansionError> {
+        macro_input::local_function_definitions(self, file_id)
+    }
+
     /// Retains the current query storage and its source identities for a reader.
     pub fn snapshot(&self) -> Self {
         self.clone()

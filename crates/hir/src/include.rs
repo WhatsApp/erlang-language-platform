@@ -50,6 +50,7 @@ mod tests {
     use elp_base_db::RootQueryDb;
     use elp_base_db::SourceDatabase;
     use elp_base_db::fixture::WithFixture;
+    use elp_base_db::fixture_display_path;
     use expect_test::Expect;
     use expect_test::expect;
 
@@ -67,12 +68,12 @@ mod tests {
                 let resolved = db
                     .resolve_include(db.file_app(file_id), InFile::new(file_id, idx))
                     .unwrap_or_else(|| panic!("unresolved include: {include:?}"));
-                let resolved_path = db
-                    .source_root(db.file_source_root(resolved).source_root_id(&db))
-                    .source_root(&db)
-                    .path_for_file(&resolved)
-                    .unwrap()
-                    .clone();
+                let resolved_path = fixture_display_path(
+                    db.source_root(db.file_source_root(resolved).source_root_id(&db))
+                        .source_root(&db)
+                        .path_for_file(&resolved)
+                        .unwrap(),
+                );
                 (include, resolved_path)
             })
             .map(|(include, resolved)| match include {

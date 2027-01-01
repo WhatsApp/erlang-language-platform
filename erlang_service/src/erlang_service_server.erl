@@ -42,11 +42,22 @@
 %% Macros
 %%==============================================================================
 -define(SERVER, ?MODULE).
+%% ASCII DLE (Data Link Escape), the escape byte ELP uses on Windows.
+-define(DLE, 16#10).
 
 %%==============================================================================
 %% Type Definitions
 %%==============================================================================
--type state() :: #{io := port(), requests := [request_entry()], own_requests := [own_request_entry()]}.
+-type state() :: #{
+    io := port(),
+    requests := [request_entry()],
+    own_requests := [own_request_entry()],
+    input := input()
+}.
+%% Decoded stdin chunks, their total size, and a trailing escape byte if one
+%% has arrived without its escaped byte. Chunks stay separate until a full
+%% length-prefixed message is available.
+-type input() :: {queue:queue(binary()), non_neg_integer(), binary()}.
 -type request_entry() :: {pid(), id(), reference() | infinity}.
 -type own_request_entry() :: {id(), gen_server:from()}.
 -type result() :: {result, id(), [segment()]}.
@@ -95,7 +106,10 @@ init(noargs) ->
     Port = open_port({fd, 0, 1}, [
         eof,
         binary,
-        {packet, 4},
+        case escaped_stdin() of
+            true -> stream;
+            false -> {packet, 4}
+        end,
         %% Disable busy limits.
         %% Experience shows that if they are enabled they can cause
         %% the entire process to hang, on the send to the device, when
@@ -103,8 +117,18 @@ init(noargs) ->
         {busy_limits_port, disabled},
         {busy_limits_msgq, disabled}
     ]),
-    State = #{io => Port, requests => [], own_requests => []},
+    State = #{io => Port, requests => [], own_requests => [], input => {queue:new(), 0, <<>>}},
     {ok, State}.
+
+%% On Windows, OTP releases before 30 turn every `\r` that a port reads from
+%% stdin into `\n` (erlang/otp#10258), so ELP escapes `\r` in the messages it
+%% sends and the messages carry their own length prefix.
+-spec escaped_stdin() -> boolean().
+escaped_stdin() ->
+    case os:type() of
+        {win32, _} -> true;
+        _ -> false
+    end.
 
 -spec handle_call({request, id(), any()}, gen_server:from(), state()) ->
     {noreply, state()} | {stop | reply, any(), state()}.
@@ -150,8 +174,19 @@ handle_cast({exception, Id, ExceptionData}, #{io := IO, requests := Requests} = 
     end.
 
 -spec handle_info(any(), state()) -> {noreply, state()}.
-handle_info({IO, {data, Data}}, #{io := IO} = State) when is_binary(Data) ->
-    handle_request(Data, State);
+handle_info({IO, {data, Data}}, #{io := IO, input := {Chunks, Size, Pending}} = State) when is_binary(Data) ->
+    case escaped_stdin() of
+        true ->
+            {More, NewPending} = unescape(<<Pending/binary, Data/binary>>),
+            NewQueue =
+                case More of
+                    <<>> -> Chunks;
+                    _ -> queue:in(More, Chunks)
+                end,
+            handle_messages(NewQueue, Size + byte_size(More), NewPending, State);
+        false ->
+            handle_request(Data, State)
+    end;
 handle_info({IO, eof}, #{io := IO} = State) ->
     %% stdin closed, we're done
     reply(-1, <<"EXT">>, IO),
@@ -172,19 +207,119 @@ handle_info({timeout, Pid}, #{io := IO, requests := Requests} = State) ->
 %% Internal Functions
 %%==============================================================================
 reply(Id, Data, Device) ->
-    Reply = [<<Id:64/big, 0>> | Data],
-    Device ! {self(), {command, Reply}},
-    ok.
+    send([<<Id:64/big, 0>> | Data], Device).
 
 reply_exception(Id, Data, Device) ->
-    Reply = [<<Id:64/big, 1>> | Data],
-    Device ! {self(), {command, Reply}},
-    ok.
+    send([<<Id:64/big, 1>> | Data], Device).
 
 request(Id, Data, Device) ->
-    Req = [<<Id:64/big, 2>> | Data],
-    Device ! {self(), {command, Req}},
+    send([<<Id:64/big, 2>> | Data], Device).
+
+-spec send(iodata(), port()) -> ok.
+send(Message, Device) ->
+    Command =
+        case escaped_stdin() of
+            true -> [<<(iolist_size(Message)):32/big>> | Message];
+            false -> Message
+        end,
+    Device ! {self(), {command, Command}},
     ok.
+
+-doc """
+Undoes the escaping of `\r` and of the escape byte itself, each sent as the
+escape byte followed by the original byte XOR 16#20. Returns the unescaped
+bytes and a trailing escape byte whose escaped byte has not arrived yet.
+""".
+-spec unescape(binary()) -> {binary(), binary()}.
+unescape(Bin) ->
+    unescape(Bin, []).
+
+-spec unescape(binary(), [binary() | byte()]) -> {binary(), binary()}.
+unescape(<<>>, Acc) ->
+    {iolist_to_binary(lists:reverse(Acc)), <<>>};
+unescape(<<?DLE>>, Acc) ->
+    {iolist_to_binary(lists:reverse(Acc)), <<?DLE>>};
+unescape(<<?DLE, Byte, Rest/binary>>, Acc) ->
+    unescape(Rest, [Byte bxor 16#20 | Acc]);
+unescape(Bin, Acc) ->
+    case binary:match(Bin, <<?DLE>>) of
+        nomatch ->
+            unescape(<<>>, [Bin | Acc]);
+        {Pos, 1} ->
+            <<Plain:Pos/binary, Rest/binary>> = Bin,
+            unescape(Rest, [Plain | Acc])
+    end.
+
+-spec handle_messages(queue:queue(binary()), non_neg_integer(), binary(), state()) -> {noreply, state()}.
+handle_messages(Chunks, Size, Pending, State) ->
+    case process_complete_messages(Chunks, Size, []) of
+        {incomplete, IncompleteChunks, IncompleteSize} ->
+            {noreply, State#{input => {IncompleteChunks, IncompleteSize, Pending}}};
+        {complete, Messages, RestChunks, RestSize} ->
+            NewState = lists:foldl(
+                fun(Message, AccState) ->
+                    {noreply, NextState} = handle_request(Message, AccState),
+                    NextState
+                end,
+                State,
+                Messages
+            ),
+            handle_messages(RestChunks, RestSize, Pending, NewState)
+    end.
+
+-spec process_complete_messages(queue:queue(binary()), non_neg_integer(), [binary()]) ->
+    {incomplete, queue:queue(binary()), non_neg_integer()}
+    | {complete, [binary()], queue:queue(binary()), non_neg_integer()}.
+process_complete_messages(Chunks, Size, Acc) when Size < 4 ->
+    finish_messages(Chunks, Size, Acc);
+process_complete_messages(Chunks, Size, Acc) ->
+    {value, FirstChunk} = queue:peek(Chunks),
+    case byte_size(FirstChunk) >= 4 of
+        true ->
+            <<Length:32/big, _/binary>> = FirstChunk,
+            process_message(Length, Chunks, Size, Acc);
+        false ->
+            {PrefixChunks, _RestChunks, _RestSize} = take_bytes(4, Chunks, Size, queue:new()),
+            <<Length:32/big>> = iolist_to_binary(queue:to_list(PrefixChunks)),
+            process_message(Length, Chunks, Size, Acc)
+    end.
+
+-spec process_message(non_neg_integer(), queue:queue(binary()), non_neg_integer(), [binary()]) ->
+    {incomplete, queue:queue(binary()), non_neg_integer()}
+    | {complete, [binary()], queue:queue(binary()), non_neg_integer()}.
+process_message(Length, Chunks, Size, Acc) ->
+    MessageSize = 4 + Length,
+    case Size >= MessageSize of
+        false ->
+            finish_messages(Chunks, Size, Acc);
+        true ->
+            {MessageChunks, RemainingChunks, RemainingSize} =
+                take_bytes(MessageSize, Chunks, Size, queue:new()),
+            <<_:32, Message:Length/binary>> = iolist_to_binary(queue:to_list(MessageChunks)),
+            process_complete_messages(RemainingChunks, RemainingSize, [Message | Acc])
+    end.
+
+-spec finish_messages(queue:queue(binary()), non_neg_integer(), [binary()]) ->
+    {incomplete, queue:queue(binary()), non_neg_integer()}
+    | {complete, [binary()], queue:queue(binary()), non_neg_integer()}.
+finish_messages(Chunks, Size, []) ->
+    {incomplete, Chunks, Size};
+finish_messages(Chunks, Size, Acc) ->
+    {complete, lists:reverse(Acc), Chunks, Size}.
+
+-spec take_bytes(non_neg_integer(), queue:queue(binary()), non_neg_integer(), queue:queue(binary())) ->
+    {queue:queue(binary()), queue:queue(binary()), non_neg_integer()}.
+take_bytes(0, Chunks, Size, Acc) ->
+    {Acc, Chunks, Size};
+take_bytes(Count, Chunks, Size, Acc) ->
+    {{value, Chunk}, Rest} = queue:out(Chunks),
+    case byte_size(Chunk) =< Count of
+        true ->
+            take_bytes(Count - byte_size(Chunk), Rest, Size - byte_size(Chunk), queue:in(Chunk, Acc));
+        false ->
+            <<Taken:Count/binary, Remaining/binary>> = Chunk,
+            {queue:in(Taken, Acc), queue:in_r(Remaining, Rest), Size - Count}
+    end.
 
 -spec process_request_async(atom(), id(), binary(), [any()]) -> pid().
 process_request_async(Module, Id, Data, AdditionalParams) ->
@@ -222,6 +357,8 @@ handle_request(<<"TXT", Id:64/big, Sz:32, FileText:Sz/binary, Data/binary>>, Sta
             unicode:characters_to_binary([io_lib:format("~p.~n", [Form]) || Form <- Forms])
         end,
     request(erlang_service_lint, Id, Data, [FileText, PostProcess, true], infinity, State);
+handle_request(<<"TOK", Id:64/big, Sz:32, FileText:Sz/binary, Data/binary>>, State) ->
+    request(erlang_service_epp, Id, Data, [FileText, true], infinity, State);
 handle_request(<<"DCP", Id:64/big, Data/binary>>, State) ->
     request(erlang_service_edoc, Id, Data, [], infinity, State);
 handle_request(<<"CTI", Id:64/big, Sz:32, AstBinary:Sz/binary, Data/binary>>, State) ->

@@ -8,6 +8,8 @@
  * above-listed licenses.
  */
 
+use std::collections::BTreeSet;
+
 use elp_ide_db::RootDatabase;
 use elp_ide_db::elp_base_db::CURSOR_MARKER;
 use elp_ide_db::elp_base_db::FileId;
@@ -16,8 +18,13 @@ use elp_ide_db::elp_base_db::FileRange;
 use elp_ide_db::elp_base_db::RangeOrOffset;
 use elp_ide_db::elp_base_db::assert_eq_expected;
 use elp_ide_db::elp_base_db::fixture::WithFixture;
+use elp_syntax::TextRange;
 use expect_test::Expect;
 use expect_test::expect;
+use hir::AnyExpr;
+use hir::AnyExprRef;
+use hir::Expr;
+use hir::Pat;
 use hir::Semantic;
 use hir::Strategy;
 use hir::fold::MacroStrategy;
@@ -30,6 +37,7 @@ use crate::Match;
 use crate::MatchFinder;
 use crate::SsrRule;
 use crate::SsrSearchScope;
+use crate::matching::PatternIterator;
 
 #[track_caller]
 fn parse_error_text(query: &str) -> String {
@@ -44,6 +52,272 @@ fn parse_good_text(query: &str, expect: Expect) {
     let pattern = SsrRule::parse_str(&db, query);
     let actual = pattern.unwrap().tree_print();
     expect.assert_eq(actual.as_str());
+}
+
+#[test]
+fn ssr_anonymous_single_occurrences_are_independent_and_uncaptured() {
+    assert_matches(
+        "ssr: audit:emit(_@_, _@_).",
+        "run() -> {audit:emit(first, different), audit:emit(same, same)}.",
+        &[
+            ("audit:emit(first, different)", &[]),
+            ("audit:emit(same, same)", &[]),
+        ],
+    );
+    assert_matches(
+        "ssr: {_@_, _@_}.",
+        "run({First, Different}) -> ok.",
+        &[("{First, Different}", &[])],
+    );
+}
+
+#[test]
+fn ssr_named_single_occurrences_still_enforce_equality() {
+    assert_matches(
+        "ssr: audit:emit(_@A, _@A).",
+        "run() -> {audit:emit(first, different), audit:emit(same, same)}.",
+        &[("audit:emit(same, same)", &[("_@A", &["same", "same"])])],
+    );
+}
+
+#[test]
+fn ssr_placeholder_spellings_in_code_are_not_placeholders_in_equivalence() {
+    assert_matches(
+        "ssr: audit:emit(_@A, _@A).",
+        "run() -> {audit:emit(other, _@X), audit:emit(_@X, _@X)}.",
+        &[("audit:emit(_@X, _@X)", &[("_@A", &["_@X", "_@X"])])],
+    );
+    assert_matches(
+        "ssr: audit:emit(_@A, _@A).",
+        "run() -> {audit:emit(other, '@X'), audit:emit('@X', '@X')}.",
+        &[("audit:emit('@X', '@X')", &[("_@A", &["'@X'", "'@X'"])])],
+    );
+    assert_matches(
+        "ssr: foo({_@@A}, {_@@A}).",
+        "run() -> {foo({_@X}, {other}), foo({_@X}, {_@X})}.",
+        &[("foo({_@X}, {_@X})", &[("_@@A", &["_@X", "_@X"])])],
+    );
+}
+
+#[test]
+fn ssr_pattern_iterator_leaf_agrees_with_new_any_expr() {
+    let (db, file_id) = RootDatabase::with_single_file(
+        r#"
+        -module(leaf).
+        -record(rec, {field}).
+        -define(M(A), A).
+        -type t() :: {integer(), atom()}.
+        -foo({a, 1}).
+        pats({a, [B | C], <<D/binary>>, -1, E + 1, F = {g}, #rec{field = H},
+              #rec.field, #mod:name{k = I}, #{k := J}, ?M(K), (L)}) -> ok.
+        exprs(X, R, M) ->
+            A = X,
+            B = {a, [X | X], <<X/binary>>, -X, X + 1, (X)},
+            C = {#rec{field = X}, R#rec{field = X}, #rec.field, R#rec.field},
+            D = {#mod:name{k = X}, X#mod:name{k = X}, X#mod:name.k},
+            E = {#{k => X}, M#{k := X}, catch X, ?M(X), local(X),
+                 [Y || Y <- X]},
+            F = begin X end,
+            G = if X -> a; true -> b end,
+            H = case X of a -> b end,
+            I = receive a -> b after 0 -> c end,
+            J = try X of a -> b catch _:_ -> c after ok end,
+            K = {fun exprs/3, fun(Y) -> Y end},
+            L = maybe Y ?= X, Y else _ -> ok end,
+            {A, B, C, D, E, F, G, H, I, J, K, L}.
+        local(X) -> X.
+        "#,
+    );
+    let sema = Semantic::new(&db);
+    let mut items = vec![AnyExpr::Expr(Expr::Missing), AnyExpr::Pat(Pat::Missing)];
+    SsrSearchScope::WholeFile(file_id).fold(
+        &sema,
+        Strategy {
+            macros: MacroStrategy::DoNotExpand,
+            parens: ParenStrategy::VisibleParens,
+        },
+        (),
+        &mut |(), ctx| items.push(ctx.item),
+        &mut |(), _, _| (),
+    );
+    let mut expr_variants = BTreeSet::new();
+    let mut pat_variants = BTreeSet::new();
+    let mut saw_type_expr = false;
+    let mut saw_term = false;
+    for item in &items {
+        let item_ref = match item {
+            AnyExpr::Expr(expr) => AnyExprRef::Expr(expr),
+            AnyExpr::Pat(pat) => AnyExprRef::Pat(pat),
+            AnyExpr::TypeExpr(type_expr) => AnyExprRef::TypeExpr(type_expr),
+            AnyExpr::Term(term) => AnyExprRef::Term(term),
+        };
+        match item {
+            AnyExpr::Expr(expr) => {
+                expr_variants.insert(expr.variant_str());
+            }
+            AnyExpr::Pat(pat) => {
+                pat_variants.insert(pat.variant_str());
+            }
+            AnyExpr::TypeExpr(_) => {
+                saw_type_expr = true;
+                assert!(!PatternIterator::is_leaf(&item_ref));
+                continue;
+            }
+            AnyExpr::Term(_) => {
+                saw_term = true;
+                assert!(!PatternIterator::is_leaf(&item_ref));
+                continue;
+            }
+        }
+        assert_eq!(
+            PatternIterator::is_leaf(&item_ref),
+            matches!(
+                PatternIterator::new_any_expr(&item_ref),
+                PatternIterator::Leaf
+            ),
+            "leaf-ness should agree for {}",
+            item_ref.variant_str()
+        );
+    }
+    assert!(saw_type_expr, "fixture should contain a type expression");
+    assert!(saw_term, "fixture should contain a term");
+    assert_eq_expected!(
+        BTreeSet::from([
+            "::Var",
+            "Expr::Binary",
+            "Expr::BinaryOp",
+            "Expr::Block",
+            "Expr::Call",
+            "Expr::CaptureFun",
+            "Expr::Case",
+            "Expr::Catch",
+            "Expr::Closure",
+            "Expr::Comprehension",
+            "Expr::If",
+            "Expr::List",
+            "Expr::Literal",
+            "Expr::MacroCall",
+            "Expr::Map",
+            "Expr::MapUpdate",
+            "Expr::Match",
+            "Expr::Maybe",
+            "Expr::Missing",
+            "Expr::NativeRecord",
+            "Expr::NativeRecordField",
+            "Expr::NativeRecordUpdate",
+            "Expr::Paren",
+            "Expr::Receive",
+            "Expr::Record",
+            "Expr::RecordField",
+            "Expr::RecordIndex",
+            "Expr::RecordUpdate",
+            "Expr::Try",
+            "Expr::Tuple",
+            "Expr::UnaryOp",
+        ]),
+        expr_variants
+    );
+    assert_eq_expected!(
+        BTreeSet::from([
+            "::Var",
+            "Pat::Binary",
+            "Pat::BinaryOp",
+            "Pat::List",
+            "Pat::Literal",
+            "Pat::MacroCall",
+            "Pat::Map",
+            "Pat::Match",
+            "Pat::Missing",
+            "Pat::NativeRecord",
+            "Pat::Paren",
+            "Pat::Record",
+            "Pat::RecordIndex",
+            "Pat::Tuple",
+            "Pat::UnaryOp",
+        ]),
+        pat_variants
+    );
+}
+
+#[test]
+fn ssr_where_rejects_unbound_placeholders_in_all_operands() {
+    for condition in [
+        "_@Typo == nonexistent",
+        "_@Typo =:= nonexistent",
+        "_@Typo /= nonexistent",
+        "_@Typo =/= nonexistent",
+        "is_atom(_@Typo)",
+        "is_var(_@Typo)",
+        "is_call(_@Typo)",
+        "not is_atom((_@Typo))",
+        "not (_@Typo == nonexistent)",
+        "_@A == _@Typo",
+        "nonexistent == _@Typo",
+        "is_atom(_@A); is_integer(_@Typo)",
+        "is_atom(_@A), is_integer(_@Typo)",
+    ] {
+        let query = format!("ssr: audit:emit(_@A, _@B) where {condition}.");
+        let error = parse_error_text(&query);
+        assert!(
+            error.contains("`_@Typo` is not bound by the search pattern"),
+            "{query}: {error}"
+        );
+    }
+}
+
+#[test]
+fn ssr_where_rejects_replacement_only_and_anonymous_bindings() {
+    for query in [
+        "ssr: f(_@A) ==>> f(_@Typo) where is_atom(_@Typo).",
+        "ssr: f(_@_) where is_atom(_@_).",
+        "ssr: f(_@A) where '@Typo' == nonexistent.",
+        "ssr: f(_@A) where _@A == '@Typo'.",
+        "ssr: f(_@A) where is_atom('@Typo').",
+    ] {
+        let error = parse_error_text(query);
+        assert!(
+            error.contains("is not bound by the search pattern"),
+            "{query}: {error}"
+        );
+    }
+}
+
+#[test]
+fn ssr_where_valid_constraints_still_filter_matches() {
+    assert_matches(
+        "ssr: audit:emit(_@A, _@B) where _@A == first, is_atom(_@B).",
+        "run() -> {audit:emit(first, different), audit:emit(same, same)}.",
+        &[(
+            "audit:emit(first, different)",
+            &[("_@A", &["first"]), ("_@B", &["different"])],
+        )],
+    );
+    assert_matches(
+        "ssr: audit:emit(_@A, _@B) where _@A == nonexistent.",
+        "run() -> {audit:emit(first, different), audit:emit(same, same)}.",
+        &[],
+    );
+}
+
+#[test]
+fn ssr_where_accepts_semantic_atom_bindings_including_record_names() {
+    assert_matches(
+        "ssr: #'@Record'{'@Field' = _@Value} where '@Record' == foo, is_atom('@Field').",
+        "run() -> {#foo{key = one}, #bar{key = two}}.",
+        &[(
+            "#foo{key = one}",
+            &[
+                ("@Field", &["key"]),
+                ("@Record", &["foo"]),
+                ("_@Value", &["one"]),
+            ],
+        )],
+    );
+    let error = parse_error_text("ssr: #'@Record'{key = _@Value} where _@Record == foo.");
+    assert!(
+        error.contains("`_@Record` is not bound by the search pattern"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -156,21 +430,16 @@ pub(crate) fn single_file(code: &str) -> (RootDatabase, FilePosition, Vec<FileRa
         let (db, file_id) = RootDatabase::with_single_file(code);
         (db, file_id, RangeOrOffset::Offset(0.into()))
     };
-    let selections;
-    let position;
-    match range_or_offset {
-        RangeOrOffset::Range(range) => {
-            position = FilePosition {
+    let (position, selections) = match range_or_offset {
+        RangeOrOffset::Range(range) => (
+            FilePosition {
                 file_id,
                 offset: range.start(),
-            };
-            selections = vec![FileRange { file_id, range }];
-        }
-        RangeOrOffset::Offset(offset) => {
-            position = FilePosition { file_id, offset };
-            selections = vec![];
-        }
-    }
+            },
+            vec![FileRange { file_id, range }],
+        ),
+        RangeOrOffset::Offset(offset) => (FilePosition { file_id, offset }, vec![]),
+    };
     (db, position, selections)
 }
 
@@ -552,6 +821,25 @@ fn ssr_atom_placeholder_distinct_ranges() {
 }
 
 #[test]
+fn ssr_single_capture_reads_text_from_included_macro_definition() {
+    assert_matches(
+        "ssr: audit:emit(_@Event, _@Payload).",
+        r#"
+//- /include/audit.hrl include_path:/include
+-define(SEND(Payload), audit:emit(header_event, Payload)).
+//- /src/m.erl
+-module(m).
+-include("audit.hrl").
+run() -> ~?SEND(payload).
+"#,
+        &[(
+            "?SEND(payload)",
+            &[("_@Event", &["header_event"]), ("_@Payload", &["payload"])],
+        )],
+    );
+}
+
+#[test]
 fn ssr_atom_placeholder_from_macro() {
     // A macro expanding to a record name should be matched correctly
     // because the ExprId tracks through the macro expansion.
@@ -561,6 +849,16 @@ fn ssr_atom_placeholder_from_macro() {
         "-define(REC, foo).
          fn() -> X = #?REC{k1 = a}, X.",
         &[("#?REC{k1 = a}", &[("@N", &["?REC"]), ("_@V", &["a"])])],
+    );
+}
+
+#[test]
+fn ssr_match_in_later_clause_of_macro_generated_function() {
+    assert_matches(
+        "ssr: {second, _@X}.",
+        "-define(P, p(a) -> {first, 1}; p(b) -> {second, 2}).
+         ?P.",
+        &[("{second, 2}", &[("_@X", &["2"])])],
     );
 }
 
@@ -2159,12 +2457,25 @@ fn ssr_glob_match_call_args_with_fixed_prefix() {
 
 #[test]
 fn ssr_glob_match_anonymous_glob() {
-    // `_@@_` is an anonymous glob — it binds (per the same single-binding
-    // semantics as `_@_`), but the binding is uninteresting.
     assert_matches(
         "ssr: {_@@_, _@Last}.",
         "f() -> {a, b, c}.",
-        &[("{a, b, c}", &[("_@@_", &["a", "b"]), ("_@Last", &["c"])])],
+        &[("{a, b, c}", &[("_@Last", &["c"])])],
+    );
+}
+
+#[test]
+fn ssr_repeated_anonymous_globs_are_independent() {
+    assert_matches(
+        "ssr: {[_@@_], [_@@_]}.",
+        "f() -> {[], [a, b]}.",
+        &[("{[], [a, b]}", &[])],
+    );
+    assert_matches("ssr: {[_@@Xs], [_@@Xs]}.", "f() -> {[], [a, b]}.", &[]);
+    assert_matches(
+        "ssr: #{_@@_ => _@@_}.",
+        "f() -> #{key => value}.",
+        &[("#{key => value}", &[])],
     );
 }
 
@@ -2591,14 +2902,92 @@ fn ssr_glob_lc_three_globs_rejected() {
 // -----------------------------------------------------------------
 
 #[test]
+fn ssr_probe_mixed_origin_map_glob_has_no_aggregate_range() {
+    let fixture = r#"
+//- /src/main.erl include_path:/include
+-module(main).
+-include("map.hrl").
+
+% This comment places the caller arguments beyond the end of the short header.
+run() -> ?MAKE_MAP(caller_key, caller_value).
+//- /include/map.hrl
+-define(MAKE_MAP(K, V), #{header_key => V, K => header_value}).
+"#;
+    let (db, files, _) = RootDatabase::with_many_files(fixture);
+    let sema = Semantic::new(&db);
+    let mut observations = Vec::new();
+    for macros in [
+        MacroStrategy::Expand,
+        MacroStrategy::ExpandButIncludeMacroCall,
+    ] {
+        let pattern = SsrRule::parse_str(&db, "ssr: #{_@@Keys => _@@Vals}.").unwrap();
+        let mut finder = MatchFinder::in_context(
+            &sema,
+            Strategy {
+                macros,
+                parens: ParenStrategy::InvisibleParens,
+            },
+            SsrSearchScope::FunctionsOnly(files[0]),
+        );
+        finder.add_search_pattern(pattern);
+        let matches = finder.matches().flattened();
+        let [matched] = matches.matches.as_slice() else {
+            panic!(
+                "expected one map match under {macros:?}, got {}",
+                matches.matches.len()
+            );
+        };
+        let body = matched.matched_node_body.get_body(&sema).unwrap();
+        for (name, expected_files, expected_text) in [
+            (
+                "_@@Keys",
+                [files[1], files[0]],
+                ["header_key", "caller_key"],
+            ),
+            (
+                "_@@Vals",
+                [files[0], files[1]],
+                ["caller_value", "header_value"],
+            ),
+        ] {
+            let binding = matched.get_placeholder_glob_match(name).unwrap();
+            let origins: Vec<_> = binding
+                .code_ids()
+                .unwrap()
+                .iter()
+                .map(|id| {
+                    body.range_for_any(&sema, id.any_expr_id().unwrap())
+                        .unwrap()
+                })
+                .collect();
+            let origin_files: Vec<_> = origins.iter().map(|origin| origin.file_id).collect();
+            let expected_files = expected_files.to_vec();
+            let expected_text = expected_text.map(str::to_owned).to_vec();
+            assert_eq_expected!(expected_files, origin_files, "{macros:?} {name}");
+            assert_eq_expected!(
+                expected_text,
+                binding.texts(&sema, &body),
+                "{macros:?} {name}"
+            );
+            observations.push((macros, name, origins, binding.file_range()));
+        }
+    }
+    assert!(
+        observations
+            .iter()
+            .all(|(_, _, _, aggregate)| aggregate.is_none()),
+        "caller file {:?}, header file {:?}; mixed-origin aggregates: {observations:#?}",
+        files[0],
+        files[1],
+    );
+}
+
+#[test]
 fn ssr_glob_match_map_rest_keys_only() {
     assert_matches(
         "ssr: #{tag => error, _@@_ => _}.",
         "f() -> #{tag => error, reason => timeout, code => 42}.",
-        &[(
-            "#{tag => error, reason => timeout, code => 42}",
-            &[("_@@_", &["reason", "code"])],
-        )],
+        &[("#{tag => error, reason => timeout, code => 42}", &[])],
     );
 }
 
@@ -2609,10 +2998,7 @@ fn ssr_glob_match_map_rest_keys_only_unordered() {
     assert_matches(
         "ssr: #{tag => error, _@@_ => _}.",
         "f() -> #{reason => timeout, tag => error, code => 42}.",
-        &[(
-            "#{reason => timeout, tag => error, code => 42}",
-            &[("_@@_", &["reason", "code"])],
-        )],
+        &[("#{reason => timeout, tag => error, code => 42}", &[])],
     );
 }
 
@@ -2636,7 +3022,7 @@ fn ssr_glob_match_map_rest_empty() {
     assert_matches(
         "ssr: #{tag => error, _@@_ => _}.",
         "f() -> #{tag => error}.",
-        &[("#{tag => error}", &[("_@@_", &[])])],
+        &[("#{tag => error}", &[])],
     );
 }
 
@@ -2654,7 +3040,7 @@ fn ssr_glob_match_map_only_glob() {
     assert_matches(
         "ssr: #{_@@_ => _}.",
         "f() -> #{a => 1, b => 2}.",
-        &[("#{a => 1, b => 2}", &[("_@@_", &["a", "b"])])],
+        &[("#{a => 1, b => 2}", &[])],
     );
 }
 
@@ -2677,10 +3063,7 @@ fn ssr_glob_match_map_values_only() {
         "f() -> #{tag => error, reason => timeout, code => 42}.",
         &[(
             "#{tag => error, reason => timeout, code => 42}",
-            &[
-                ("_@@Vals", &["timeout", "42"]),
-                ("_@@_", &["reason", "code"]),
-            ],
+            &[("_@@Vals", &["timeout", "42"])],
         )],
     );
 }
@@ -2715,8 +3098,8 @@ fn ssr_map_duplicate_keys_are_distinct_entries() {
             &[("_@@Keys", &["a", "a"]), ("_@@Vals", &["1", "2"])],
         )],
     );
-    // A literal entry takes the first occurrence with a matching key,
-    // and the glob absorbs the rest.
+    // A literal entry takes the occurrence whose value it matches, and
+    // the glob absorbs the other.
     assert_matches(
         "ssr: #{a => 1, _@@Keys => _@@Vals}.",
         "f() -> #{a => 1, a => 2}.",
@@ -2725,13 +3108,16 @@ fn ssr_map_duplicate_keys_are_distinct_entries() {
             &[("_@@Keys", &["a"]), ("_@@Vals", &["2"])],
         )],
     );
-    // The literal commits on the key alone, so a value that only the
-    // second occurrence satisfies does not match: `a => 2` takes the
-    // `a => 1` entry, then `1` fails against `2`.
+    // Backtracking picks the occurrence by value, not just by key: the
+    // literal skips past `a => 1` to take `a => 2`, leaving the first
+    // occurrence to the glob.
     assert_matches(
         "ssr: #{a => 2, _@@Keys => _@@Vals}.",
         "f() -> #{a => 1, a => 2}.",
-        &[],
+        &[(
+            "#{a => 1, a => 2}",
+            &[("_@@Keys", &["a"]), ("_@@Vals", &["1"])],
+        )],
     );
     // Without a glob the second entry is unmatched, so the whole map
     // fails.
@@ -2819,6 +3205,351 @@ fn ssr_glob_map_cross_occurrence_non_equivalent_does_not_match() {
     );
 }
 
+/// A placeholder key matches anything, so a guarded key can only be
+/// found if the matcher reconsiders its first choice. Each guard below
+/// picks out its own entry, and the glob absorbs the other two.
+#[test]
+fn ssr_glob_map_placeholder_key_with_guard_matches_each_key() {
+    let code = "f() -> #{alpha => A, beta => B, gamma => C}.";
+    let whole = "#{alpha => A, beta => B, gamma => C}";
+
+    assert_matches(
+        "ssr: #{_@K => _@Val, _@@KK => _@@VV} where _@K == alpha.",
+        code,
+        &[(
+            whole,
+            &[
+                ("_@@KK", &["beta", "gamma"]),
+                ("_@@VV", &["B", "C"]),
+                ("_@K", &["alpha"]),
+                ("_@Val", &["A"]),
+            ],
+        )],
+    );
+    assert_matches(
+        "ssr: #{_@K => _@Val, _@@KK => _@@VV} where _@K == beta.",
+        code,
+        &[(
+            whole,
+            &[
+                ("_@@KK", &["alpha", "gamma"]),
+                ("_@@VV", &["A", "C"]),
+                ("_@K", &["beta"]),
+                ("_@Val", &["B"]),
+            ],
+        )],
+    );
+    assert_matches(
+        "ssr: #{_@K => _@Val, _@@KK => _@@VV} where _@K == gamma.",
+        code,
+        &[(
+            whole,
+            &[
+                ("_@@KK", &["alpha", "beta"]),
+                ("_@@VV", &["A", "B"]),
+                ("_@K", &["gamma"]),
+                ("_@Val", &["C"]),
+            ],
+        )],
+    );
+
+    // A guard naming a key the map does not have still fails.
+    assert_matches(
+        "ssr: #{_@K => _@Val, _@@KK => _@@VV} where _@K == delta.",
+        code,
+        &[],
+    );
+
+    // The literal-key form is unchanged at every position.
+    assert_matches(
+        "ssr: #{beta => _@Val, _@@KK => _@@VV}.",
+        code,
+        &[(
+            whole,
+            &[
+                ("_@@KK", &["alpha", "gamma"]),
+                ("_@@VV", &["A", "C"]),
+                ("_@Val", &["B"]),
+            ],
+        )],
+    );
+    assert_matches(
+        "ssr: #{gamma => _@Val, _@@KK => _@@VV}.",
+        code,
+        &[(
+            whole,
+            &[
+                ("_@@KK", &["alpha", "beta"]),
+                ("_@@VV", &["A", "B"]),
+                ("_@Val", &["C"]),
+            ],
+        )],
+    );
+}
+
+#[test]
+fn ssr_map_placeholder_key_backtracks_on_value_mismatch() {
+    // The placeholder key fits `alpha` first, but its value doesn't;
+    // the matcher has to reconsider and take `beta`.
+    assert_matches(
+        "ssr: #{_@K => 42, _@@KK => _@@VV}.",
+        "f() -> #{alpha => 1, beta => 42}.",
+        &[(
+            "#{alpha => 1, beta => 42}",
+            &[("_@@KK", &["alpha"]), ("_@@VV", &["1"]), ("_@K", &["beta"])],
+        )],
+    );
+    // No entry has the value, so the whole map fails.
+    assert_matches(
+        "ssr: #{_@K => 42, _@@KK => _@@VV}.",
+        "f() -> #{alpha => 1, beta => 2}.",
+        &[],
+    );
+}
+
+#[test]
+fn ssr_map_literal_key_backtracks_over_duplicate_keys() {
+    // Two entries share a key and only the second has the value the
+    // pattern wants, so first-fit on the key alone is not enough.
+    assert_matches(
+        "ssr: #{a => 1, _@@KK => _@@VV}.",
+        "f() -> #{a => 2, a => 1}.",
+        &[("#{a => 2, a => 1}", &[("_@@KK", &["a"]), ("_@@VV", &["2"])])],
+    );
+}
+
+#[test]
+fn ssr_map_repeated_placeholder_across_entries() {
+    // `_@V` spans two entries, so the placeholder key can only take a
+    // field whose value matches what the literal key already bound.
+    // Probing an entry on its own cannot see that, so the choice is
+    // only rejected once the assignment is replayed for real.
+    assert_matches(
+        "ssr: #{alpha => _@V, _@K => _@V, _@@KK => _@@VV}.",
+        "f() -> #{alpha => 1, beta => 2, gamma => 1}.",
+        &[(
+            "#{alpha => 1, beta => 2, gamma => 1}",
+            &[
+                ("_@@KK", &["beta"]),
+                ("_@@VV", &["2"]),
+                ("_@K", &["gamma"]),
+                ("_@V", &["1", "1"]),
+            ],
+        )],
+    );
+    // No other field shares the value, so there is nothing to bind.
+    assert_matches(
+        "ssr: #{alpha => _@V, _@K => _@V, _@@KK => _@@VV}.",
+        "f() -> #{alpha => 1, beta => 2, gamma => 3}.",
+        &[],
+    );
+}
+
+#[test]
+fn ssr_map_impossible_entry_fails_without_searching() {
+    // `_@K3` can match no field, which is discovered while collecting
+    // candidates — before any assignment is attempted. Behavioural
+    // check only; the point is that it does not walk 100 x 99 x 98
+    // combinations to find out.
+    let fields: Vec<String> = (0..100).map(|i| format!("f{i} => {i}")).collect();
+    let code = format!("f() -> #{{{}}}.", fields.join(", "));
+    assert_matches(
+        "ssr: #{_@K1 => _@V1, _@K2 => _@V2, _@K3 => 999999, _@@KK => _@@VV}.",
+        &code,
+        &[],
+    );
+}
+
+#[test]
+fn ssr_map_fields_must_share_a_where_alternative() {
+    // The first structural assignment binds (a, c), but those fields
+    // are admitted by different alternatives. Both (a, d) and (b, c)
+    // are valid; the matcher only needs to return the first of them.
+    for extra in [0, 64] {
+        let mut alternatives: Vec<_> = (0..extra).map(|i| format!("_@K1 == unused{i}")).collect();
+        alternatives.extend(["_@K1 == a, _@K2 == d".into(), "_@K1 == b, _@K2 == c".into()]);
+        let pattern = format!(
+            "ssr: #{{_@K1 => 1, _@K2 => 2, _@@Keys => _@@Values}} where {}.",
+            alternatives.join("; ")
+        );
+        assert_matches(
+            &pattern,
+            "f() -> #{a => 1, b => 1, c => 2, d => 2}.",
+            &[(
+                "#{a => 1, b => 1, c => 2, d => 2}",
+                &[
+                    ("_@@Keys", &["b", "c"]),
+                    ("_@@Values", &["1", "2"]),
+                    ("_@K1", &["a"]),
+                    ("_@K2", &["d"]),
+                ],
+            )],
+        );
+        assert_matches(&pattern, "f() -> #{a => 1, c => 2}.", &[]);
+    }
+}
+
+#[test]
+fn ssr_map_two_guarded_placeholder_keys() {
+    // Both placeholder keys are guarded, and the assignment that
+    // satisfies both is not the one either would pick on its own.
+    assert_matches(
+        "ssr: #{_@K1 => _@V1, _@K2 => _@V2, _@@KK => _@@VV} where _@K1 == gamma, _@K2 == alpha.",
+        "f() -> #{alpha => A, beta => B, gamma => C}.",
+        &[(
+            "#{alpha => A, beta => B, gamma => C}",
+            &[
+                ("_@@KK", &["beta"]),
+                ("_@@VV", &["B"]),
+                ("_@K1", &["gamma"]),
+                ("_@K2", &["alpha"]),
+                ("_@V1", &["C"]),
+                ("_@V2", &["A"]),
+            ],
+        )],
+    );
+}
+
+/// The other form of per-placeholder condition. A kind guard picks out
+/// its entry exactly as an equality guard does, and the glob absorbs
+/// the rest.
+#[test]
+fn ssr_map_placeholder_key_with_kind_guard() {
+    let code = "f() -> #{alpha => A, 42 => B}.";
+    let whole = "#{alpha => A, 42 => B}";
+
+    assert_matches(
+        "ssr: #{_@K => _@Val, _@@KK => _@@VV} where is_integer(_@K).",
+        code,
+        &[(
+            whole,
+            &[
+                ("_@@KK", &["alpha"]),
+                ("_@@VV", &["A"]),
+                ("_@K", &["42"]),
+                ("_@Val", &["B"]),
+            ],
+        )],
+    );
+    assert_matches(
+        "ssr: #{_@K => _@Val, _@@KK => _@@VV} where is_atom(_@K).",
+        code,
+        &[(
+            whole,
+            &[
+                ("_@@KK", &["42"]),
+                ("_@@VV", &["B"]),
+                ("_@K", &["alpha"]),
+                ("_@Val", &["A"]),
+            ],
+        )],
+    );
+    // No entry is of the kind asked for.
+    assert_matches(
+        "ssr: #{_@K => _@Val, _@@KK => _@@VV} where is_tuple(_@K).",
+        code,
+        &[],
+    );
+}
+
+/// Candidate probes cannot evaluate relations. After binding the key and
+/// value, the field search can use the relation to try the next field.
+#[test]
+fn ssr_map_placeholder_key_relational_guard_not_pushed_down() {
+    let pattern = "ssr: #{_@K => _@Val, _@@KK => _@@VV} where _@K == _@Val.";
+    assert_matches(
+        pattern,
+        "f() -> #{alpha => 1, beta => beta}.",
+        &[(
+            "#{alpha => 1, beta => beta}",
+            &[
+                ("_@@KK", &["alpha"]),
+                ("_@@VV", &["1"]),
+                ("_@K", &["beta"]),
+                ("_@Val", &["beta"]),
+            ],
+        )],
+    );
+    assert_matches(pattern, "f() -> #{alpha => 1, beta => 2}.", &[]);
+}
+
+#[test]
+fn ssr_map_relation_uses_bindings_from_different_fields() {
+    assert_matches(
+        "ssr: #{_@K => left, _@Other => _@V, _@@Keys => _@@Values} where _@K == _@V.",
+        "f() -> #{a => left, b => b, c => a}.",
+        &[(
+            "#{a => left, b => b, c => a}",
+            &[
+                ("_@@Keys", &["b"]),
+                ("_@@Values", &["b"]),
+                ("_@K", &["a"]),
+                ("_@Other", &["c"]),
+                ("_@V", &["a"]),
+            ],
+        )],
+    );
+}
+
+#[test]
+fn ssr_map_negated_relation_waits_for_both_bindings() {
+    let pattern = "ssr: #{_@K => _@V, _@@Keys => _@@Values} where not (_@K == _@V).";
+    assert_matches(
+        pattern,
+        "f() -> #{a => a, b => 2}.",
+        &[(
+            "#{a => a, b => 2}",
+            &[
+                ("_@@Keys", &["a"]),
+                ("_@@Values", &["a"]),
+                ("_@K", &["b"]),
+                ("_@V", &["2"]),
+            ],
+        )],
+    );
+    assert_matches(pattern, "f() -> #{a => a, b => b}.", &[]);
+}
+
+/// A decidable alternative stays preferred over one awaiting more bindings.
+#[test]
+fn ssr_map_relational_alternative_beside_a_decidable_one() {
+    assert_matches(
+        "ssr: #{_@K => _@Val, _@@KK => _@@VV} where _@K == beta ; _@K == _@Val.",
+        "f() -> #{alpha => 1, beta => 2}.",
+        &[(
+            "#{alpha => 1, beta => 2}",
+            &[
+                ("_@@KK", &["alpha"]),
+                ("_@@VV", &["1"]),
+                ("_@K", &["beta"]),
+                ("_@Val", &["2"]),
+            ],
+        )],
+    );
+}
+
+/// Record fields are assigned by the same code as map entries, with
+/// `'@K'` — the atom placeholder, since a field name must be an atom —
+/// in place of a placeholder key. `'@K'` fits `k1` first, its value
+/// does not match, so the search has to reconsider and take `k2`.
+#[test]
+fn ssr_record_placeholder_field_backtracks_on_value_mismatch() {
+    assert_matches(
+        "ssr: #foo{'@K' = 42, '@K2' = _@V2}.",
+        "fn() -> X = #foo{k1 = 1, k2 = 42}, X.",
+        &[(
+            "#foo{k1 = 1, k2 = 42}",
+            &[("@K", &["k2"]), ("@K2", &["k1"]), ("_@V2", &["1"])],
+        )],
+    );
+    // No field has the value, so the whole record fails either way.
+    assert_matches(
+        "ssr: #foo{'@K' = 42, '@K2' = _@V2}.",
+        "fn() -> X = #foo{k1 = 1, k2 = 2}, X.",
+        &[],
+    );
+}
+
 // -----------------------------------------------------------------
 // Glob: map update fields.
 // -----------------------------------------------------------------
@@ -2828,10 +3559,7 @@ fn ssr_glob_match_map_update_rest() {
     assert_matches(
         "ssr: _@M#{tag := error, _@@_ := _}.",
         "f(M) -> M#{tag := error, reason := timeout}.",
-        &[(
-            "M#{tag := error, reason := timeout}",
-            &[("_@@_", &["reason"]), ("_@M", &["M"])],
-        )],
+        &[("M#{tag := error, reason := timeout}", &[("_@M", &["M"])])],
     );
 }
 
@@ -2840,10 +3568,7 @@ fn ssr_glob_match_map_update_rest_named_last() {
     assert_matches(
         "ssr: _@M#{_@@_ := _, tag := error}.",
         "f(M) -> M#{tag := error, reason := timeout}.",
-        &[(
-            "M#{tag := error, reason := timeout}",
-            &[("_@@_", &["reason"]), ("_@M", &["M"])],
-        )],
+        &[("M#{tag := error, reason := timeout}", &[("_@M", &["M"])])],
     );
 }
 
@@ -2852,7 +3577,7 @@ fn ssr_glob_match_map_update_rest_empty() {
     assert_matches(
         "ssr: _@M#{tag := error, _@@_ := _}.",
         "f(M) -> M#{tag := error}.",
-        &[("M#{tag := error}", &[("_@@_", &[]), ("_@M", &["M"])])],
+        &[("M#{tag := error}", &[("_@M", &["M"])])],
     );
 }
 
@@ -3998,4 +4723,173 @@ fn ssr_when_or_mixed_literal_and_kind() {
     assert_matches(pat, "fn() -> f(42).", &[("f(42)", &[("_@A", &["42"])])]);
     // bar is an atom but not foo, and not an integer.
     assert_matches(pat, "fn() -> f(bar).", &[]);
+}
+
+#[track_caller]
+fn assert_glob_macro_origins(fixture: &str, expected_texts: &[&str], contiguous: bool) {
+    for macros in [
+        MacroStrategy::Expand,
+        MacroStrategy::ExpandButIncludeMacroCall,
+    ] {
+        let (db, files, _) = RootDatabase::with_many_files(fixture);
+        let sema = Semantic::new(&db);
+        let pattern = SsrRule::parse_str(&db, "ssr: audit:emit(_@@Args).").unwrap();
+        let strategy = Strategy {
+            macros,
+            parens: ParenStrategy::InvisibleParens,
+        };
+        let mut finder =
+            MatchFinder::in_context(&sema, strategy, SsrSearchScope::FunctionsOnly(files[0]));
+        finder.add_search_pattern(pattern);
+        let matches = finder.matches().flattened();
+        assert_eq_expected!(1, matches.matches.len(), "strategy: {macros:?}");
+        let matched = &matches.matches[0];
+        let expected_texts = Some(expected_texts.iter().map(|s| s.to_string()).collect());
+        assert_eq_expected!(
+            expected_texts,
+            matched.placeholder_glob_texts(&sema, "_@@Args")
+        );
+        let elements = matched.placeholder_glob_subids("_@@Args").unwrap();
+        let body = matched.matched_node_body.get_body(&sema).unwrap();
+        let origins: Vec<FileRange> = elements
+            .iter()
+            .map(|id| {
+                body.range_for_any(&sema, id.any_expr_id().unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let expected_ranges = Some(origins.iter().map(|origin| origin.range).collect());
+        assert_eq_expected!(
+            expected_ranges,
+            matched.placeholder_glob_ranges(&sema, "_@@Args")
+        );
+        let range = matched.placeholder_glob_range("_@@Args");
+        if contiguous {
+            let expected_range = Some(TextRange::new(
+                origins.first().unwrap().range.start(),
+                origins.last().unwrap().range.end(),
+            ));
+            assert_eq_expected!(expected_range, range);
+        } else {
+            assert_eq_expected!(None, range, "non-contiguous origins: {origins:?}");
+            assert_eq_expected!(None, matched.placeholder_ranges("_@@Args"));
+            let binding = matched.get_placeholder_glob_match("_@@Args").unwrap();
+            assert_eq_expected!(None, binding.file_range());
+        }
+    }
+}
+
+#[test]
+fn ssr_glob_macro_origins_reordered() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl
+-module(main).
+-define(SWAP(A, B), audit:emit(B, A)).
+run() -> ?SWAP(first, second).
+"#,
+        &["second", "first"],
+        false,
+    );
+}
+
+#[test]
+fn ssr_glob_macro_origins_reordered_middle() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl
+-module(main).
+-define(SWAP(A, B, C, D), audit:emit(A, C, B, D)).
+run() -> ?SWAP(first, second, third, fourth).
+"#,
+        &["first", "third", "second", "fourth"],
+        false,
+    );
+}
+
+#[test]
+fn ssr_glob_macro_origins_repeated() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl
+-module(main).
+-define(REPEAT(A), audit:emit(A, A)).
+run() -> ?REPEAT(first).
+"#,
+        &["first", "first"],
+        false,
+    );
+}
+
+#[test]
+fn ssr_glob_macro_origins_cross_file_middle() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl include_path:/include
+-module(main).
+-include("emit.hrl").
+run() -> ?EMIT(first).
+//- /include/emit.hrl
+-define(EMIT(A), audit:emit(begin_tag, A, end_tag)).
+"#,
+        &["begin_tag", "first", "end_tag"],
+        false,
+    );
+}
+
+#[test]
+fn ssr_glob_macro_origins_mixed_same_file() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl
+-module(main).
+-define(EMIT(A), audit:emit(begin_tag, A)).
+run() -> ?EMIT(first).
+"#,
+        &["begin_tag", "first"],
+        false,
+    );
+}
+
+#[test]
+fn ssr_glob_macro_origins_cross_file_endpoints() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl include_path:/include
+-module(main).
+-include("emit.hrl").
+run() -> ?EMIT(first).
+//- /include/emit.hrl
+-define(EMIT(A), audit:emit(A, end_tag)).
+"#,
+        &["first", "end_tag"],
+        false,
+    );
+}
+
+#[test]
+fn ssr_glob_macro_origins_ordered_arguments() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl
+-module(main).
+-define(EMIT(A, B), audit:emit(A, B)).
+run() -> ?EMIT(first, second).
+"#,
+        &["first", "second"],
+        true,
+    );
+}
+
+#[test]
+fn ssr_glob_macro_origins_ordinary_arguments() {
+    assert_glob_macro_origins(
+        r#"
+//- /src/main.erl
+-module(main).
+run() -> audit:emit(first, second).
+"#,
+        &["first", "second"],
+        true,
+    );
 }

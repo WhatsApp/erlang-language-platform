@@ -29,8 +29,8 @@ use crate::Workspace;
 fn project_ownership(
     db: &dyn RootQueryDb,
     project: Project,
-) -> Arc<FxHashMap<File, SmallVec<[App; 1]>>> {
-    let mut owners: FxHashMap<File, SmallVec<[App; 1]>> = FxHashMap::default();
+) -> Arc<FxHashMap<File, SmallVec<App, 1>>> {
+    let mut owners: FxHashMap<File, SmallVec<App, 1>> = FxHashMap::default();
     for &app in project.apps(db).iter() {
         for &file in app.files(db).iter() {
             owners.entry(file).or_default().push(app);
@@ -64,11 +64,22 @@ pub(crate) fn file_apps(
     db: &dyn RootQueryDb,
     project: Project,
     file_id: FileId,
-) -> SmallVec<[App; 1]> {
+) -> SmallVec<App, 1> {
     project_ownership(db, project)
         .get(&db.file(file_id))
         .cloned()
         .unwrap_or_default()
+}
+
+/// Whether any app lists the file among its sources. Only the Buck loaders
+/// list files.
+pub(crate) fn is_listed_by_an_app(db: &dyn RootQueryDb, file_id: FileId) -> bool {
+    Workspace::try_get(db).is_some_and(|workspace| {
+        workspace
+            .projects(db)
+            .iter()
+            .any(|&project| !db.file_apps(project, file_id).is_empty())
+    })
 }
 
 pub(crate) fn file_app(db: &dyn RootQueryDb, file_id: FileId) -> Option<App> {
@@ -90,6 +101,7 @@ mod tests {
     use elp_project_model::ProjectAppData;
 
     use crate::AppType;
+    use crate::FileKind;
     use crate::RootQueryDb;
     use crate::assert_eq_expected;
     use crate::lower::tests::Model;
@@ -215,5 +227,21 @@ mod tests {
             .filter_map(|app| app.buck_target_name(db).clone())
             .collect();
         assert_eq_expected!(vec!["cell//a:b", "cell//a:z"], targets);
+    }
+
+    #[test]
+    fn a_suite_data_file_is_a_fixture_only_when_an_app_lists_it() {
+        let listed = "/p/a/test/a_SUITE_data/listed.erl";
+        let unlisted = "/p/a/test/a_SUITE_data/unlisted.erl";
+        let mut model = Model::default();
+        model.lower(&[json_project(
+            "/p",
+            vec![listing(app("a_data", "/p/a/test/a_SUITE_data"), &[listed])],
+        )]);
+        let unlisted_id = model.intern(unlisted);
+
+        let db = &model.db;
+        assert_eq_expected!(FileKind::Fixture, db.file_kind(model.file_id(listed)));
+        assert_eq_expected!(FileKind::OutsideProjectModel, db.file_kind(unlisted_id));
     }
 }

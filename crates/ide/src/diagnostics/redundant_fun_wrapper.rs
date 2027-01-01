@@ -34,9 +34,7 @@ use hir::FunctionClauseDef;
 use hir::InFunctionClauseBody;
 use hir::Pat;
 use hir::Semantic;
-use hir::Strategy;
 use hir::fold::MacroStrategy;
-use hir::fold::ParenStrategy;
 
 use crate::diagnostics::DiagnosticCode;
 use crate::diagnostics::GenericLinter;
@@ -44,6 +42,7 @@ use crate::diagnostics::GenericLinterMatchContext;
 use crate::diagnostics::Linter;
 use crate::diagnostics::LinterContext;
 use crate::diagnostics::Severity;
+use crate::diagnostics::for_each_lowered_clause_node;
 use crate::fix;
 
 pub(crate) struct RedundantFunWrapperLinter;
@@ -109,33 +108,27 @@ impl GenericLinter for RedundantFunWrapperLinter {
             .def_map_local(ctx.file_id)
             .get_function_clauses()
             .for_each(|(_, def)| {
-                let in_clause = def.in_clause(ctx.sema, def);
-                in_clause.fold_clause(
-                    Strategy {
-                        macros: MacroStrategy::Expand,
-                        parens: ParenStrategy::InvisibleParens,
-                    },
-                    (),
-                    &mut |acc, fold_ctx| {
+                for_each_lowered_clause_node(
+                    &def.in_clauses(ctx.sema, def),
+                    MacroStrategy::Expand,
+                    |in_clause, fold_ctx| {
                         if let AnyExpr::Expr(Expr::Closure { clauses, name }) = fold_ctx.item
-                            && name.is_none() // Skip named funs like `fun Name(X) -> ...`
-                            && fold_ctx.in_macro.is_none() // Skip closures inside macros
-                            && let hir::AnyExprId::Expr(expr_id) = fold_ctx.item_id
-                            && let Some(range) = in_clause.range_for_expr(expr_id)
-                            && let Some(kind) = check_redundant_wrapper(
-                                ctx.sema,
-                                &in_clause,
-                                ctx.file_id,
-                                &in_clause.body(),
-                                &clauses,
-                            )
-                        {
+                        && name.is_none() // Skip named funs like `fun Name(X) -> ...`
+                        && fold_ctx.in_macro.is_none() // Skip closures inside macros
+                        && let hir::AnyExprId::Expr(expr_id) = fold_ctx.item_id
+                        && let Some(range) = in_clause.range_for_expr(expr_id)
+                        && let Some(kind) = check_redundant_wrapper(
+                            ctx.sema,
+                            in_clause,
+                            ctx.file_id,
+                            &in_clause.body(),
+                            &clauses,
+                        ) {
                             res.push(GenericLinterMatchContext {
                                 range,
                                 context: kind,
                             });
                         }
-                        acc
                     },
                 );
             });
@@ -368,6 +361,38 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
+    fn detects_once_in_macro_argument_used_by_several_clauses() {
+        check_diagnostics(
+            r#"
+//- /src/test.erl
+-module(test).
+-define(P(F), p(a) -> F; p(b) -> F).
+?P(fun(X) -> foo(X) end).
+%% ^^^^^^^^^^^^^^^^^^^^ information: W0071: A reference to `fun foo/1` can be taken directly.
+%%                    | 💡 Replace with `fun foo/1`
+%%                    | 💡 <suppression>
+foo(X) -> X.
+"#,
+        );
+    }
+
+    #[test]
+    fn detects_in_later_clause_of_macro_generated_function() {
+        check_diagnostics(
+            r#"
+//- /src/test.erl
+-module(test).
+-define(P, p(a) -> ok; p(b) -> lists:map(fun(X) -> foo(X) end, [1])).
+%%                                       ^^^^^^^^^^^^^^^^^^^^ information: W0071: A reference to `fun foo/1` can be taken directly.
+%%                                                          | 💡 Replace with `fun foo/1`
+%%                                                          | 💡 <suppression>
+?P.
+foo(X) -> X.
+"#,
+        );
+    }
+
+    #[test]
     fn detects_local_call_arity_1() {
         check_diagnostics(
             r#"
@@ -416,6 +441,23 @@ mod tests {
             %%            ^^^^^^^^^^^^^^^^^^^^^^^^^^^ information: W0071: A reference to `fun erlang:abs/1` can be taken directly.
             %%                                      | 💡 Replace with `fun erlang:abs/1`
             %%                                      | 💡 <suppression>
+            "#,
+        )
+    }
+
+    #[test]
+    fn detects_passthrough_argument_in_checked_cast() {
+        check_diagnostics(
+            r#"
+            //- /src/test.erl
+            -module(test).
+            -export([wrap/0]).
+            -define(CHECKED_CAST(Expr, Type), (Expr :: Type)).
+
+            wrap() -> fun(X) -> erlang:abs(?CHECKED_CAST(X, dynamic())) end.
+            %%        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ information: W0071: A reference to `fun erlang:abs/1` can be taken directly.
+            %%                                                            | 💡 Replace with `fun erlang:abs/1`
+            %%                                                            | 💡 <suppression>
             "#,
         )
     }

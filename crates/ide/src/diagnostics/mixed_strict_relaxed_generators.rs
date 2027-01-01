@@ -17,15 +17,14 @@
 use hir::AnyExpr;
 use hir::ComprehensionExpr;
 use hir::Expr;
-use hir::Strategy;
 use hir::fold::MacroStrategy;
-use hir::fold::ParenStrategy;
 
 use crate::diagnostics::DiagnosticCode;
 use crate::diagnostics::GenericLinter;
 use crate::diagnostics::GenericLinterMatchContext;
 use crate::diagnostics::Linter;
 use crate::diagnostics::LinterContext;
+use crate::diagnostics::for_each_lowered_clause_node;
 
 pub(crate) struct MixedStrictRelaxedGeneratorsLinter;
 
@@ -85,14 +84,10 @@ impl GenericLinter for MixedStrictRelaxedGeneratorsLinter {
             .def_map_local(ctx.file_id)
             .get_function_clauses()
             .for_each(|(_, def)| {
-                let in_clause = def.in_clause(ctx.sema, def);
-                in_clause.fold_clause(
-                    Strategy {
-                        macros: MacroStrategy::Expand,
-                        parens: ParenStrategy::InvisibleParens,
-                    },
-                    (),
-                    &mut |acc, fold_ctx| {
+                for_each_lowered_clause_node(
+                    &def.in_clauses(ctx.sema, def),
+                    MacroStrategy::Expand,
+                    |in_clause, fold_ctx| {
                         if let AnyExpr::Expr(Expr::Comprehension { exprs, .. }) = fold_ctx.item {
                             // Check each expression in the comprehension for Zip variants
                             for comp_expr in exprs {
@@ -105,8 +100,7 @@ impl GenericLinter for MixedStrictRelaxedGeneratorsLinter {
                                     res.push(GenericLinterMatchContext { range, context: () });
                                 }
                             }
-                        };
-                        acc
+                        }
                     },
                 );
             });
@@ -132,6 +126,20 @@ mod tests {
     // -------------------------------------------------------------------------
     // List Generator Tests
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn mixed_generators_in_later_clause_of_macro_generated_function() {
+        check_diagnostics(
+            r#"
+//- /src/test.erl
+-module(test).
+-define(P, p(a) -> ok; p(b) -> [{X, Y} || X <:- [1,2] && Y <- [3,4]]).
+%%                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ warning: W0063: Mixing strict and relaxed generators in a zip generator can cause unexpected behavior.
+%%                                                                 | 💡 <suppression>
+?P.
+"#,
+        );
+    }
 
     #[test]
     fn list_all_strict_no_warning() {

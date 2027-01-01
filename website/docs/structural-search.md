@@ -21,6 +21,9 @@ though you can make them significant (see
 [Macro and parenthesis handling](#macro-and-parenthesis-handling)). A single
 pattern reliably finds code that a pile of regular expressions never could.
 
+`elp search` also accepts [ast-grep](ast-grep.md) patterns, with `--ast-grep`.
+They match types and specs as well as code, and can rewrite the matches.
+
 :::tip
 
 If you only remember one thing: a pattern is just **Erlang code with
@@ -61,7 +64,8 @@ Placeholders are how you say "match anything here". They are written using a
 |---|---|---|
 | `_@Name` | Any single expression or pattern | Bound to `Name`; reuse the name to require equality (see below) |
 | `_@_` | Anything | Anonymous wildcard — matches but binds nothing |
-| `_@@Name` | Zero or more sibling elements | A **glob**; see [Globs](#globs) |
+| `_@@Name` | Zero or more sibling elements | A named [glob](#globs); repeated occurrences require equal sequences |
+| `_@@_` | Zero or more sibling elements | Anonymous [glob](#globs) — each occurrence is independent and binds nothing |
 | `@Name` | An atom | Atom placeholder, used where only an atom is syntactically valid |
 
 ### Reusing a placeholder requires equality
@@ -101,6 +105,19 @@ Globs also work in maps, where a glob entry absorbs the unmatched fields:
 #{_ => _@@V}                    %% don't-care keys, bind values
 #{_@@_ => _}                    %% just absorb the extras
 ```
+
+For maps and records, SSR can try another field when a candidate's key or value
+doesn't match. A `where` condition on a map key can also rule out candidates.
+For example, this pattern matches `#{alpha => 1, beta => 2}`, binding `_@Key`
+to `beta`, `_@Value` to `2`, and the globs to the remaining key and value:
+
+```erlang
+#{_@Key => _@Value, _@@RestKeys => _@@RestValues} where _@Key == beta
+```
+
+SSR returns at most one match per map or record, not one per possible field
+assignment. The field search is bounded, and a `where` clause that depends on
+several bindings can still cause a valid assignment to be missed.
 
 Rules and limitations for globs:
 
@@ -198,9 +215,10 @@ are never mistaken for a label.
 The SSR rule grammar also accepts a replacement template, written
 `ssr: SEARCH ==>> REPLACE.`. **Replacement is not currently implemented** — the
 `==>>` template is parsed, but no tool acts on it yet. SSR is search-only today:
-`elp search` / `elp ssr` *matches* code and never rewrites it.
+with SSR patterns, `elp search` / `elp ssr` *matches* code and never rewrites it.
+To rewrite code, use [ast-grep patterns](ast-grep.md#rewriting) with `--rewrite`.
 
-So think of `elp search` as *grep for syntax trees*, not sed. (ELP's own linters
+So think of SSR as *grep for syntax trees*, not sed. (ELP's own linters
 do detect and fix code, but they apply their own fixes rather than the SSR
 `==>>` template — see [Patterns in linters](#patterns-in-linters).)
 
@@ -236,6 +254,67 @@ $ elp search --format json 'foo(_@@Args)'
 JSON output is line-delimited and machine-readable, and includes the
 `patternLabel` for [labelled patterns](#pattern-spellings) — ideal for scripting
 or for feeding results to another tool.
+
+For a call to `foo(z, a)` in `src/demo.erl`, the search above emits one JSON
+record. Here it is pretty-printed, with unrelated fields omitted and the
+absolute project path shortened to `/project`:
+
+```json
+{
+  "path": "src/demo.erl",
+  "line": 2,
+  "char": 10,
+  "placeholders": [],
+  "ssr": {
+    "matchIndex": 0,
+    "origin": {"path": "/project/src/demo.erl", "start": 24, "end": 33},
+    "captures": [
+      {
+        "name": "_@@Args",
+        "kind": "glob",
+        "occurrence": 0,
+        "origin": {"path": "/project/src/demo.erl", "start": 28, "end": 32},
+        "elements": [
+          {"text": "z", "origin": {"path": "/project/src/demo.erl", "start": 28, "end": 29}},
+          {"text": "a", "origin": {"path": "/project/src/demo.erl", "start": 31, "end": 32}}
+        ]
+      }
+    ]
+  }
+}
+```
+
+Use the top-level location to jump to the match and `ssr.captures` to read the
+bindings. The legacy `placeholders` array is empty here because `_@@Args` is a
+glob, not a single-variable capture.
+
+#### SSR fields
+
+- `matchIndex` starts at zero and increases for each SSR record in JSON output
+  order. It is unique across all files and patterns in one `elp search`
+  invocation, even when pattern labels are missing or repeated. Output order
+  can change between runs, so do not use it as a persistent identifier.
+- `origin` gives the matched node's source `path`, `start` and `end`. Offsets are
+  zero-based, half-open UTF-8 byte offsets in that path, not coordinates in the
+  diagnostic's file. The top-level `path`/`line`/`char`/`endLine`/`endChar`
+  remain the navigation location (the macro call site for expanded matches).
+- `captures` contains one entry per named occurrence, including repeated names.
+  `name` retains the pattern spelling (`_@A`, `@A`, `_@@Args`), preserving the
+  variable and atom namespaces. `kind` is `variable`, `atom` or `glob`, and
+  `occurrence` is zero-based within that name. Neither `_@_` nor `_@@_` produces
+  a capture.
+- Each capture's `origin` is its contiguous aggregate source range, or `null`
+  when no such range is available. `elements` retains expanded element order,
+  including elements with unavailable origins. Single captures have one
+  element. Empty globs have `elements: []` and an insertion-point origin when
+  available. Reordered or cross-file globs need not have an aggregate origin.
+- Each element has `text` (source text, not a typed expanded value) and `origin`.
+  Either may explicitly be `null` when unavailable; the element is not dropped.
+
+The existing `placeholders` array keeps its same-file, single-variable source
+text and 1-indexed position semantics. Foreign-file offsets are never put into
+those fields. Use `ssr.captures` for complete bindings. The new `ssr` object is
+absent for non-SSR diagnostics, including ast-grep results.
 
 ## Scoping the search
 
@@ -312,6 +391,8 @@ meck:expect(_@Mod, _@Fun, _@Impl) where is_function(_@Impl)
 
 ## See also
 
+- [Searching with ast-grep](ast-grep.md) — the other pattern language of
+  `elp search`, which can also rewrite code.
 - [Find References](find-references.md) — the complementary "where is this symbol
   used" feature.
 - `elp search --help` — the same cheat-sheet, always in sync with your installed

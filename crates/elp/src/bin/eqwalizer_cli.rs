@@ -712,7 +712,7 @@ pub fn eqwalize_stats(
             print_diagnostic_json(
                 &stat,
                 &line_index,
-                relative_path,
+                &relative_path,
                 args.use_cli_severity,
                 cli,
             )?;
@@ -823,7 +823,7 @@ fn eqwalize(
 
                     let line_num = convert::position(&line_index, diag.range.start()).line + 1;
                     parse_diagnostics.push(ParseDiagnostic {
-                        relative_path: relative_path.to_path_buf(),
+                        relative_path,
                         line_num,
                         msg: diag.message,
                         range: Some(diag.range),

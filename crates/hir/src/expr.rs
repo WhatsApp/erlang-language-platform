@@ -9,7 +9,6 @@
  */
 
 use std::str::Chars;
-use std::sync::Arc;
 
 use elp_base_db::FileId;
 use elp_base_db::FileRange;
@@ -22,7 +21,6 @@ use la_arena::Idx;
 use crate::Atom;
 use crate::Body;
 use crate::DefineId;
-use crate::FunctionClauseBody;
 use crate::FunctionDef;
 use crate::InFile;
 use crate::InFunctionClauseBody;
@@ -542,7 +540,7 @@ pub enum MaybeExpr {
     Expr(ExprId),
 }
 
-pub type ClauseId = Idx<Arc<FunctionClauseBody>>;
+pub type ClauseId = Idx<crate::body::ClauseRef>;
 
 /// There should be a 1:1 mapping between the clause number as
 /// extracted from the low-level `ast` and the HIR one. Under some

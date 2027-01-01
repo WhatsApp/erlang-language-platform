@@ -76,12 +76,12 @@ pub(crate) fn extract_variable(acc: &mut Assists, ctx: &AssistContext) -> Option
             task_id: None,
         }),
         move |edit| {
-            let vars_in_clause = ctx
+            let vars_in_form = ctx
                 .sema
-                .find_vars_in_clause_ast(&InFile::new(ctx.file_id(), &to_extract));
+                .find_vars_in_form_ast(&InFile::new(ctx.file_id(), &to_extract));
             let var_name = freshen_variable_name(
                 ctx.user_input_or(|| suggest_name_for_variable(&to_extract, &ctx.sema)),
-                &vars_in_clause,
+                &vars_in_form,
             );
             let expr_range = to_extract.syntax().text_range();
 

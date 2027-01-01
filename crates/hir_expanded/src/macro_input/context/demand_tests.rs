@@ -12,7 +12,10 @@ use std::sync::Mutex;
 
 use elp_base_db::LineEndings;
 use elp_base_db::SourceDatabase;
+use elp_base_db::assert_eq_expected;
+use elp_base_db::eetf;
 use elp_base_db::fixture::Fixture;
+use salsa::Setter;
 
 use super::*;
 use crate::Database;
@@ -24,6 +27,11 @@ pub(super) fn observed_fixture(text: &str) -> (Database, FileId, Arc<Mutex<Vec<S
 pub(super) fn observed_fixture_with_metadata(
     fixture: &str,
 ) -> (Database, FileId, Arc<Mutex<Vec<String>>>) {
+    let (db, fixture, events) = observed_fixture_files(fixture);
+    (db, fixture.files[0], events)
+}
+
+fn observed_fixture_files(fixture: &str) -> (Database, Fixture, Arc<Mutex<Vec<String>>>) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let collected = events.clone();
     let mut db = Database::with_event_callback(move |event| {
@@ -32,7 +40,75 @@ pub(super) fn observed_fixture_with_metadata(
         }
     });
     let (fixture, _, _) = Fixture::load(&mut db, fixture);
-    (db, fixture.files[0], events)
+    (db, fixture, events)
+}
+
+#[test]
+fn files_in_one_app_share_macro_values_and_invalidation() {
+    let (mut db, fixture, events) = observed_fixture_files(
+        r#"
+        //- /app/src/first.erl macros:[{VALUE,initial},FLAG]
+        -module(first).
+        -if(?VALUE =:= initial orelse ?VALUE =:= updated).
+        f() -> {?VALUE, ?FILE}.
+        -endif.
+        //- /app/src/second.erl
+        -module(second).
+        -if(?VALUE =:= initial orelse ?VALUE =:= updated).
+        f() -> {?VALUE, ?FILE}.
+        -endif.
+        "#,
+    );
+    let app = db.file_app(fixture.files[0]).unwrap();
+    assert_eq_expected!(Some(app), db.file_app(fixture.files[1]));
+    events.lock().unwrap().clear();
+
+    let check_values = |db: &Database, value, expected_file_computations| {
+        for (&file, filename) in fixture.files.iter().zip(["first.erl", "second.erl"]) {
+            let form = db
+                .file_form_list_with_source(file)
+                .1
+                .forms()
+                .nth(2)
+                .unwrap();
+            let expanded = InFile::new(file, form).expanded_form(db).unwrap();
+            let filename = format!(r#""{filename}""#);
+            let expected = vec!["f", "(", ")", "->", "{", value, ",", &filename, "}", "."];
+            let actual: Vec<_> = expanded
+                .tokens()
+                .filter(|token| !token.kind().is_trivia())
+                .map(|token| token.text())
+                .collect();
+            assert_eq_expected!(expected, actual);
+        }
+        let mut events = events.lock().unwrap();
+        let app_computations = events
+            .iter()
+            .filter(|key| key.contains("app_macro_values"))
+            .count();
+        assert_eq_expected!(1, app_computations);
+        let file_computations = events
+            .iter()
+            .filter(|key| key.contains("initial_macro_values"))
+            .count();
+        assert_eq_expected!(expected_file_computations, file_computations);
+        events.clear();
+    };
+
+    check_values(&db, "initial", 2);
+    let mut reordered = app.macros(&db).to_vec();
+    reordered.reverse();
+    app.set_macros(&mut db).to(reordered.clone().into());
+    check_values(&db, "initial", 0);
+
+    reordered[1] = Term::Tuple(eetf::Tuple {
+        elements: vec![
+            eetf::Atom::from("VALUE").into(),
+            eetf::Atom::from("updated").into(),
+        ],
+    });
+    app.set_macros(&mut db).to(reordered.into());
+    check_values(&db, "updated", 2);
 }
 
 #[test]
@@ -188,6 +264,144 @@ f() -> ok."#
                 .iter()
                 .any(|key| key.contains("form_macro_input_interned")),
             "preprocessor recovery should not request replacement tokens"
+        );
+    }
+}
+
+#[test]
+fn selected_inputs_follow_source_and_reference_edits_without_demanding_unused_bodies() {
+    let (mut db, file, events) = observed_fixture(
+        r#"-module(main).
+-define(A,7).
+-define(B,9).
+-define(UNUSED,8).
+f() -> ?A."#,
+    );
+    for (source, reference, expected) in [
+        (
+            r#"-module(main).
+-define(A,7).
+-define(B,9).
+-define(UNUSED,8).
+f() -> ?A."#,
+            "A",
+            "f ( ) -> 7 .",
+        ),
+        (
+            r#"-module(main).
+-define(A,7).
+-define(B,9).
+-define(UNUSED,{much,longer,unused}).
+f() -> ?A."#,
+            "A",
+            "f ( ) -> 7 .",
+        ),
+        (
+            r#"-module(main).
+g() -> ok.
+-define(A,7).
+-define(B,9).
+-define(UNUSED,8).
+f() -> ?B."#,
+            "B",
+            "f ( ) -> 9 .",
+        ),
+        (
+            r#"-module(main).
+g() -> ok.
+-define(A,7).
+-define(B,9).
+-define(UNUSED,8).
+f() -> ?UNUSED."#,
+            "UNUSED",
+            "f ( ) -> 8 .",
+        ),
+    ] {
+        db.file(file)
+            .set_contents(&mut db, Some((Arc::from(source), LineEndings::Unix)));
+        events.lock().unwrap().clear();
+        let (list, map) = db.file_form_list_with_source(file);
+        let form = InFile::new(file, map.forms().last().unwrap());
+        let expanded = form.expanded_form(&db).unwrap();
+        assert_eq_expected!(
+            expected,
+            expanded
+                .tokens()
+                .filter(|token| !token.kind().is_trivia())
+                .map(|token| token.text())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|key| key.contains("form_expansion"))
+        );
+        let (_, unused) = list
+            .define_attributes()
+            .find(|(_, definition)| definition.name.name().as_str() == "UNUSED")
+            .unwrap();
+        events.lock().unwrap().clear();
+        form_macro_input(&db, file, unused.form_id.upcast()).unwrap();
+        let requested = events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|key| key.contains("form_macro_input_interned"));
+        assert_eq_expected!(reference != "UNUSED", requested);
+    }
+}
+
+#[test]
+fn physical_file_replacement_masks_written_overloads_without_overwriting_shared_environment() {
+    let (db, file, _) = observed_fixture(
+        r#"-module(main).
+-undef(FILE).
+-define(FILE,before).
+-define(FILE(X),X).
+before_file() -> {?'FILE',?'FILE'(payload)}.
+-file("next.erl",1).
+after_file() -> {?FILE,?'FILE'(payload)}.
+-undef(FILE).
+-define(FILE,again).
+last() -> ?FILE."#,
+    );
+    let context = file_macro_contexts(&db, file).unwrap();
+    let before = context
+        .before_form(context.form_id_map.forms().nth(4).unwrap())
+        .unwrap()
+        .unwrap();
+    let after = context
+        .before_form(context.form_id_map.forms().nth(6).unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&before.written, &after.written),
+        "FILE changes the physical overlay, not the existing written environment snapshot"
+    );
+    assert!(!Arc::ptr_eq(&before.values, &after.values));
+    assert!(!before.hidden_written.contains(&*known::FILE));
+    assert!(after.hidden_written.contains(&*known::FILE));
+    for (index, expected) in [
+        (4, "before_file ( ) -> { before , payload } ."),
+        (
+            6,
+            r#"after_file ( ) -> { "next.erl" , "next.erl" ( payload ) } ."#,
+        ),
+        (9, "last ( ) -> again ."),
+    ] {
+        let form = InFile::new(file, context.form_id_map.forms().nth(index).unwrap());
+        let expanded = form.expanded_form(&db).unwrap();
+        assert_eq_expected!(
+            expected,
+            expanded
+                .tokens()
+                .filter(|token| !token.kind().is_trivia())
+                .map(|token| token.text())
+                .collect::<Vec<_>>()
+                .join(" ")
         );
     }
 }

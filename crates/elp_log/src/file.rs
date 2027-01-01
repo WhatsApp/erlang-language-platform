@@ -12,6 +12,7 @@ use std::fs::File;
 use std::io;
 use std::io::BufWriter;
 use std::io::Write;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use humantime::format_rfc3339_millis;
@@ -29,7 +30,7 @@ use crate::ReconfigureLog;
 /// Taken from https://github.com/rust-lang/rust-analyzer/blob/81a9ad3672d547b2f5d265766bbb6c79909fb2da/crates/rust-analyzer/src/bin/logger.rs
 pub struct FileLogger {
     filter: Filter,
-    file: Option<Mutex<BufWriter<File>>>,
+    file: Option<Arc<Mutex<BufWriter<File>>>>,
     no_buffering: bool,
 }
 
@@ -43,13 +44,17 @@ impl FileLogger {
             builder.build()
         };
 
-        let file = log_file.map(|it| Mutex::new(BufWriter::new(it)));
+        let file = log_file.map(|it| Arc::new(Mutex::new(BufWriter::new(it))));
 
         Self {
             filter,
             file,
             no_buffering,
         }
+    }
+
+    pub fn reconfigure(&mut self, mut filter: Builder) {
+        self.filter = filter.build();
     }
 }
 
@@ -69,8 +74,12 @@ impl ReconfigureLog for FileLogger {
         &self.filter
     }
 
-    fn reconfigure(&mut self, mut filter: Builder) {
-        self.filter = filter.build();
+    fn reconfigured(&self, mut filter: Builder) -> Arc<dyn ReconfigureLog> {
+        Arc::new(Self {
+            filter: filter.build(),
+            file: self.file.clone(),
+            no_buffering: self.no_buffering,
+        })
     }
 
     fn write(&self, record: &Record) {

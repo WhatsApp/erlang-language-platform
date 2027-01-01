@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::iter;
 
+use elp_ide_db::elp_base_db::FileId;
 use elp_ide_db::elp_base_db::FileRange;
 use elp_syntax::AstNode;
 use elp_syntax::TextRange;
@@ -63,6 +64,7 @@ use hir::fold::FoldCtx;
 use hir::fold::MacroStrategy;
 use hir::fold::ParenStrategy;
 use hir::fold::ParentId;
+use hir::known;
 
 use crate::Condition;
 use crate::Conjunction;
@@ -130,6 +132,18 @@ impl SsrPlaceholder {
         matches!(self.kind, PlaceholderKind::Glob)
     }
 
+    pub(crate) fn is_anonymous(&self) -> bool {
+        self.kind == PlaceholderKind::Single && self.as_name() == *known::SSR_ANONYMOUS
+    }
+
+    pub(crate) fn from_expr(expr: &Expr) -> Option<Self> {
+        match expr {
+            Expr::Var(var) => Self::from_var(*var),
+            Expr::Literal(Literal::Atom(atom)) => Self::from_atom(*atom),
+            _ => None,
+        }
+    }
+
     pub fn as_name(&self) -> Name {
         match &self.source {
             PlaceholderSource::Var(var) => var.as_name(),
@@ -146,6 +160,12 @@ pub struct PlaceholderCache {
 }
 
 impl PlaceholderCache {
+    fn empty() -> Self {
+        PlaceholderCache {
+            placeholders: FxHashMap::default(),
+        }
+    }
+
     /// Build a placeholder cache by scanning all nodes in the pattern body.
     pub fn build(pattern_body: &FoldBody) -> Self {
         let mut placeholders = FxHashMap::default();
@@ -180,6 +200,64 @@ impl PlaceholderCache {
             }
         }
         PlaceholderCache { placeholders }
+    }
+
+    /// Placeholders reachable through the same semantic children used by matching.
+    fn placeholders_in_subtree(
+        &self,
+        body: &FoldBody,
+        root: AnyExprId,
+    ) -> FxHashSet<SsrPlaceholder> {
+        let mut placeholders = FxHashSet::default();
+        let mut pending = vec![SubId::AnyExprId(root)];
+        while let Some(node) = pending.pop() {
+            match node {
+                SubId::AnyExprId(id) => {
+                    if let Some(placeholder) = self.get_placeholder(&id) {
+                        placeholders.insert(placeholder.clone());
+                        continue;
+                    }
+                    match PatternIterator::new_any_expr(&body.get_any(id)) {
+                        PatternIterator::List(list) => pending.extend(list),
+                        PatternIterator::Map(map) => {
+                            pending.extend(map.prefix);
+                            for (key, values) in map.children {
+                                pending.push(key);
+                                pending.extend(values);
+                            }
+                        }
+                        PatternIterator::Leaf => {}
+                    }
+                }
+                SubId::Var(var) => placeholders.extend(SsrPlaceholder::from_var(var)),
+                SubId::Atom(atom) => placeholders.extend(SsrPlaceholder::from_atom(atom)),
+                _ => {}
+            }
+        }
+        placeholders
+    }
+
+    pub(crate) fn validate_where_bindings(
+        &self,
+        ssr_body: &hir::SsrBody,
+        body: &FoldBody,
+    ) -> Result<(), crate::SsrError> {
+        let Some(where_clause) = &ssr_body.where_clause else {
+            return Ok(());
+        };
+        let mut bound = self.placeholders_in_subtree(body, AnyExprId::Expr(ssr_body.pattern.expr));
+        bound.extend(self.placeholders_in_subtree(body, AnyExprId::Pat(ssr_body.pattern.pat)));
+        for guard in where_clause.iter().flatten() {
+            for placeholder in self.placeholders_in_subtree(body, AnyExprId::Expr(*guard)) {
+                if placeholder.is_anonymous() || !bound.contains(&placeholder) {
+                    return Err(crate::SsrError::new(format!(
+                        "Invalid `where` condition: placeholder `{}` is not bound by the search pattern",
+                        placeholder.as_name()
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Check if a pattern AnyExprId is a placeholder.
@@ -229,6 +307,144 @@ macro_rules! fail_match {
     ($($args:tt)*) => {return Err(match_error!($($args)*))};
 }
 
+/// Steps allowed per (pattern field, code field) pair while searching
+/// for an assignment of a map or record pattern's fields. The search is
+/// worst-case combinatorial, so it needs a cap; deriving the cap from
+/// the problem size keeps it above what a legitimate search costs. Two
+/// placeholder-keyed fields over a 100-field map, for instance, is
+/// inherently ~n^2 = 10,000 steps and must not be cut off.
+const MAP_ASSIGNMENT_BUDGET_PER_PAIR: usize = 64;
+
+/// Absolute ceiling on the above, so a huge map cannot buy an
+/// unbounded search.
+const MAP_ASSIGNMENT_BUDGET_CEILING: usize = 1_000_000;
+
+fn map_assignment_budget(entries: usize, code_keys: usize) -> usize {
+    entries
+        .saturating_mul(code_keys)
+        .saturating_mul(MAP_ASSIGNMENT_BUDGET_PER_PAIR)
+        .max(code_keys)
+        .min(MAP_ASSIGNMENT_BUDGET_CEILING)
+}
+
+/// The fixed inputs of one map or record field-assignment search.
+struct MapSearch<'a> {
+    /// Pattern fields needing a code field, glob entry excluded.
+    entries: &'a [(&'a SubId, &'a Vec<SubId>)],
+    /// Code fields available to bind, in source order.
+    code_keys: &'a [(&'a SubId, &'a Vec<SubId>)],
+    /// Per entry, the code fields that could bind it and their viable guards.
+    candidates: Vec<Vec<MapCandidate>>,
+    /// Entry indices, most-constrained first.
+    order: Vec<usize>,
+    /// Relations that can be checked once their two operands are captured.
+    relations: Vec<GuardRelation<'a>>,
+}
+
+struct GuardRelation<'a> {
+    alternative: usize,
+    lhs: &'a SsrPlaceholder,
+    rhs: &'a SsrPlaceholder,
+    condition: &'a Condition,
+}
+
+struct MapCandidate {
+    code_index: usize,
+    alternatives: GuardAlternatives,
+}
+
+/// Alternatives of the rule's `where` clause not ruled out by this choice.
+/// Unguarded fields use `All`; typical guards fit in one word.
+#[derive(Clone)]
+enum GuardAlternatives {
+    All,
+    Inline(u64),
+    Wide(Vec<u64>),
+}
+
+impl GuardAlternatives {
+    fn empty(count: usize) -> Self {
+        if count <= 64 {
+            Self::Inline(0)
+        } else {
+            Self::Wide(vec![0; count.div_ceil(64)])
+        }
+    }
+
+    fn insert(&mut self, index: usize) {
+        match self {
+            Self::All => {}
+            Self::Inline(bits) => *bits |= 1 << index,
+            Self::Wide(words) => words[index / 64] |= 1 << (index % 64),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::All => false,
+            Self::Inline(bits) => *bits == 0,
+            Self::Wide(words) => words.iter().all(|&word| word == 0),
+        }
+    }
+
+    fn contains(&self, index: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Inline(bits) => *bits & (1 << index) != 0,
+            Self::Wide(words) => words[index / 64] & (1 << (index % 64)) != 0,
+        }
+    }
+
+    fn remove(&mut self, index: usize, count: usize) {
+        if matches!(self, Self::All) {
+            *self = Self::empty(count);
+            for i in 0..count {
+                self.insert(i);
+            }
+        }
+        match self {
+            Self::All => unreachable!("all alternatives were materialised"),
+            Self::Inline(bits) => *bits &= !(1 << index),
+            Self::Wide(words) => words[index / 64] &= !(1 << (index % 64)),
+        }
+    }
+
+    fn intersect(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::All, masks) | (masks, Self::All) => masks.clone(),
+            (Self::Inline(a), Self::Inline(b)) => Self::Inline(a & b),
+            (Self::Wide(a), Self::Wide(b)) => {
+                Self::Wide(a.iter().zip(b).map(|(a, b)| a & b).collect())
+            }
+            _ => unreachable!("guard masks belong to the same rule"),
+        }
+    }
+}
+
+/// What the `where` clause managed to say about a candidate field.
+/// Rejection is an `Err`, so this only distinguishes the two ways a
+/// candidate can be admitted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardVerdict {
+    /// Every condition bearing on the candidate was evaluated, and the
+    /// candidate passed them all.
+    Admitted,
+    /// Some condition could not be evaluated here, so the candidate is
+    /// admitted only for want of a reason to reject it.
+    Undecided,
+}
+
+/// The mutable state carried down the search.
+struct MapSearchState {
+    /// Code fields already claimed by a shallower entry.
+    used: Vec<bool>,
+    /// Per entry, its chosen index into `code_keys`; `usize::MAX` until
+    /// the entry is reached.
+    assignment: Vec<usize>,
+    /// Remaining share of `MAP_ASSIGNMENT_BUDGET`.
+    budget: usize,
+}
+
 /// Information about a match that was found.
 #[derive(Debug, Clone)]
 pub struct Match {
@@ -263,6 +479,40 @@ impl Match {
         self.macro_call_range.unwrap_or(self.range)
     }
 
+    /// The range a whole-match quick-fix may replace with spliced capture text.
+    /// Matching and reading captures do not require this provenance check.
+    pub fn written_replacement_range(
+        &self,
+        sema: &Semantic,
+        file_id: FileId,
+        macros: MacroStrategy,
+    ) -> Option<FileRange> {
+        let target = self.range;
+        if target.file_id != file_id || self.macro_call_range.is_some() {
+            return None;
+        }
+        let body = self.matched_node_body.get_body(sema)?;
+        // An expanded root can still carry the raw MacroCall ID and invocation range.
+        if macros == MacroStrategy::Expand && body.is_macro(self.matched_node.any_expr_id()?) {
+            return None;
+        }
+        let is_inside_target = |origin: FileRange| {
+            origin.file_id == target.file_id && target.range.contains_range(origin.range)
+        };
+        self.placeholder_values
+            .values()
+            .all(|binding| match binding {
+                PlaceholderMatch::Single { range, .. } => is_inside_target(*range),
+                PlaceholderMatch::Glob { code_ids, .. } => code_ids.iter().all(|code_id| {
+                    code_id
+                        .any_expr_id()
+                        .and_then(|id| body.range_for_any(sema, id))
+                        .is_some_and(is_inside_target)
+                }),
+            })
+            .then_some(target)
+    }
+
     /// Return any comments on the match
     pub fn comments(&self, sema: &Semantic) -> Option<Vec<ast::Comment>> {
         let (_body, body_map) = self.matched_node_body.get_body_and_map(sema)?;
@@ -289,7 +539,7 @@ impl Match {
         let placeholder_ranges: Vec<TextRange> = self
             .placeholder_values
             .values()
-            .map(|pm| pm.range())
+            .filter_map(|pm| pm.range())
             .collect();
         Some(
             comments
@@ -302,6 +552,26 @@ impl Match {
                 })
                 .collect(),
         )
+    }
+
+    /// Every named binding, including atoms, globs and repeated occurrences.
+    /// Names retain their placeholder prefix, keeping atom and variable
+    /// namespaces distinct. Unlike `placeholder_bindings`, this does not
+    /// discard bindings without source text or an aggregate range.
+    pub fn capture_bindings(&self) -> impl Iterator<Item = (Name, &PlaceholderMatch)> {
+        self.placeholders_by_var
+            .iter()
+            .map(|(var, ids)| (var.as_name(), ids))
+            .chain(
+                self.placeholders_by_atom
+                    .iter()
+                    .map(|(atom, ids)| (atom.as_name(), ids)),
+            )
+            .flat_map(move |(name, ids)| {
+                ids.iter().filter_map(move |id| {
+                    self.placeholder_values.get(id).map(|pm| (name.clone(), pm))
+                })
+            })
     }
 
     /// Every binding for every placeholder, as `(name, source text, source
@@ -323,7 +593,7 @@ impl Match {
                     let pm = self.placeholder_values.get(sub_id)?;
                     let body = body.as_ref()?;
                     let text = pm.text(sema, body)?;
-                    Some((name.clone(), text, pm.file_range()))
+                    Some((name.clone(), text, pm.file_range()?))
                 })
             })
     }
@@ -333,9 +603,8 @@ impl Match {
 ///
 /// `Single` corresponds to a `_@Name` placeholder bound to one HIR node.
 /// `Glob` corresponds to a `_@@Name` glob placeholder bound to a (possibly
-/// empty) contiguous slice of sibling HIR nodes within a sequence — added
-/// in support of Erlang-Merl-style sequence matching. Only `Single` is
-/// constructed today; `Glob` is introduced by later commits.
+/// empty) slice of sibling HIR nodes within a sequence. Their expanded order
+/// need not correspond to a contiguous source range.
 #[derive(Debug, Clone)]
 pub enum PlaceholderMatch {
     Single {
@@ -346,10 +615,11 @@ pub enum PlaceholderMatch {
         inner_matches: SsrMatches,
     },
     Glob {
-        /// Range spanning the matched slice. Empty range positioned at
+        /// Contiguous source range, when the elements have ordered,
+        /// non-overlapping origins in one file. Empty range positioned at
         /// the insertion point when the glob matched zero elements.
-        range: FileRange,
-        /// The code nodes that matched the glob, in source order.
+        range: Option<FileRange>,
+        /// The code nodes that matched the glob, in expanded element order.
         code_ids: Vec<SubId>,
         /// More matches, found within the glob's bound elements.
         inner_matches: SsrMatches,
@@ -365,15 +635,16 @@ impl PlaceholderMatch {
         }
     }
 
-    /// The file range covered by this placeholder.
-    pub fn file_range(&self) -> FileRange {
+    /// The contiguous file range covered by this placeholder, if representable.
+    pub fn file_range(&self) -> Option<FileRange> {
         match self {
-            Self::Single { range, .. } | Self::Glob { range, .. } => *range,
+            Self::Single { range, .. } => Some(*range),
+            Self::Glob { range, .. } => *range,
         }
     }
 
-    pub fn range(&self) -> TextRange {
-        self.file_range().range
+    pub fn range(&self) -> Option<TextRange> {
+        Some(self.file_range()?.range)
     }
 
     /// The single code node bound to this placeholder, if it is a
@@ -421,7 +692,7 @@ impl PlaceholderMatch {
     /// Per-element source texts. For a `Single` placeholder this returns
     /// a one-element vector (or empty if the binding has no source range,
     /// e.g. a synthetic node). For a `Glob` placeholder it returns one
-    /// entry per bound element, in source order — empty for an empty
+    /// entry per bound element, in expanded element order — empty for an empty
     /// glob match.
     pub fn texts(&self, sema: &Semantic, body: &Body) -> Vec<String> {
         match self {
@@ -431,6 +702,32 @@ impl PlaceholderMatch {
             Self::Glob { code_ids, .. } => code_ids
                 .iter()
                 .filter_map(|id| text_of_code_subid(id, sema, body))
+                .collect(),
+        }
+    }
+
+    /// One entry per bound element, in expanded order, retaining entries with
+    /// unavailable source text or positions. An empty glob returns no elements;
+    /// its insertion point remains available through `file_range`.
+    pub fn source_elements(
+        &self,
+        sema: &Semantic,
+        body: Option<&Body>,
+    ) -> Vec<(Option<String>, Option<FileRange>)> {
+        match self {
+            Self::Single { range, code_id, .. } => {
+                vec![(
+                    body.and_then(|body| text_of_code_subid(code_id, sema, body)),
+                    Some(*range),
+                )]
+            }
+            Self::Glob { code_ids, .. } => code_ids
+                .iter()
+                .map(|id| {
+                    let text = body.and_then(|body| text_of_code_subid(id, sema, body));
+                    let range = body.and_then(|body| body.range_for_any(sema, id.any_expr_id()?));
+                    (text, range)
+                })
                 .collect(),
         }
     }
@@ -573,7 +870,7 @@ fn subids_structurally_equivalent(
     pattern: &SubId,
     code: &AnyExprId,
 ) -> bool {
-    let placeholder_cache = PlaceholderCache::build(body);
+    let placeholder_cache = PlaceholderCache::empty();
     subids_structurally_equivalent_with_cache(sema, rule, body, pattern, code, &placeholder_cache)
 }
 
@@ -585,19 +882,20 @@ fn subids_structurally_equivalent_with_cache(
     code: &AnyExprId,
     placeholder_cache: &PlaceholderCache,
 ) -> bool {
-    get_match(
-        false,
+    // Compare the fragments themselves. The enclosing rule's `where`
+    // clause needs the full match's bindings, which are not present here.
+    Matcher::new(
+        sema,
         rule,
+        None,
+        &[],
         pattern,
         &body.body.origin,
-        code,
-        &None,
-        &[],
-        sema,
         body,
         body,
         placeholder_cache,
     )
+    .attempt_match_node(&mut Phase::First, pattern, &SubId::AnyExprId(*code))
     .is_ok()
 }
 
@@ -611,7 +909,7 @@ fn text_of_code_subid(code_id: &SubId, sema: &Semantic, body: &Body) -> Option<S
         _ => {
             let any_expr_id = code_id.any_expr_id()?;
             let src: InFileAstPtr<ast::Expr> = body.get_body_map(sema)?.any(any_expr_id)?;
-            Some(src.to_node(&sema.parse(body.origin.file_id()))?.to_string())
+            Some(src.to_node(&sema.parse(src.file_id()))?.to_string())
         }
     }
 }
@@ -820,11 +1118,10 @@ impl<'a> Matcher<'a> {
                 PlaceholderSource::Var(var) => the_match.placeholders_by_var.get(var),
                 PlaceholderSource::Atom(atom) => the_match.placeholders_by_atom.get(atom),
             }) else {
-                // The condition refers to a placeholder name that
-                // doesn't appear in the pattern. Match-time silence
-                // mirrors the lowering convention used for `_@X == lit`
-                // on a non-pattern placeholder — see `condition_from_expr`.
-                continue;
+                fail_match!(
+                    "where clause: placeholder `{}` has no binding",
+                    placeholder.as_name()
+                );
             };
             for subid in subids {
                 let Some(pm) = the_match.placeholder_values.get(subid) else {
@@ -838,7 +1135,18 @@ impl<'a> Matcher<'a> {
                     continue;
                 };
                 for condition in conditions {
-                    self.check_condition(code_id, condition)?;
+                    if let Some(rhs) = condition.relation_rhs() {
+                        let Some(rhs) = Self::bound_node(the_match, rhs) else {
+                            fail_match!("relational condition failed: placeholder not bound");
+                        };
+                        if !self.relation_holds(condition, code_id, rhs) {
+                            fail_match!(
+                                "relational condition failed: bindings did not satisfy the comparison"
+                            );
+                        }
+                    } else {
+                        self.check_condition(code_id, condition)?;
+                    }
                 }
             }
         }
@@ -923,6 +1231,9 @@ impl<'a> Matcher<'a> {
                     // placeholder probably can't fail range
                     // validation, but just to be safe...
                     self.validate_range(&original_range)?;
+                    if placeholder.is_anonymous() {
+                        return Ok(true);
+                    }
 
                     // If there is already a match for the same
                     // placeholder, fail if they are not compatible.
@@ -974,8 +1285,46 @@ impl<'a> Matcher<'a> {
         Ok(false)
     }
 
+    fn bound_node<'m>(matched: &'m Match, placeholder: &SsrPlaceholder) -> Option<&'m SubId> {
+        let ids = match &placeholder.source {
+            PlaceholderSource::Var(var) => matched.placeholders_by_var.get(var),
+            PlaceholderSource::Atom(atom) => matched.placeholders_by_atom.get(atom),
+        }?;
+        ids.iter()
+            .find_map(|id| matched.placeholder_values.get(id)?.code_id())
+    }
+
+    fn relation_holds(&self, condition: &Condition, left: &SubId, right: &SubId) -> bool {
+        match condition {
+            Condition::Relation(_) => {
+                let literal = |node: &SubId| match node {
+                    SubId::Atom(atom) => Some(crate::GuardLiteral::Literal(Literal::Atom(*atom))),
+                    SubId::Var(var) => Some(crate::GuardLiteral::Var(*var)),
+                    _ => get_literal_subid(self.code_body, node),
+                };
+                match (literal(left), literal(right)) {
+                    (Some(left), Some(right)) => left == right,
+                    (None, None) => right.any_expr_id().is_some_and(|right| {
+                        subids_structurally_equivalent_with_cache(
+                            self.sema,
+                            self.rule,
+                            self.code_body,
+                            left,
+                            &right,
+                            &PlaceholderCache::empty(),
+                        )
+                    }),
+                    _ => false,
+                }
+            }
+            Condition::Not(inner) => !self.relation_holds(inner, left, right),
+            _ => unreachable!("condition must be relational"),
+        }
+    }
+
     fn check_condition(&self, code: &SubId, condition: &Condition) -> Result<(), MatchFailed> {
         match condition {
+            Condition::Relation(_) => fail_match!("relational condition requires both bindings"),
             Condition::Literal(literal) => {
                 if let Some(code_literal) = get_literal_subid(self.code_body, code) {
                     if &code_literal != literal {
@@ -1222,7 +1571,10 @@ impl<'a> Matcher<'a> {
         };
         if let Phase::Second(matches_out) = phase {
             let range = self.glob_range(glob_codes, prefix_codes, suffix_codes);
-            self.validate_range(&range)?;
+            self.validate_glob_ranges(glob_codes, range.as_ref())?;
+            if placeholder.as_name() == Name::from_erlang_service("_@@_") {
+                return Ok(());
+            }
 
             // Cross-occurrence equivalence: if this glob was already
             // bound in another sequence (e.g. `[_@@X, sep, _@@X]`), the
@@ -1277,10 +1629,38 @@ impl<'a> Matcher<'a> {
         Ok(())
     }
 
-    /// Bind a glob placeholder to remaining unmatched map keys. Unlike
-    /// `bind_glob` (which computes a contiguous source range from
-    /// ordered prefix/suffix neighbours), map entries are unordered so
-    /// the range spans from the earliest to the latest key.
+    fn validate_glob_ranges(
+        &self,
+        codes: &[SubId],
+        aggregate: Option<&FileRange>,
+    ) -> Result<(), MatchFailed> {
+        for code in codes {
+            if let Some(origin) = self.get_code_range(code) {
+                self.validate_range(&origin)?;
+            }
+        }
+        if let Some(range) = aggregate {
+            self.validate_range(range)?;
+        }
+        Ok(())
+    }
+
+    /// Map entries are unordered; only combine ranges from a single origin.
+    fn map_glob_range(&self, glob_codes: &[SubId]) -> Option<FileRange> {
+        let (first, rest) = glob_codes.split_first()?;
+        let mut aggregate = self.get_code_range(first)?;
+        let macro_origin = self.macro_call_range(&aggregate);
+        for code in rest {
+            let next = self.get_code_range(code)?;
+            if next.file_id != aggregate.file_id || self.macro_call_range(&next) != macro_origin {
+                return None;
+            }
+            aggregate.range = aggregate.range.cover(next.range);
+        }
+        Some(aggregate)
+    }
+
+    /// Bind a glob placeholder to the remaining unmatched map keys or values.
     fn bind_map_glob(
         &self,
         phase: &mut Phase<'_>,
@@ -1291,25 +1671,11 @@ impl<'a> Matcher<'a> {
             fail_match!("internal: glob pattern is not in the placeholder cache");
         };
         if let Phase::Second(matches_out) = phase {
-            let range = if glob_codes.is_empty() {
-                self.default_glob_range()
-            } else {
-                let ranges: Vec<FileRange> = glob_codes
-                    .iter()
-                    .filter_map(|c| self.get_code_range(c))
-                    .collect();
-                if let (Some(first), Some(_last)) = (ranges.first(), ranges.last()) {
-                    let start = ranges.iter().map(|r| r.range.start()).min().unwrap();
-                    let end = ranges.iter().map(|r| r.range.end()).max().unwrap();
-                    FileRange {
-                        file_id: first.file_id,
-                        range: TextRange::new(start, end),
-                    }
-                } else {
-                    self.default_glob_range()
-                }
-            };
-            self.validate_range(&range)?;
+            let range = self.map_glob_range(&glob_codes);
+            self.validate_glob_ranges(&glob_codes, range.as_ref())?;
+            if placeholder.as_name() == Name::from_erlang_service("_@@_") {
+                return Ok(());
+            }
 
             let existing_ids = match &placeholder.source {
                 PlaceholderSource::Var(var) => matches_out.placeholders_by_var.get(var),
@@ -1371,7 +1737,7 @@ impl<'a> Matcher<'a> {
         if existing_ids.len() != new_code_ids.len() {
             return false;
         }
-        let placeholder_cache = PlaceholderCache::build(self.code_body);
+        let placeholder_cache = PlaceholderCache::empty();
         for (existing_id, new_id) in existing_ids.iter().zip(new_code_ids.iter()) {
             let SubId::AnyExprId(new_any) = new_id else {
                 if existing_id != new_id {
@@ -1393,56 +1759,44 @@ impl<'a> Matcher<'a> {
         true
     }
 
-    /// Compute the file range covered by a glob match.
-    ///
-    /// - Non-empty: span from the first element's start to the last
-    ///   element's end.
-    /// - Empty glob with a following suffix element: an empty range
-    ///   anchored at the suffix element's start.
-    /// - Empty glob with no suffix but a preceding prefix element: an
-    ///   empty range anchored at the prefix element's end.
-    /// - Empty glob with neither prefix nor suffix (the glob is the
-    ///   entire sequence): a degenerate empty range — commit 5 may
-    ///   refine this to the parent's bracket position.
+    /// Compute the contiguous file range covered by a glob match, if its
+    /// origins are in one file and remain ordered and non-overlapping.
+    /// Empty globs retain the prefix/suffix insertion point.
     fn glob_range(
         &self,
         glob_codes: &[SubId],
         prefix_codes: &[SubId],
         suffix_codes: &[SubId],
-    ) -> FileRange {
-        if !glob_codes.is_empty() {
-            let first = self.get_code_range(&glob_codes[0]);
-            let last = self.get_code_range(&glob_codes[glob_codes.len() - 1]);
-            return match (first, last) {
-                (Some(f), Some(l)) if f.file_id == l.file_id => FileRange {
-                    file_id: f.file_id,
-                    range: TextRange::new(f.range.start(), l.range.end()),
-                },
-                (Some(f), _) => f,
-                (_, Some(l)) => l,
-                _ => self.default_glob_range(),
-            };
+    ) -> Option<FileRange> {
+        if let Some(first_code) = glob_codes.first() {
+            let first = self.get_code_range(first_code)?;
+            let origin = self.macro_call_range(&first);
+            let mut range = first;
+            for code in &glob_codes[1..] {
+                let next = self.get_code_range(code)?;
+                if next.file_id != range.file_id
+                    || next.range.start() < range.range.end()
+                    || self.macro_call_range(&next) != origin
+                {
+                    return None;
+                }
+                range.range = TextRange::new(range.range.start(), next.range.end());
+            }
+            return Some(range);
         }
         if let Some(first_suffix) = suffix_codes.first().and_then(|c| self.get_code_range(c)) {
-            return FileRange {
+            return Some(FileRange {
                 file_id: first_suffix.file_id,
                 range: TextRange::empty(first_suffix.range.start()),
-            };
+            });
         }
         if let Some(last_prefix) = prefix_codes.last().and_then(|c| self.get_code_range(c)) {
-            return FileRange {
+            return Some(FileRange {
                 file_id: last_prefix.file_id,
                 range: TextRange::empty(last_prefix.range.end()),
-            };
+            });
         }
-        self.default_glob_range()
-    }
-
-    fn default_glob_range(&self) -> FileRange {
-        FileRange {
-            file_id: self.code_body_origin.file_id(),
-            range: TextRange::empty(0.into()),
-        }
+        None
     }
 
     fn is_glob_subid(&self, p: &SubId) -> bool {
@@ -1477,31 +1831,27 @@ impl<'a> Matcher<'a> {
             }
         }
 
-        let mut code_keys: Vec<(&SubId, &Vec<SubId>)> =
+        let code_keys: Vec<(&SubId, &Vec<SubId>)> =
             code_it.children.iter().map(|(k, v)| (k, v)).collect();
-        // Note: this is potentially n^2 in the number of fields
-        for p in non_placeholders {
-            if let Ok(index) = self.attempt_match_vec(phase, &p, &code_keys) {
-                code_keys.remove(index);
-            } else {
-                fail_match!("no non-placeholder match in child vector");
-            };
-        }
-        // We have dealt with the non-placeholders, which give an explicit match.
-        // Now we assign the placeholders in the order they appear,
-        // with the fields in the order they appear.
-        for p in placeholders {
-            if let Ok(index) = self.attempt_match_vec(phase, &p, &code_keys) {
-                code_keys.remove(index);
-            } else {
-                fail_match!("no placeholder match in child vector");
-            };
-        }
+
+        // Literal keys before placeholder keys, so that a tie in the
+        // candidate counts below resolves towards the more specific
+        // pattern entry.
+        let entries: Vec<(&SubId, &Vec<SubId>)> =
+            non_placeholders.into_iter().chain(placeholders).collect();
+        let assignment = self.solve_map_assignment(phase, &entries, &code_keys)?;
+
+        let unassigned: Vec<(&SubId, &Vec<SubId>)> = code_keys
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !assignment.contains(index))
+            .map(|(_, entry)| *entry)
+            .collect();
 
         if let Some(glob_entry) = globs.first() {
             // Bind the key if it is a glob placeholder.
             if self.is_glob_subid(glob_entry.0) {
-                let glob_keys: Vec<SubId> = code_keys.iter().map(|(k, _v)| (*k).clone()).collect();
+                let glob_keys: Vec<SubId> = unassigned.iter().map(|(k, _v)| (*k).clone()).collect();
                 self.bind_map_glob(phase, glob_entry.0, glob_keys)?;
             }
 
@@ -1509,43 +1859,335 @@ impl<'a> Matcher<'a> {
             if let Some(val_subid) = glob_entry.1.last()
                 && self.is_glob_subid(val_subid)
             {
-                let glob_vals: Vec<SubId> = code_keys
+                let glob_vals: Vec<SubId> = unassigned
                     .iter()
                     .filter_map(|(_k, v)| v.last().cloned())
                     .collect();
                 self.bind_map_glob(phase, val_subid, glob_vals)?;
             }
-        } else if !code_keys.is_empty() {
+        } else if !unassigned.is_empty() {
             fail_match!("unmatched fields");
         }
         Ok(())
     }
 
-    fn attempt_match_vec(
+    /// Assign every pattern entry to a distinct code entry, recording the
+    /// bindings into `phase`. Returns the chosen index into `code_keys`
+    /// for each entry of `entries`, positionally.
+    ///
+    /// Greedy first-fit is not enough here: a placeholder key matches
+    /// any key at all, so the first candidate always "works" locally
+    /// even when it dooms the rest of the map — a `where` guard on the
+    /// key, a value that fails to match, or another pattern entry left
+    /// with nothing to bind.
+    ///
+    /// Rather than probing during the walk, each entry's viable
+    /// candidates are computed once up front. That turns the common
+    /// failure — some entry matches nothing at all — into a linear scan
+    /// instead of an exhaustive walk, and lets the search take the
+    /// most-constrained entry first.
+    fn solve_map_assignment(
         &self,
         phase: &mut Phase<'_>,
-        pattern: &(&SubId, &Vec<SubId>),
-        codes: &[(&SubId, &Vec<SubId>)],
-    ) -> Result<usize, MatchFailed> {
-        if let Some((idx, rhs)) = codes.iter().enumerate().find_map(|(idx, (code, rhs))| {
-            if (if self.is_code_leaf(code) {
-                self.attempt_match_leaf(phase, pattern.0, code)
-            } else {
-                self.attempt_match_node(phase, pattern.0, code)
-            })
-            .is_ok()
-            {
-                Some((idx, *rhs))
-            } else {
-                None
-            }
-        }) {
-            // Now match the RHS too
-            self.attempt_match_pattern_lists(phase, pattern.1.clone().into(), rhs.clone().into())?;
-            Ok(idx)
+        entries: &[(&SubId, &Vec<SubId>)],
+        code_keys: &[(&SubId, &Vec<SubId>)],
+    ) -> Result<Vec<usize>, MatchFailed> {
+        let mut budget = map_assignment_budget(entries.len(), code_keys.len());
+        let candidates = self.map_entry_candidates(entries, code_keys, &mut budget)?;
+
+        // Fewest candidates first: an entry with one possible code field
+        // fixes that field before anything else gets to claim it.
+        let mut order: Vec<usize> = (0..entries.len()).collect();
+        order.sort_by_key(|&index| candidates[index].len());
+
+        let relations = if matches!(phase, Phase::Second(_)) {
+            self.rule
+                .conditions
+                .iter()
+                .enumerate()
+                .flat_map(|(alternative, conjunction)| {
+                    conjunction.iter().flat_map(move |(lhs, conditions)| {
+                        conditions.iter().filter_map(move |condition| {
+                            Some(GuardRelation {
+                                alternative,
+                                lhs,
+                                rhs: condition.relation_rhs()?,
+                                condition,
+                            })
+                        })
+                    })
+                })
+                .collect()
         } else {
-            fail_match!("nope");
+            Vec::new()
+        };
+        let search = MapSearch {
+            entries,
+            code_keys,
+            candidates,
+            order,
+            relations,
+        };
+        let mut state = MapSearchState {
+            used: vec![false; code_keys.len()],
+            assignment: vec![usize::MAX; entries.len()],
+            budget,
+        };
+        if self.extend_map_assignment(phase, &search, &mut state, &GuardAlternatives::All, 0) {
+            Ok(state.assignment)
+        } else if state.budget == 0 {
+            fail_match!("gave up assigning map fields");
+        } else {
+            fail_match!("no assignment of pattern fields to code fields");
         }
+    }
+
+    /// For each pattern entry, the code entries it could bind if it were
+    /// the only entry in the pattern. Costs one probe per (entry, code)
+    /// pair. An entry with no candidate can never match, so the whole
+    /// map fails without any search at all.
+    fn map_entry_candidates(
+        &self,
+        entries: &[(&SubId, &Vec<SubId>)],
+        code_keys: &[(&SubId, &Vec<SubId>)],
+        budget: &mut usize,
+    ) -> Result<Vec<Vec<MapCandidate>>, MatchFailed> {
+        let mut candidates = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut viable = Vec::new();
+            let mut undecided = Vec::new();
+            for (code_index, code) in code_keys.iter().enumerate() {
+                if *budget == 0 {
+                    fail_match!("gave up collecting map field candidates");
+                }
+                *budget -= 1;
+                if let Ok((verdict, alternatives)) = self.probe_map_entry(entry, code) {
+                    let candidate = MapCandidate {
+                        code_index,
+                        alternatives,
+                    };
+                    match verdict {
+                        GuardVerdict::Admitted => viable.push(candidate),
+                        GuardVerdict::Undecided => undecided.push(candidate),
+                    }
+                }
+            }
+            // A candidate the `where` clause could not rule on is tried
+            // after the ones it positively admitted, so an alternative
+            // that could not be settled does not displace one that
+            // could.
+            viable.extend(undecided);
+            if viable.is_empty() {
+                fail_match!("no code field can match a pattern field");
+            }
+            candidates.push(viable);
+        }
+        Ok(candidates)
+    }
+
+    /// Depth-first walk over the pre-computed candidate lists, one
+    /// pattern entry per level, taking entries in `order`.
+    ///
+    /// Each level binds its entry for real before descending. That
+    /// matters for constraints spanning entries: a placeholder used by
+    /// two entries must bind equivalent code in both, which is only
+    /// checked where bindings are recorded, so `map_entry_candidates`
+    /// (which probes each entry alone) cannot see it. Binding as we go
+    /// rejects such a candidate at its own level instead of after a
+    /// whole assignment has been built.
+    ///
+    /// A failed or abandoned candidate must leave no bindings behind, so
+    /// the level snapshots the match once and restores it between
+    /// candidates.
+    ///
+    /// Worst case is still combinatorial in the number of pattern
+    /// entries, which is why `budget` caps the walk.
+    fn extend_map_assignment(
+        &self,
+        phase: &mut Phase<'_>,
+        search: &MapSearch<'_>,
+        state: &mut MapSearchState,
+        alternatives: &GuardAlternatives,
+        depth: usize,
+    ) -> bool {
+        let Some(&entry_index) = search.order.get(depth) else {
+            return true;
+        };
+        let entry = &search.entries[entry_index];
+        let saved = match phase {
+            Phase::Second(matches_out) => Some((**matches_out).clone()),
+            // Nothing is recorded in the first phase, so there is
+            // nothing to restore.
+            Phase::First => None,
+        };
+        for candidate in &search.candidates[entry_index] {
+            let code_index = candidate.code_index;
+            if state.used[code_index] {
+                continue;
+            }
+            if state.budget == 0 {
+                return false;
+            }
+            state.budget -= 1;
+
+            let mut viable = alternatives.intersect(&candidate.alternatives);
+            if viable.is_empty() {
+                continue;
+            }
+            let bound = self
+                .attempt_match_map_entry(phase, entry, &search.code_keys[code_index])
+                .is_ok();
+            let relations_hold = bound
+                && match (&*phase, &saved) {
+                    (Phase::Second(matched), Some(before)) if !search.relations.is_empty() => self
+                        .check_ready_map_relations(
+                            &search.relations,
+                            before,
+                            matched,
+                            &mut viable,
+                            &mut state.budget,
+                        ),
+                    _ => true,
+                };
+            if relations_hold {
+                state.used[code_index] = true;
+                state.assignment[entry_index] = code_index;
+                if self.extend_map_assignment(phase, search, state, &viable, depth + 1) {
+                    return true;
+                }
+                state.assignment[entry_index] = usize::MAX;
+                state.used[code_index] = false;
+            }
+            if let (Phase::Second(matches_out), Some(saved)) = (&mut *phase, &saved) {
+                **matches_out = saved.clone();
+            }
+        }
+        false
+    }
+
+    /// Check only relations made ready by this field. Earlier bindings stay
+    /// equal when repeated, so already checked relations need not be rerun.
+    fn check_ready_map_relations(
+        &self,
+        relations: &[GuardRelation<'_>],
+        before: &Match,
+        matched: &Match,
+        viable: &mut GuardAlternatives,
+        budget: &mut usize,
+    ) -> bool {
+        for r in relations {
+            if !viable.contains(r.alternative) {
+                continue;
+            }
+            let (Some(left), Some(right)) = (
+                Self::bound_node(matched, r.lhs),
+                Self::bound_node(matched, r.rhs),
+            ) else {
+                continue;
+            };
+            if Self::bound_node(before, r.lhs).is_some()
+                && Self::bound_node(before, r.rhs).is_some()
+            {
+                continue;
+            }
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            if !self.relation_holds(r.condition, left, right) {
+                viable.remove(r.alternative, self.rule.conditions.len());
+                if viable.is_empty() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Non-recording test of whether `entry` could bind `code`: the key,
+    /// then any `where`-clause conditions on the key, then the value.
+    fn probe_map_entry(
+        &self,
+        entry: &(&SubId, &Vec<SubId>),
+        code: &(&SubId, &Vec<SubId>),
+    ) -> Result<(GuardVerdict, GuardAlternatives), MatchFailed> {
+        let mut phase = Phase::First;
+        self.attempt_match_map_key(&mut phase, entry.0, code.0)?;
+        let guards = self.check_map_key_conditions(entry.0, code.0)?;
+        self.attempt_match_pattern_lists(
+            &mut phase,
+            entry.1.clone().into(),
+            code.1.clone().into(),
+        )?;
+        Ok(guards)
+    }
+
+    fn attempt_match_map_entry(
+        &self,
+        phase: &mut Phase<'_>,
+        entry: &(&SubId, &Vec<SubId>),
+        code: &(&SubId, &Vec<SubId>),
+    ) -> Result<(), MatchFailed> {
+        self.attempt_match_map_key(phase, entry.0, code.0)?;
+        self.attempt_match_pattern_lists(phase, entry.1.clone().into(), code.1.clone().into())
+    }
+
+    fn attempt_match_map_key(
+        &self,
+        phase: &mut Phase<'_>,
+        pattern: &SubId,
+        code: &SubId,
+    ) -> Result<(), MatchFailed> {
+        if self.is_code_leaf(code) {
+            self.attempt_match_leaf(phase, pattern, code)
+        } else {
+            self.attempt_match_node(phase, pattern, code)
+        }
+    }
+
+    /// Keep every alternative that could still accept this key. Intersecting
+    /// these sets across fields prevents mixing choices that only work under
+    /// different alternatives. The complete match still checks the guard.
+    fn check_map_key_conditions(
+        &self,
+        pattern: &SubId,
+        code: &SubId,
+    ) -> Result<(GuardVerdict, GuardAlternatives), MatchFailed> {
+        if self.rule.conditions.is_empty() {
+            return Ok((GuardVerdict::Admitted, GuardAlternatives::All));
+        }
+        let Some(placeholder) = self.get_placeholder_for_node(pattern) else {
+            return Ok((GuardVerdict::Admitted, GuardAlternatives::All));
+        };
+        let mut alternatives = GuardAlternatives::empty(self.rule.conditions.len());
+        let mut verdict = GuardVerdict::Undecided;
+        for (index, conjunction) in self.rule.conditions.iter().enumerate() {
+            let Some(conditions) = conjunction.get(placeholder.as_ref()) else {
+                alternatives.insert(index);
+                verdict = GuardVerdict::Admitted;
+                continue;
+            };
+            let mut relational = false;
+            let mut rejected = false;
+            for condition in conditions {
+                if condition.is_relational() {
+                    relational = true;
+                } else if self.check_condition(code, condition).is_err() {
+                    rejected = true;
+                    break;
+                }
+            }
+            if !rejected {
+                alternatives.insert(index);
+                if !relational {
+                    verdict = GuardVerdict::Admitted;
+                }
+            }
+        }
+        if alternatives.is_empty() {
+            fail_match!("map key rejected by the `where` clause");
+        }
+        Ok((verdict, alternatives))
     }
 
     fn attempt_match_leaf(
@@ -1665,9 +2307,7 @@ impl<'a> Matcher<'a> {
     /// A leaf node has no children.
     fn is_code_leaf(&self, c: &SubId) -> bool {
         match c {
-            SubId::AnyExprId(c) => {
-                PatternIterator::new_any_expr(&self.code_body.get_any(*c)).is_empty()
-            }
+            SubId::AnyExprId(c) => PatternIterator::is_leaf(&self.code_body.get_any(*c)),
             _ => true,
         }
     }
@@ -2063,6 +2703,14 @@ impl Iterator for PatternList {
 }
 
 impl PatternIterator {
+    pub(crate) fn is_leaf(parent: &AnyExprRef) -> bool {
+        matches!(
+            parent,
+            AnyExprRef::Expr(Expr::Missing | Expr::Literal(_))
+                | AnyExprRef::Pat(Pat::Missing | Pat::Literal(_))
+        )
+    }
+
     pub fn new_any_expr(parent: &AnyExprRef) -> PatternIterator {
         match parent {
             AnyExprRef::Expr(it) => match it {
@@ -2414,13 +3062,6 @@ impl PatternIterator {
             },
             children,
         })
-    }
-
-    pub fn is_empty(&self) -> bool {
-        match self {
-            PatternIterator::Leaf => true,
-            _ => false,
-        }
     }
 
     fn for_comprehension_expr(cb: &ComprehensionExpr) -> Vec<SubId> {
@@ -2962,11 +3603,49 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn map_assignment_budget_caps_oversized_maps() {
+        use elp_ide_db::elp_base_db::assert_eq_expected;
+
+        let expected_budget = MAP_ASSIGNMENT_BUDGET_CEILING;
+        let code_keys = MAP_ASSIGNMENT_BUDGET_CEILING + 1;
+        assert_eq_expected!(expected_budget, map_assignment_budget(1, code_keys));
+        assert_eq_expected!(expected_budget, map_assignment_budget(0, code_keys));
+    }
+
     fn dummy_range() -> FileRange {
         FileRange {
             file_id: FileId::from_raw(0u32),
             range: TextRange::new(0.into(), 1.into()),
         }
+    }
+
+    #[test]
+    fn ssr_source_elements_retain_unavailable_positions() {
+        use elp_ide_db::RootDatabase;
+        use elp_ide_db::elp_base_db::assert_eq_expected;
+
+        let db = RootDatabase::default();
+        let sema = Semantic::new(&db);
+        let binding = PlaceholderMatch::Glob {
+            range: None,
+            code_ids: vec![
+                SubId::Constant("synthetic".to_string()),
+                SubId::Constant("also_synthetic".to_string()),
+            ],
+            inner_matches: SsrMatches::default(),
+        };
+        assert_eq_expected!(
+            vec![(None, None), (None, None)],
+            binding.source_elements(&sema, None)
+        );
+        let empty = PlaceholderMatch::Glob {
+            range: Some(dummy_range()),
+            code_ids: Vec::new(),
+            inner_matches: SsrMatches::default(),
+        };
+        assert!(empty.source_elements(&sema, None).is_empty());
+        assert_eq_expected!(Some(dummy_range()), empty.file_range());
     }
 
     #[test]
@@ -2977,8 +3656,8 @@ mod tests {
         assert!(!m.is_glob());
         assert_eq!(m.code_id(), Some(&code_id));
         assert_eq!(m.code_ids(), None);
-        assert_eq!(m.file_range(), dummy_range());
-        assert_eq!(m.range(), dummy_range().range);
+        assert_eq!(m.file_range(), Some(dummy_range()));
+        assert_eq!(m.range(), Some(dummy_range().range));
         assert_eq!(m.inner_matches().matches.len(), 0);
     }
 
@@ -2991,7 +3670,7 @@ mod tests {
             SubId::Constant("b".to_string()),
         ];
         let m = PlaceholderMatch::Glob {
-            range: dummy_range(),
+            range: Some(dummy_range()),
             code_ids: code_ids.clone(),
             inner_matches: SsrMatches::default(),
         };
@@ -2999,7 +3678,7 @@ mod tests {
         assert!(m.is_glob());
         assert_eq!(m.code_id(), None);
         assert_eq!(m.code_ids(), Some(code_ids.as_slice()));
-        assert_eq!(m.file_range(), dummy_range());
+        assert_eq!(m.file_range(), Some(dummy_range()));
     }
 
     #[test]

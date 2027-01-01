@@ -285,18 +285,19 @@ object Ipc {
     Console.flush()
   }
 
-  def shouldEqwalize(module: String): Boolean = {
+  /** Returns `None` if the module should be skipped, otherwise whether it is a test module. */
+  def enteringModule(module: String): Option[Boolean] = {
     send(Request.EnteringModule(module))
     receive() match {
-      case Right(Reply.ELPEnteringModule) =>
-        true
+      case Right(Reply.ELPEnteringModule(isTest)) =>
+        Some(isTest)
       case Right(Reply.ELPExitingModule) =>
-        false
+        None
       case Right(reply) =>
-        Console.err.println(s"eqWAlizer [shouldEqwalize] received bad reply from ELP $reply")
+        Console.err.println(s"eqWAlizer [enteringModule] received bad reply from ELP $reply")
         throw Terminated
       case Left(GotNull()) =>
-        Console.err.println(s"eqWAlizer [shouldEqwalize] GotNull for module '$module'")
+        Console.err.println(s"eqWAlizer [enteringModule] GotNull for module '$module'")
         throw Terminated
     }
   }
@@ -365,7 +366,7 @@ object Ipc {
   }
 
   enum Reply {
-    case ELPEnteringModule
+    case ELPEnteringModule(isTest: Boolean)
     case ELPExitingModule
 
     /**

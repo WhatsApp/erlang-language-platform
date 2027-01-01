@@ -22,6 +22,7 @@ use elp_project_model::buck::TargetFullName;
 use elp_syntax::AstNode;
 use elp_syntax::Parse;
 use elp_syntax::SmolStr;
+use elp_syntax::SyntaxNodePtr;
 use elp_syntax::TextRange;
 use elp_syntax::TextSize;
 use elp_syntax::ast::SourceFile;
@@ -55,9 +56,11 @@ pub use elp_project_model::AppName;
 pub use elp_project_model::AppType;
 pub use elp_project_model::buck::DepKind;
 pub use elp_project_model::otp::Otp;
+pub use elp_project_model::slash_separated_path;
 pub use elp_project_model::test_fixture::CURSOR_MARKER;
 pub use elp_project_model::test_fixture::RangeOrOffset;
 pub use elp_project_model::test_fixture::extract_offset;
+pub use elp_project_model::test_fixture::fixture_display_path;
 pub use elp_project_model::test_fixture::remove_annotations;
 pub use elp_project_model::test_fixture::render_annotations;
 pub use file_map::FileMap;
@@ -131,6 +134,10 @@ pub enum FileKind {
     Escript,
     Other,
     OutsideProjectModel,
+    /// A Common Test suite data file that an app lists among its sources, such
+    /// as a module of a test helper app built from the data directory. Its
+    /// module is indexed, so calls to it resolve, but the file is not analysed.
+    Fixture,
 }
 
 /// Status indicating whether a file is generated, partially-generated, or regular.
@@ -422,7 +429,7 @@ pub trait RootQueryDb: SourceDatabase + salsa::Database {
     /// The apps of `project` that list the file, the primary owner first. A
     /// query about one file depends on this rather than on the project's whole
     /// index, so it runs again only when that file's owners change.
-    fn file_apps(&self, project: Project, file_id: FileId) -> SmallVec<[App; 1]>;
+    fn file_apps(&self, project: Project, file_id: FileId) -> SmallVec<App, 1>;
 
     /// The primary owner of the file: in the first project whose apps list
     /// it, else the app of its source root.
@@ -475,6 +482,10 @@ pub trait RootQueryDb: SourceDatabase + salsa::Database {
     /// directly. The non-interned `parse` is a transparent dispatch that wraps
     /// the `FileId` and forwards here; this is the cached path.
     fn parse_interned(&self, fid: InternedFileId) -> Parse<SourceFile>;
+
+    fn file_form_pointers(&self, file_id: FileId) -> Arc<Vec<SyntaxNodePtr>>;
+
+    fn file_form_pointers_interned(&self, fid: InternedFileId) -> Arc<Vec<SyntaxNodePtr>>;
 
     /// Returns the generation status of the file.
     /// - `Generated`: File has `generated` marker (no manual sections)
@@ -547,7 +558,7 @@ impl<DB> RootQueryDb for DB
 where
     DB: SourceDatabase + salsa::Database,
 {
-    fn file_apps(&self, project: Project, file_id: FileId) -> SmallVec<[App; 1]> {
+    fn file_apps(&self, project: Project, file_id: FileId) -> SmallVec<App, 1> {
         ownership::file_apps(self, project, file_id)
     }
 
@@ -599,6 +610,14 @@ where
 
     fn parse_interned(&self, fid: InternedFileId) -> Parse<SourceFile> {
         parse_inner(self, fid)
+    }
+
+    fn file_form_pointers(&self, file_id: FileId) -> Arc<Vec<SyntaxNodePtr>> {
+        file_form_pointers_dispatch(self, file_id)
+    }
+
+    fn file_form_pointers_interned(&self, fid: InternedFileId) -> Arc<Vec<SyntaxNodePtr>> {
+        file_form_pointers_inner(self, fid)
     }
 
     fn generated_status(&self, file_id: FileId) -> GeneratedStatus {
@@ -762,13 +781,19 @@ fn module_index_query(db: &dyn RootQueryDb, project: Project) -> Arc<ModuleIndex
     for &source_root_id in project.source_roots(db).iter() {
         let source_root = db.source_root(source_root_id).source_root(db);
         for file_id in source_root.iter() {
-            if db.file_kind(file_id).is_module()
+            let kind = db.file_kind(file_id);
+            if (kind.is_module() || kind == FileKind::Fixture)
                 && let Some(app) = db.file_app(file_id)
                 && let Some(path) = source_root.path_for_file(&file_id)
                 && app.file_source(db, path).is_some()
                 && let Some((name, Some("erl"))) = path.name_and_extension()
             {
-                builder.insert(file_id, ModuleName::new(name));
+                let name = ModuleName::new(name);
+                if kind == FileKind::Fixture {
+                    builder.insert_fixture(file_id, name);
+                } else {
+                    builder.insert(file_id, name);
+                }
             }
         }
     }
@@ -985,6 +1010,21 @@ fn parse_inner(db: &dyn RootQueryDb, fid: InternedFileId) -> Parse<SourceFile> {
     SourceFile::parse_text(text)
 }
 
+fn file_form_pointers_dispatch(db: &dyn RootQueryDb, file_id: FileId) -> Arc<Vec<SyntaxNodePtr>> {
+    db.file_form_pointers_interned(InternedFileId::new(db, file_id))
+}
+
+#[salsa::tracked(returns(clone))]
+fn file_form_pointers_inner(db: &dyn RootQueryDb, fid: InternedFileId) -> Arc<Vec<SyntaxNodePtr>> {
+    Arc::new(
+        db.parse_interned(fid)
+            .tree()
+            .forms()
+            .map(|form| SyntaxNodePtr::new(form.syntax()))
+            .collect(),
+    )
+}
+
 fn generated_status_dispatch(db: &dyn RootQueryDb, file_id: FileId) -> GeneratedStatus {
     db.generated_status_interned(InternedFileId::new(db, file_id))
 }
@@ -1169,9 +1209,11 @@ pub fn file_source(db: &dyn RootQueryDb, file_id: FileId) -> Option<FileSource> 
         .file_source(db, db.file(file_id).path(db))
 }
 
+static SUITE_DATA: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^.*_SUITE_data/.+$").expect("regex should be valid"));
+
 static IGNORED_SOURCES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     let regexes: Vec<Vec<Regex>> = vec![
-        vec![Regex::new(r"^.*_SUITE_data/.+$").expect("regex should be valid")],
         //ignore sources goes here
         // @fb-only: meta_only::ignored_sources_regexes(),
     ];
@@ -1188,19 +1230,21 @@ fn file_kind_inner(db: &dyn RootQueryDb, fid: InternedFileId) -> FileKind {
     // Context for T171541590
     let _ = stdx::panic_context::enter(format!("\nfile_kind: {file_id:?}"));
     let path = db.file(file_id).path(db);
-    let ignored_path = path
-        .as_path()
-        .map(|path| {
-            let path = path
-                .as_os_str()
-                .to_str()
-                .expect("path should be valid UTF-8");
-            IGNORED_SOURCES.iter().any(|r| r.is_match(path))
-        })
-        .unwrap_or(false);
+    let path_str = path.as_path().map(|path| {
+        path.as_os_str()
+            .to_str()
+            .expect("path should be valid UTF-8")
+    });
+    let matches = |regex: &Regex| path_str.is_some_and(|path| regex.is_match(path));
     // Context for T171541590
     let _ = stdx::panic_context::enter(format!("\nfile_kind: {file_id:?}"));
-    if ignored_path {
+    if matches(&SUITE_DATA) {
+        if ownership::is_listed_by_an_app(db, file_id) {
+            FileKind::Fixture
+        } else {
+            FileKind::OutsideProjectModel
+        }
+    } else if IGNORED_SOURCES.iter().any(matches) {
         // not part of the known project model, and on list of ignored
         // sources, do not process
         FileKind::OutsideProjectModel
@@ -1291,7 +1335,6 @@ mod tests {
     use std::sync::Arc;
 
     use vfs::FileId;
-    use vfs::VfsPath;
 
     use crate::File;
     use crate::LineEndings;
@@ -1323,7 +1366,7 @@ mod tests {
     #[test]
     fn setting_identical_contents_does_not_rerun_dependent_queries() {
         let mut db = TestDB::default();
-        let path = VfsPath::new_real_path("/a.erl".to_string());
+        let path = crate::fixture::fixture_vfs_path("/a.erl");
         let contents = Some((Arc::from("-module(a)."), LineEndings::Unix));
         let file = File::create(&db, FileId::from_raw(0), path, contents);
         assert_eq_expected!(1, executions(&db, file));

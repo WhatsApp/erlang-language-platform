@@ -14,6 +14,7 @@ use std::io::IsTerminal;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process;
+use std::sync::Arc;
 use std::sync::Once;
 
 use anyhow::Result;
@@ -47,6 +48,7 @@ mod explain_cli;
 mod glean;
 mod lint_cli;
 mod lint_compare;
+mod lint_compare_exact;
 mod lint_list_cli;
 // @fb-only: #[cfg(buck_build)]
 // @fb-only: mod meta_only;
@@ -214,9 +216,8 @@ fn handle_res(
             // wrote; here we only translate the typed error into a
             // dedicated exit code so callers (CI workflows, scripts) can
             // distinguish "regression detected" from "elp itself failed".
-            let process_exit_code = if err
-                .downcast_ref::<lint_compare::LintCompareRegression>()
-                .is_some()
+            let process_exit_code = if err.is::<lint_compare::LintCompareRegression>()
+                || err.is::<lint_compare_exact::LintCompareExactDifference>()
             {
                 1
             } else if err.chain().any(|cause| cause.is::<elp::LintConfigError>()) {
@@ -445,6 +446,7 @@ fn try_main(cli: &mut dyn Cli, args: Args, stdout_is_tty: bool) -> Result<Comman
                 CommandOutcome::Lint(lint_cli::run_lint_command(args, cli, &query_config)?);
         }
         args::Command::LintCompare(args) => lint_compare::run_lint_compare_command(args, cli)?,
+        args::Command::LintCompareExact(args) => lint_compare_exact::run(args, cli)?,
         args::Command::Search(ssr_args) | args::Command::Ssr(ssr_args) => {
             ssr_cli::run_ssr_command(ssr_args, cli, &query_config, use_color)?
         }
@@ -511,7 +513,7 @@ fn setup_logging(log_file: &Option<PathBuf>, no_buffering: bool) -> Result<Logge
     let file_logger = FileLogger::new(log_file, no_buffering, filter.as_deref());
 
     let logger = Logger::default();
-    logger.register_logger("default", Box::new(file_logger));
+    logger.register_logger("default", Arc::new(file_logger));
     logger.install();
 
     Ok(logger)
@@ -1716,7 +1718,7 @@ mod tests {
             .expect("the bundled eqwalizer_specs should be in the module index");
         let path = loaded.file_path(file_id).to_string();
         assert!(
-            path.ends_with("/eqwalizer_support/src/eqwalizer_specs.erl"),
+            Path::new(&path).ends_with("eqwalizer_support/src/eqwalizer_specs.erl"),
             "eqwalizer_specs should come from the bundled app, got {path}"
         );
         let analysis = loaded.analysis();
@@ -1770,7 +1772,7 @@ mod tests {
             .expect("eqwalizer_specs should be in the module index");
         let path = loaded.file_path(file_id).to_string();
         assert!(
-            path.ends_with("/standard/eqwalizer/src/eqwalizer_specs.erl"),
+            Path::new(&path).ends_with("standard/eqwalizer/src/eqwalizer_specs.erl"),
             "eqwalizer_specs should come from the project's own eqwalizer app, got {path}"
         );
     }
@@ -1984,6 +1986,51 @@ mod tests {
                 resource_file("linter/parse_elp_lint_custom_config_invalid_output.stdout"),
             )
             .expect("bad test");
+    }
+
+    #[test]
+    fn expanded_lint_project_reports_registered_diagnostics() {
+        let project = project_path("expanded_lint/project.json");
+        let (stdout, stderr, code) = elp(args_vec![
+            "lint",
+            "--project",
+            &project,
+            "--no-connect",
+            "--no-stream",
+            "--format",
+            "json",
+            "--arc-patch",
+            "--hir-expanded",
+            "--module",
+            "expanded_lint",
+            "--diagnostic-filter",
+            "W0039",
+            "--diagnostic-filter",
+            "W0047",
+        ]);
+        assert_eq_expected!(101, code);
+        assert_eq_expected!("Errors found\n", stderr);
+        resource_file("expanded_lint/lint.jsonl").assert_eq(&stdout.replace(BASE_URL, ""));
+    }
+
+    #[test]
+    fn expanded_lint_project_reports_partial_output_as_failure() {
+        let project = project_path("expanded_lint/project.json");
+        let (stdout, stderr, code) = elp(args_vec![
+            "lint",
+            "--project",
+            &project,
+            "--no-connect",
+            "--no-stream",
+            "--format",
+            "json",
+            "--hir-expanded",
+            "--diagnostic-filter",
+            "W0039",
+        ]);
+        assert_eq_expected!(101, code);
+        resource_file("expanded_lint/partial.jsonl").assert_eq(&stdout.replace(BASE_URL, ""));
+        resource_file("expanded_lint/partial.stderr").assert_eq(&stderr);
     }
 
     #[test]
@@ -2661,7 +2708,7 @@ mod tests {
             File not found in project, skipping: {project_path}/BUCK.ELP
             Errors found
         "#]]
-        .assert_eq(&stderr.replace(project_path, "{project_path}"));
+        .assert_eq(&replace_dir(&stderr, project_path, "{project_path}"));
     }
 
     #[test_case(false ; "rebar")]
@@ -2804,7 +2851,7 @@ mod tests {
         );
         // The trailing cause of each failure is the OS error text, which is not
         // worth pinning down, so match on the paths rather than snapshot it.
-        let stderr = stderr.replace(tmp_path.to_str().expect("tmp_path"), "{to}");
+        let stderr = replace_dir(&stderr, tmp_path.to_str().expect("tmp_path"), "{to}");
         assert!(
             stderr.starts_with("Apply fix failed: 2 of 3 fixed files could not be written:\n"),
             "stderr:\n{stderr}"
@@ -3029,6 +3076,214 @@ mod tests {
     }
 
     #[test]
+    fn search_ast_grep() {
+        simple_snapshot(
+            args_vec!["search", "--ast-grep", "--module", "app_a", "{$A, $B}"],
+            "linter",
+            resource_file("linter/ast_grep_cli.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_ast_grep_json() {
+        simple_snapshot_sorted(
+            args_vec!["search", "--ast-grep", "--format", "json", "{$A, $B}"],
+            "linter",
+            resource_file("linter/ast_grep_cli_json.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_ast_grep_with_context() {
+        simple_snapshot(
+            args_vec![
+                "--colour",
+                "never",
+                "search",
+                "--ast-grep",
+                "--module",
+                "app_a",
+                "--context",
+                "1",
+                "{$A, $B}",
+            ],
+            "linter",
+            resource_file("linter/ast_grep_context.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_ast_grep_invalid_pattern() {
+        simple_snapshot_expect_error(
+            args_vec!["search", "--ast-grep", "foo("],
+            "linter",
+            resource_file("linter/ast_grep_invalid_pattern.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_ast_grep_rule() {
+        let rule_file = project_path("linter/ast_grep_rules.yml");
+        simple_snapshot(
+            args_vec!["search", "--ast-grep-rule", &rule_file],
+            "linter",
+            resource_file("linter/ast_grep_rule.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_ast_grep_rewrite() {
+        simple_snapshot(
+            args_vec![
+                "search",
+                "--ast-grep",
+                "--module",
+                "app_a",
+                "--rewrite",
+                "[$A, $B]",
+                "{$A, $B}",
+            ],
+            "linter",
+            resource_file("linter/ast_grep_rewrite.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_ast_grep_rewrite_json() {
+        simple_snapshot(
+            args_vec![
+                "search",
+                "--ast-grep",
+                "--format",
+                "json",
+                "--module",
+                "app_a",
+                "--rewrite",
+                "[$A, $B]",
+                "{$A, $B}",
+            ],
+            "linter",
+            resource_file("linter/ast_grep_rewrite_json.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_apply_needs_ast_grep() {
+        simple_snapshot_expect_error(
+            args_vec!["search", "--apply", "{_@A, _@B}"],
+            "linter",
+            resource_file("linter/search_apply_needs_ast_grep.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_rewrite_needs_ast_grep() {
+        simple_snapshot_expect_error(
+            args_vec!["search", "--rewrite", "[_@A, _@B]", "{_@A, _@B}"],
+            "linter",
+            resource_file("linter/search_rewrite_needs_ast_grep.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_rewrite_needs_pattern() {
+        let rule_file = project_path("linter/ast_grep_rules.yml");
+        simple_snapshot_expect_error(
+            args_vec![
+                "search",
+                "--ast-grep-rule",
+                &rule_file,
+                "--rewrite",
+                "app_a:baz($B, $A)",
+            ],
+            "linter",
+            resource_file("linter/search_rewrite_needs_pattern.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_ast_grep_rule_rewrite() {
+        let rule_file = project_path("linter/ast_grep_rules.yml");
+        simple_snapshot(
+            args_vec![
+                "search",
+                "--ast-grep-rule",
+                &rule_file,
+                "--module",
+                "app_a",
+                "--rewrite",
+                "app_a:baz($B, $A)",
+                "app_a:baz($A, $B)",
+            ],
+            "linter",
+            resource_file("linter/ast_grep_rule_rewrite.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_ast_grep_rewrite_overlap() {
+        simple_snapshot(
+            args_vec![
+                "search",
+                "--ast-grep",
+                "--module",
+                "app_a_ssr",
+                "--rewrite",
+                "$A",
+                "($A)",
+            ],
+            "linter",
+            resource_file("linter/ast_grep_rewrite_overlap.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_apply_needs_rewrite() {
+        simple_snapshot_expect_error(
+            args_vec!["search", "--ast-grep", "--apply", "{$A, $B}"],
+            "linter",
+            resource_file("linter/search_apply_needs_rewrite.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
+    fn search_rewrite_undefined_variable() {
+        simple_snapshot_expect_error(
+            args_vec!["search", "--ast-grep", "--rewrite", "[$A, $C]", "{$A, $B}"],
+            "linter",
+            resource_file("linter/search_rewrite_undefined_variable.stdout"),
+            true,
+            None,
+        )
+    }
+
+    #[test]
     fn lint_ssr_as_cli_arg_malformed() {
         simple_snapshot_expect_error(
             args_vec!["ssr", "ssr: {_@A, = _@B}.",],
@@ -3104,6 +3359,42 @@ mod tests {
             true,
             None,
         )
+    }
+
+    #[test_case(false ; "rebar")]
+    #[test_case(true  ; "buck")]
+    fn search_ssr_json_capture_provenance(buck: bool) {
+        let (mut args, project) = add_project(
+            args_vec![
+                "search",
+                "--format",
+                "json",
+                "--module",
+                "app_a_ssr",
+                "_@Tuple where is_tuple(_@Tuple)",
+            ],
+            "linter",
+            None,
+            None,
+        );
+        if !buck {
+            args.push("--rebar".into());
+        }
+        let (stdout, stderr, code) = elp(args);
+        assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+        let rows: Vec<serde_json::Value> = stdout
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("search must emit JSONL"))
+            .collect();
+        let pretty = serde_json::to_string_pretty(&rows).unwrap();
+        assert_normalised_file(
+            resource_file("linter/ssr_capture_provenance.json"),
+            &format!("{pretty}\n"),
+            &project,
+            false,
+            false,
+        );
     }
 
     #[test]
@@ -3308,11 +3599,21 @@ mod tests {
     fn do_eqwalizer_onboard(buck: bool) {
         let project = "eqwalizer_onboard";
         let opted_in = [
-            "app_a/src/app_a.erl",
-            "app_a/test/app_a_SUITE.erl",
-            "app_b/src/app_b.erl",
+            ("app_a/src/app_a.erl", "\n"),
+            ("app_a/test/app_a_SUITE.erl", "\n"),
+            ("app_b/src/app_b.erl", "\r\n"),
         ];
-        let _backup = BackupFiles::save_files(project, &opted_in).unwrap();
+        let _backup = BackupFiles::save_files(project, &opted_in.map(|(file, _)| file)).unwrap();
+        let originals = opted_in.map(|(file, eol)| {
+            let path = project_path(project).join(file);
+            // A Windows checkout can have CRLF already.
+            let text = fs::read_to_string(&path)
+                .unwrap()
+                .replace("\r\n", "\n")
+                .replace('\n', eol);
+            fs::write(&path, &text).unwrap();
+            text
+        });
         simple_snapshot(
             args_vec!["eqwalizer-onboard"],
             project,
@@ -3343,9 +3644,10 @@ mod tests {
             buck,
             None,
         );
-        for file in opted_in {
+        for ((file, eol), original) in opted_in.into_iter().zip(originals) {
             let text = fs::read_to_string(project_path(project).join(file)).unwrap();
-            assert_eq_expected!(Some("-typing([eqwalizer])."), text.lines().nth(1));
+            let expected = original.replacen(eol, &format!("{eol}-typing([eqwalizer]).{eol}"), 1);
+            assert_eq_expected!(expected, text);
         }
         simple_snapshot(
             args_vec!["eqwalizer-onboard"],
@@ -3554,6 +3856,12 @@ mod tests {
     fn lint_compare_help() {
         let expected = resource_file("lint_compare_help.stdout");
         expected.assert_eq(&get_help_text(&["lint-compare", "--help"]));
+    }
+
+    #[test]
+    fn lint_compare_exact_help() {
+        let expected = resource_file("lint_compare_exact_help.stdout");
+        expected.assert_eq(&get_help_text(&["lint-compare-exact", "--help"]));
     }
 
     #[test]
@@ -4019,11 +4327,15 @@ mod tests {
         first_line_only: bool,
     ) {
         let project_path: &str = &project_path.to_string_lossy();
-        let mut normalised = actual
-            .replace(project_path, "{project_path}")
+        let mut normalised = replace_dir(actual, project_path, "{project_path}")
+            .replace(&not_found_message(), "NOT_FOUND")
             .replace(BASE_URL, "");
         if normalise_urls {
             normalised = replace_url(&normalised);
+        }
+        if cfg!(windows) {
+            // Error messages quote lines of files checked out with CRLF.
+            normalised = normalised.replace("\r\n", "\n");
         }
         if first_line_only {
             let first_line = normalised.lines().next().unwrap_or("");
@@ -4031,6 +4343,29 @@ mod tests {
         } else {
             expected.assert_eq(&normalised);
         }
+    }
+
+    /// `output` with `dir` replaced by `placeholder`, and on Windows with the
+    /// separators of the paths below `dir` written as `/`, as on Unix.
+    fn replace_dir(output: &str, dir: &str, placeholder: &str) -> String {
+        let output = output.replace(dir, placeholder);
+        if !cfg!(windows) {
+            return output;
+        }
+        // `{:?}` and JSON escape the backslashes of a Windows path.
+        let output = output.replace(&dir.replace('\\', r"\\"), placeholder);
+        let below_dir = Regex::new(&format!(r#"{}[^\s"':]*"#, regex::escape(placeholder))).unwrap();
+        below_dir
+            .replace_all(&output, |path: &regex::Captures| {
+                path[0].replace(r"\\", "/").replace('\\', "/")
+            })
+            .into_owned()
+    }
+
+    /// The operating system's message for a missing file, which differs
+    /// between platforms.
+    fn not_found_message() -> String {
+        std::io::Error::from_raw_os_error(2).to_string()
     }
 
     fn replace_url(s: &str) -> String {

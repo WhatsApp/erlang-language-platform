@@ -25,6 +25,7 @@ use hir::Body;
 use hir::CallTarget;
 use hir::Expr;
 use hir::ExprId;
+use hir::FunctionClauseBody;
 use hir::FunctionDef;
 use hir::HirIdx;
 use hir::InFile;
@@ -310,6 +311,17 @@ impl<'a, T> FunctionMatcher<'a, T> {
         sema: &Semantic,
         body: &Body,
     ) -> Option<(&'a FunctionMatch, &'a T)> {
+        self.get_match_with_types(target, arity, args, body, |arg| sema.expr_type(body, arg))
+    }
+
+    fn get_match_with_types(
+        &self,
+        target: &CallTarget<ExprId>,
+        arity: u32,
+        args: Option<&[ExprId]>,
+        body: &Body,
+        expr_type: impl Fn(&ExprId) -> Option<eqwalizer::types::Type>,
+    ) -> Option<(&'a FunctionMatch, &'a T)> {
         if let Some(match_any) = self.match_any {
             return Some(match_any);
         }
@@ -329,7 +341,11 @@ impl<'a, T> FunctionMatcher<'a, T> {
         if !self.labels_full_typed.is_empty()
             && let Some((types, match_val, t)) = self.labels_full_typed.get(&full_label)
             && let Some(args) = args
-            && self.types_match(args, types, sema, body)
+            && args.len() == types.len()
+            && args
+                .iter()
+                .zip(types.iter())
+                .all(|(arg, expected)| expr_type(arg).as_ref() == Some(expected))
         {
             return Some((match_val, t));
         }
@@ -354,19 +370,8 @@ impl<'a, T> FunctionMatcher<'a, T> {
         None
     }
 
-    fn types_match(
-        &self,
-        args: &[ExprId],
-        types: &[eqwalizer::types::Type],
-        sema: &Semantic,
-        body: &Body,
-    ) -> bool {
-        args.len() == types.len()
-            && args.iter().zip(types.iter()).all(|(expr_id, eq_type)| {
-                sema.expr_type(body, expr_id)
-                    .map(|t| &t == eq_type)
-                    .unwrap_or(false)
-            })
+    pub(crate) fn requires_types(&self) -> bool {
+        !self.labels_full_typed.is_empty()
     }
 }
 
@@ -603,6 +608,68 @@ pub enum UseRange {
     NameOnly,
 }
 
+pub(crate) struct MatchedCall<'a, T> {
+    pub item_id: AnyExprId,
+    pub macro_call_id: Option<AnyExprId>,
+    pub parents: &'a Vec<ParentId>,
+    pub target: CallTarget<ExprId>,
+    pub args: Args,
+    pub mfa: &'a FunctionMatch,
+    pub t: &'a T,
+}
+
+/// Walk a lowered clause and report matching calls and fun captures in HIR order.
+pub(crate) fn find_calls_in_clause<T>(
+    clause: &FunctionClauseBody,
+    matcher: &FunctionMatcher<'_, T>,
+    excluded: &FunctionMatcher<'_, T>,
+    expr_type: impl Fn(&ExprId) -> Option<eqwalizer::types::Type>,
+    mut on_match: impl FnMut(MatchedCall<'_, T>),
+) {
+    let body = &clause.body;
+    clause.fold(
+        Strategy {
+            macros: MacroStrategy::ExpandButIncludeMacroCall,
+            parens: ParenStrategy::InvisibleParens,
+        },
+        (),
+        &mut |(), ctx| {
+            let (target, args) = match ctx.item {
+                AnyExpr::Expr(Expr::CaptureFun { target, arity }) => match &body[arity] {
+                    Expr::Literal(Literal::Integer(arity)) => {
+                        (target, Args::Arity(arity.value as u32))
+                    }
+                    _ => return,
+                },
+                AnyExpr::Expr(Expr::Call { target, args }) => (target, Args::Args(args)),
+                _ => return,
+            };
+            let arity = args.arity();
+            let args_slice = Some(args.as_slice());
+            if !excluded.is_empty()
+                && excluded
+                    .get_match_with_types(&target, arity, args_slice, body, &expr_type)
+                    .is_some()
+            {
+                return;
+            }
+            if let Some((mfa, t)) =
+                matcher.get_match_with_types(&target, arity, args_slice, body, &expr_type)
+            {
+                on_match(MatchedCall {
+                    item_id: ctx.item_id,
+                    macro_call_id: ctx.in_macro.map(|(hir_idx, _)| hir_idx.idx),
+                    parents: ctx.parents,
+                    target,
+                    args,
+                    mfa,
+                    t,
+                });
+            }
+        },
+    );
+}
+
 pub(crate) fn find_call_in_function_with_matchers<CallCtx, MakeCtx, Res>(
     res: &mut Vec<Res>,
     sema: &Semantic,
@@ -613,77 +680,48 @@ pub(crate) fn find_call_in_function_with_matchers<CallCtx, MakeCtx, Res>(
     make: Make<MakeCtx, Res>,
 ) -> Option<()> {
     let def_fb = def.in_function_body(sema, def);
-    let has_exclusions = !excluded_matcher.is_empty();
-    def_fb.clone().fold_function(
-        Strategy {
-            macros: MacroStrategy::ExpandButIncludeMacroCall,
-            parens: ParenStrategy::InvisibleParens,
-        },
-        (),
-        &mut |acc, clause_id, ctx| {
-            let def_fc = &def_fb[clause_id];
-            if let Some((target, args)) = match ctx.item {
-                AnyExpr::Expr(Expr::CaptureFun { target, arity }) => match &def_fc.body[arity] {
-                    Expr::Literal(Literal::Integer(arity)) => {
-                        Some((target, Args::Arity(arity.value as u32)))
-                    }
-                    _ => None,
-                },
-                AnyExpr::Expr(Expr::Call { target, args }) => Some((target, Args::Args(args))),
-                _ => None,
-            } {
-                let arity = args.arity();
-                let args_slice = args.as_slice();
-                let body = def_fb.body(clause_id);
-                if (!has_exclusions
-                    || excluded_matcher
-                        .get_match(&target, arity, Some(args_slice), sema, body.as_ref())
-                        .is_none())
-                    && let Some((mfa, t)) =
-                        matcher.get_match(&target, arity, Some(args_slice), sema, body.as_ref())
-                {
-                    let in_clause = &def_fb.in_clause(clause_id);
-                    let context = CheckCallCtx {
-                        sema,
-                        mfa,
-                        parents: ctx.parents,
-                        t,
-                        target: &target,
-                        args: &args,
-                        in_clause,
-                    };
-                    if let Some(extra) = check_call(context) {
-                        // Got one.
-                        let call_expr_id = if let Some((hir_idx, _macro_def)) = ctx.in_macro {
-                            hir_idx.idx
+    for (clause_id, clause) in def_fb.clauses() {
+        find_calls_in_clause(
+            clause,
+            matcher,
+            excluded_matcher,
+            |arg| sema.expr_type(&clause.body, arg),
+            |matched| {
+                let in_clause = def_fb.in_clause(clause_id);
+                let context = CheckCallCtx {
+                    sema,
+                    mfa: matched.mfa,
+                    parents: matched.parents,
+                    t: matched.t,
+                    target: &matched.target,
+                    args: &matched.args,
+                    in_clause,
+                };
+                if let Some(extra) = check_call(context) {
+                    let call_expr_id = matched.macro_call_id.unwrap_or(matched.item_id);
+                    if let Some(range) = def_fb.range_for_any(clause_id, call_expr_id) {
+                        let range_surface_mf = if matched.macro_call_id.is_none() {
+                            matched.target.range(in_clause)
                         } else {
-                            ctx.item_id
+                            // Use the full range of the written macro call.
+                            None
                         };
-                        if let Some(range) = &def_fb.range_for_any(clause_id, call_expr_id) {
-                            let range_surface_mf = if ctx.in_macro.is_none() {
-                                target.range(in_clause)
-                            } else {
-                                // We need to rather use the full range, of the macro
-                                None
-                            };
-                            if let Some(diag) = make(MatchCtx {
-                                sema,
-                                def_fb: in_clause,
-                                target: &target,
-                                args: &args,
-                                extra: &extra,
-                                range_surface_mf,
-                                range: *range,
-                            }) {
-                                res.push(diag)
-                            }
+                        if let Some(diag) = make(MatchCtx {
+                            sema,
+                            def_fb: in_clause,
+                            target: &matched.target,
+                            args: &matched.args,
+                            extra: &extra,
+                            range_surface_mf,
+                            range,
+                        }) {
+                            res.push(diag)
                         }
                     }
                 }
-            }
-            acc
-        },
-    );
+            },
+        );
+    }
     Some(())
 }
 

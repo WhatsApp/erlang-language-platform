@@ -1,0 +1,30 @@
+stdout | Compare complete JSONL diagnostic identities rather than counts per code
+stdout |
+stdout | Usage: elp lint-compare-exact [OPTIONS] --base <BASE_JSONL> --diff <DIFF_JSONL>
+stdout |
+stdout | Options:
+stdout |       --base <BASE_JSONL>
+stdout |           JSONL artifact for the **base** side of the comparison (typically an `elp lint
+stdout |           --format=json` run at a prior project state). Diagnostics present here but missing on the
+stdout |           diff side are reported as removed
+stdout |       --diff <DIFF_JSONL>
+stdout |           JSONL artifact for the **diff** side of the comparison (typically an `elp lint
+stdout |           --format=json` run at the current project state). Diagnostics present here but missing on
+stdout |           the base side are reported as new
+stdout |       --report-path <REPORT_PATH>
+stdout |           Optional path to write the Markdown comparison report (per-(diagnostic, severity) summary
+stdout |           table) to. When omitted, the report is written to stdout
+stdout |       --expected-differences <EXPECTED_JSONL>
+stdout |           Reviewed JSONL differences: identity, side, count and disposition
+stdout |       --write-differences <ACTUAL_JSONL>
+stdout |           Create a new candidate inventory. Changed and new entries require review
+stdout |   -h, --help
+stdout |           Print help
+stdout |
+stdout | Global options:
+stdout |       --log-file <LOG_FILE>  
+stdout |       --erl <ERL>            
+stdout |       --escript <ESCRIPT>    
+stdout |       --no-log-buffering     
+stdout |       --color <WHEN>         Use color in output [default: always] [possible values: always, never,
+stdout |                              auto]

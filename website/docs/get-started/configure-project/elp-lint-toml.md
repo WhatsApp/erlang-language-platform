@@ -140,6 +140,22 @@ enabled = true
 runs_on_save_only = true
 ```
 
+## Restricting SSR quick-fixes to written source
+
+Compiled SSR linters check by default that the replacement and its captures
+come from written source in the current file. A diagnostic can still appear
+on a macro invocation without offering to rewrite its expansion. This does
+not affect read-only `elp search` or suppression actions.
+
+An SSR linter that deliberately handles macro-generated matches can opt out
+of the check in its per-linter config. This delegates edit safety to the
+linter; it does not change which matches the linter reports.
+
+```toml
+[linters.some_macro_aware_ssr_linter]
+restrict_fixes_to_written_source = false
+```
+
 ## [ad_hoc_lints]
 
 Lints defined in the config file itself, rather than compiled into ELP. Each entry

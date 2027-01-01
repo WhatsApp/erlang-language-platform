@@ -149,12 +149,6 @@ final class Occurrence(pipelineContext: PipelineContext) {
         1
     }
 
-  // Basic heuristic to check coverage of a single clause in isolation
-  def clauseCovered(clause: Clause, argTys: List[Type]): Boolean = {
-    val env = clausesEnvs(List(clause), argTys, Map()).head
-    !env.exists { case (_, ty) => Subtype.isNoneType(ty) }
-  }
-
   // These are specialized methods to upgrade environments/context
   // by occurrence typing
   def ifEnvs(i: If, env: Env): List[Env] = {

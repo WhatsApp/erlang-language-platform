@@ -483,8 +483,9 @@ fn prepare_expanded_lint(
 const EXPANDED_DEFAULT_LINTERS_WARNING: &str =
     "Warning: Expanded HIR runs only implemented native linters by default.";
 
-/// The Expanded backend has no Erlang service producers, so it lints the
-/// native codes only, with one warning naming the enabled service codes.
+/// Skip diagnostics from the Erlang service producer. `all` refers to that
+/// producer's unprefixed codes. Expanded HIR can still report counterparts
+/// such as `expanded:L1202`, which have separate diagnostic codes and filters.
 fn skip_expanded_erlang_service_diagnostics(
     config: &mut DiagnosticsConfig,
     report: &mut Report<'_>,
@@ -811,7 +812,10 @@ fn do_diagnostics_all<L: LintAnalysis>(
         }
         // e.g. Common Test suite data, which the header enumeration below
         // would otherwise pick up.
-        if analysis.file_kind(file_id).ok() == Some(FileKind::OutsideProjectModel) {
+        if matches!(
+            analysis.file_kind(file_id).ok(),
+            Some(FileKind::OutsideProjectModel | FileKind::Fixture)
+        ) {
             return false;
         }
         if matches!(analysis.file_app_type(file_id), Ok(Some(app_type)) if app_type.is_dep()) {
@@ -1234,7 +1238,7 @@ fn report_filtered_diagnostics(
             IdeDiagnosticContext {
                 analysis,
                 file_id: *file_id,
-                path: Some(relative_path),
+                path: Some(&relative_path),
                 use_cli_severity: args.uses_cli_severity(),
                 arc_patch: args.arc_patch,
             },
@@ -1813,6 +1817,7 @@ mod tests {
     use elp_ide::diagnostics::Replacement;
     use elp_ide::elp_ide_db::diagnostic_code::BASE_URL;
     use elp_ide::elp_ide_db::elp_base_db::assert_eq_expected;
+    use elp_project_model::test_fixture::fixture_abs_path;
     use expect_test::Expect;
     use expect_test::expect;
     use fxhash::FxHashMap;
@@ -2512,7 +2517,7 @@ mod tests {
                 "lint",
                 "--no-stream",
                 "--path",
-                "/app_a",
+                fixture_abs_path("/app_a").as_str(),
                 "--diagnostic-filter",
                 "P1700",
             ],
@@ -2880,6 +2885,121 @@ mod tests {
     }
 
     #[test]
+    fn expanded_lint_reports_duplicate_module_and_keeps_linting() {
+        let fixture = r#"
+            //- /app_a/src/lints.erl app:app_a
+            -module(lints).
+            -ifdef(UNSET).
+            -module(inactive).
+            -endif.
+            -module(duplicate).
+            -define(ADD, 1 + 2).
+            f() -> {?MODULE, 3 * ?ADD}.
+            "#;
+        for filter_duplicate in [false, true] {
+            let mut args = args_vec!["lint", "--no-connect", "--hir-expanded", "--no-stream"];
+            if filter_duplicate {
+                args.extend(args_vec!["--diagnostic-filter", "expanded:L1202"]);
+            }
+            let (outcome, stdout, stderr) = expanded_lint_from_fixture(args, fixture);
+            assert_eq_expected!(
+                LintOutcome::Findings { has_errors: true },
+                outcome.expect("a duplicate module attribute is a diagnostic")
+            );
+            assert!(
+                stdout.contains("[expanded:L1202] duplicate module attribute"),
+                "{stdout}"
+            );
+            assert_eq_expected!(1, stdout.matches("[expanded:L1202]").count());
+            assert_eq_expected!(!filter_duplicate, stdout.contains("[W0039]"));
+            assert!(
+                !stderr.contains("Erlang service diagnostics (L1202)"),
+                "{stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_shadow_diagnostic_is_distinct_in_json_and_filters() {
+        let fixture = r#"
+            //- /app_a/src/lints.erl app:app_a
+            -module(lints).
+            -module(duplicate).
+            "#;
+        let run = |code| {
+            expanded_lint_from_fixture(
+                args_vec![
+                    "lint",
+                    "--no-connect",
+                    "--hir-expanded",
+                    "--no-stream",
+                    "--format",
+                    "json",
+                    "--diagnostic-filter",
+                    code,
+                ],
+                fixture,
+            )
+        };
+        let (outcome, stdout, stderr) = run("expanded:L1202");
+        assert_eq_expected!(
+            LintOutcome::Findings { has_errors: true },
+            outcome.expect("the shadow diagnostic should be selectable")
+        );
+        let diagnostic: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("one JSON diagnostic");
+        assert_eq_expected!(Some("expanded:L1202 (L1202)"), diagnostic["name"].as_str());
+        assert_eq_expected!("", stderr);
+
+        let (outcome, stdout, stderr) = run("L1202");
+        assert_eq_expected!(
+            0,
+            outcome
+                .expect("skipping Erlang-service diagnostics should succeed")
+                .process_exit_code()
+        );
+        assert_eq_expected!("", stdout);
+        assert_eq_expected!(
+            "Warning: Erlang service diagnostics (L1202) are not supported by the experimental Expanded HIR backend and are skipped.\n",
+            stderr
+        );
+    }
+
+    #[test]
+    fn expanded_lint_skips_only_the_service_code_when_both_producers_are_selected() {
+        let (outcome, stdout, stderr) = expanded_lint_from_fixture(
+            args_vec![
+                "lint",
+                "--no-connect",
+                "--hir-expanded",
+                "--no-stream",
+                "--diagnostic-filter",
+                "L1202",
+                "--diagnostic-filter",
+                "expanded:L1202",
+            ],
+            r#"
+            //- /app_a/src/lints.erl app:app_a
+            -module(lints).
+            -module(duplicate).
+            "#,
+        );
+        assert_eq_expected!(
+            LintOutcome::Findings { has_errors: true },
+            outcome.expect("the Expanded HIR producer should report the duplicate")
+        );
+        assert!(
+            stdout.contains("[expanded:L1202] duplicate module attribute"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("[L1202]"), "{stdout}");
+        assert_eq_expected!(
+            "Warning: Erlang service diagnostics (L1202) are not supported by the experimental Expanded HIR backend and are skipped.\n",
+            stderr
+        );
+    }
+
+    #[test]
     fn expanded_lint_reports_form_failure_with_module_name() {
         let (outcome, _, _) = expanded_lint_from_fixture(
             args_vec![
@@ -3131,6 +3251,7 @@ f() -> ok.
             decoded.hir_expanded,
             "the selected backend should round-trip"
         );
+        #[cfg(unix)]
         assert!(
             crate::daemon::lint_daemon_incompatibility(&lint)
                 .expect("Expanded should run standalone")

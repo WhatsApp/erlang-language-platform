@@ -23,6 +23,7 @@ use elp_ide_ssr::Match;
 use elp_ide_ssr::SubId;
 use elp_ide_ssr::match_pattern_in_file_functions;
 use elp_syntax::SmolStr;
+use fxhash::FxHashSet;
 use hir::AnyExprId;
 use hir::Expr;
 use hir::Module;
@@ -38,6 +39,7 @@ use crate::FunctionMatch;
 use crate::codemod_helpers::CheckCallCtx;
 use crate::diagnostics::FunctionCallLinter;
 use crate::diagnostics::Linter;
+use crate::diagnostics::LinterContext;
 use crate::lazy_function_matches;
 
 pub(crate) struct UndefinedFunctionLinter;
@@ -81,7 +83,11 @@ impl FunctionCallLinter for UndefinedFunctionLinter {
         }
     }
 
-    fn check_match(&self, context: &CheckCallCtx<'_, ()>) -> Option<Self::Context> {
+    fn check_match_with_context(
+        &self,
+        context: &CheckCallCtx<'_, ()>,
+        ctx: &LinterContext,
+    ) -> Option<Self::Context> {
         match context.target {
             hir::CallTarget::Remote { module, name, .. } => {
                 let sema = context.in_clause.sema;
@@ -128,7 +134,7 @@ impl FunctionCallLinter for UndefinedFunctionLinter {
                         // If it's a dynamic expression (e.g., a variable or function call),
                         // we can't determine at compile time whether it's defined.
                         if let Some(atom) = module.as_atom() {
-                            if is_non_strict_mock(sema, def_fb.file_id(), &atom.as_name()) {
+                            if ctx.is_non_strict_mock(&atom.as_name()) {
                                 return None;
                             }
                             // Static module name that doesn't exist - report as undefined
@@ -150,10 +156,10 @@ pub static LINTER: UndefinedFunctionLinter = UndefinedFunctionLinter;
 
 static MOCKED_VAR: &str = "_@Mocked";
 
-/// Whether the file creates `module` with `meck:new(Module, Options)` where
+/// The modules the file creates with `meck:new(Module, Options)` where
 /// `Options` is a list, written out in the call, that contains `non_strict`,
 /// which is how meck mocks a module that does not exist.
-pub(crate) fn is_non_strict_mock(sema: &Semantic, file_id: FileId, module: &Name) -> bool {
+pub(crate) fn non_strict_mocks(sema: &Semantic, file_id: FileId) -> FxHashSet<Name> {
     let matches = match_pattern_in_file_functions(
         sema,
         Strategy {
@@ -166,7 +172,8 @@ pub(crate) fn is_non_strict_mock(sema: &Semantic, file_id: FileId, module: &Name
     matches
         .matches
         .iter()
-        .any(|m| mocked_modules(sema, m).contains(module))
+        .flat_map(|m| mocked_modules(sema, m))
+        .collect()
 }
 
 /// The module names bound to `MOCKED_VAR`: `meck:new/2`'s first argument is a

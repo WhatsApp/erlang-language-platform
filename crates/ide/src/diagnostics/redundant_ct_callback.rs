@@ -104,7 +104,11 @@ impl GenericLinter for RedundantCtCallbackLinter {
     fn matches(&self, ctx: &LinterContext) -> Option<Vec<GenericLinterMatchContext<NameArity>>> {
         let sema = ctx.sema;
         let file_id = ctx.file_id;
-        let def_map = sema.def_map_local(file_id);
+        // Include-aware, because a pair callback in an included header still
+        // pairs with the suite's own. Once https://github.com/erlang/otp/pull/12191
+        // lands, pair callbacks are independent: go back to `def_map_local`
+        // and drop the same-file check below.
+        let def_map = sema.def_map(file_id);
         // Only computed when some callback set is trivial, which most
         // suites have none of.
         let other_callbacks = LazyCell::new(|| other_behaviour_callbacks(sema, file_id));
@@ -120,9 +124,9 @@ impl GenericLinter for RedundantCtCallbackLinter {
                 // The syntactic check of every callback comes first: the
                 // usage searches are only needed for trivial sets.
                 let redundant = !defined.is_empty()
-                    && defined
-                        .iter()
-                        .all(|(fun_def, kind)| is_default(sema, fun_def, *kind))
+                    && defined.iter().all(|(fun_def, kind)| {
+                        fun_def.file.file_id == file_id && is_default(sema, fun_def, *kind)
+                    })
                     && defined.iter().all(|(fun_def, _)| {
                         !other_callbacks.contains(&fun_def.name)
                             && !has_usages(sema, file_id, fun_def, &remote_scope)
@@ -343,6 +347,31 @@ all() -> [a].
 
 init_per_suite(Config) -> [{key, value} | Config].
 end_per_suite(_Config) -> ok.
+
+a(_Config) -> ok.
+            "#,
+        );
+    }
+
+    #[test]
+    fn partner_from_included_header_is_not_reported() {
+        check_diagnostics(
+            r#"
+//- /include/ct_common.hrl include_path:/include
+init_per_suite(Config) -> [{key, value} | Config].
+end_per_group(_Group, _Config) -> ok.
+//- /test/main_SUITE.erl
+-module(main_SUITE).
+-include("ct_common.hrl").
+-export([all/0, groups/0, a/1]).
+-export([init_per_suite/1, end_per_suite/1]).
+-export([init_per_group/2, end_per_group/2]).
+
+all() -> [{group, g}].
+groups() -> [{g, [a]}].
+
+end_per_suite(_Config) -> ok.
+init_per_group(_Group, Config) -> Config.
 
 a(_Config) -> ok.
             "#,

@@ -10,7 +10,13 @@
 
 use elp_base_db::SourceDatabase;
 use elp_base_db::assert_eq_expected;
+use elp_base_db::eetf::Atom;
+use elp_base_db::eetf::FixInteger;
+use elp_base_db::eetf::Tuple;
 use elp_base_db::fixture::WithFixture;
+use elp_erlang_service::Format;
+use elp_erlang_service::ParseRequest;
+use elp_syntax::unescape;
 use salsa::Setter;
 
 use super::*;
@@ -37,6 +43,113 @@ fn significant<'form>(form: &'form ExpandedForm<'_>) -> Vec<&'form str> {
         .filter(|token| !token.kind().is_trivia())
         .map(ExpandedTokenId::text)
         .collect()
+}
+
+#[test]
+fn parsed_expansion_contains_no_macro_nodes() {
+    let (db, _, form) = setup(
+        r#"-module(main).
+-define(CALL(), erlang:garbage_collect()).
+-define(SPELL(X), ??X).
+f() -> {?CALL(), ?FUNCTION_NAME, ?FUNCTION_ARITY, ?SPELL(?NOT_EXPANDED), "?", '?', $?}."#,
+    );
+    let parsed = form.parsed_expanded_form(&db).unwrap();
+    let syntax = parsed.syntax();
+    assert!(!syntax.descendants().any(|node| {
+        ast::MacroCallExpr::can_cast(node.kind()) || ast::MacroString::can_cast(node.kind())
+    }));
+    let text = syntax.text().to_string();
+    assert!(text.contains(r#""? NOT_EXPANDED""#), "{text}");
+}
+
+#[test]
+fn lowers_all_clauses_from_one_expanded_form_with_projected_ranges() {
+    let (db, file, form) = setup(
+        r#"-module(main).
+-define(CLAUSES, f(first) -> garbage_collect(); f(second) -> erlang:garbage_collect()).
+?CLAUSES."#,
+    );
+    let parsed = form.parsed_expanded_form(&db).unwrap();
+    let clauses: Vec<_> = parsed.function_clauses().unwrap().collect();
+    assert_eq_expected!(2, clauses.len());
+    let written = db.file(file).text(&db);
+    for (ordinal, clause) in clauses.iter().enumerate() {
+        let function = clause.body();
+        assert_eq_expected!(
+            hir::BodyOrigin::ExpandedClause {
+                form,
+                ordinal: hir::ExpandedClauseOrdinal::new(ordinal),
+            },
+            function.body.origin
+        );
+        let call = function.clause.exprs[0];
+        let hir::Expr::Call { target, .. } = &function.body[call] else {
+            panic!("expected a lowered HIR call");
+        };
+        assert_eq_expected!(
+            Some(SmolStr::new("erlang:garbage_collect/0")),
+            target.label(0, &function.body)
+        );
+        let display = clause
+            .project_expr(call, None, SourceRangePurpose::Display)
+            .unwrap()
+            .unwrap();
+        assert_eq_expected!(file, display.file_id);
+        assert_eq_expected!("?CLAUSES", &written[display.range]);
+        assert_eq_expected!(
+            None,
+            clause
+                .project_expr(call, None, SourceRangePurpose::Substitutable)
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn lowers_a_written_call_with_a_substitutable_projected_range() {
+    let (db, file, form) = setup("-module(main).\nf() -> erlang:garbage_collect().");
+    let parsed = form.parsed_expanded_form(&db).unwrap();
+    let clause = parsed.function_clauses().unwrap().next().unwrap();
+    let call = clause.body().clause.exprs[0];
+    let range = clause
+        .project_expr(call, None, SourceRangePurpose::Substitutable)
+        .unwrap()
+        .unwrap();
+    assert_eq_expected!(file, range.file_id);
+    assert_eq_expected!(
+        "erlang:garbage_collect()",
+        &db.file(file).text(&db)[range.range]
+    );
+}
+
+#[test]
+fn lowers_a_clause_after_a_cyclic_include() {
+    let (db, fixture) = Database::with_fixture(
+        r#"
+        //- /app/src/main.erl
+        -module(main).
+        -include("a.hrl").
+        f() -> ?CALL().
+        //- /app/src/a.hrl
+        -include("b.hrl").
+        -define(CALL(), imported()).
+        //- /app/src/b.hrl
+        -include("a.hrl").
+        -import(other, [imported/0]).
+        "#,
+    );
+    let parsed = last_form(&db, fixture.file_id())
+        .parsed_expanded_form(&db)
+        .unwrap();
+    let clause = parsed.function_clauses().unwrap().next().unwrap();
+    let function = clause.body();
+    let hir::Expr::Call { target, .. } = &function.body[function.clause.exprs[0]] else {
+        panic!("expected a lowered HIR call");
+    };
+    assert_eq_expected!(
+        Some(SmolStr::new("other:imported/0")),
+        target.label(0, &function.body)
+    );
 }
 
 #[test]
@@ -79,6 +192,29 @@ f() -> ?ID(?ID(ok))."#,
     let expanded = form.expanded_form(&db).unwrap();
     assert_eq_expected!(vec!["f", "(", ")", "->", "ok", "."], significant(&expanded));
     assert_eq_expected!(2, expanded.expansions().count());
+}
+
+#[test]
+fn copied_arguments_that_recreate_the_invocation_are_circular() {
+    let (db, _, form) = setup(
+        r#"-define(V(X), X(X) + 1).
+f() -> ?V(?V)."#,
+    );
+    assert!(matches!(
+        form.expanded_form(&db),
+        Err(ExpansionError::CircularExpansion { .. })
+    ));
+}
+
+#[test]
+fn repeated_invocations_can_take_new_arguments_from_the_suffix() {
+    let (db, _, form) = setup(
+        r#"-define(ID(X), X).
+f() -> ?ID(?ID)(?ID)(ok)."#,
+    );
+    let expanded = form.expanded_form(&db).unwrap();
+    assert_eq_expected!(vec!["f", "(", ")", "->", "ok", "."], significant(&expanded));
+    assert_eq_expected!(3, expanded.expansions().count());
 }
 
 #[test]
@@ -159,15 +295,101 @@ f() -> ?F()."#,
 }
 
 #[test]
-fn total_expansion_limit_returns_no_partial_success() {
-    let calls = std::iter::repeat_n("?A", 129).collect::<Vec<_>>().join(",");
+fn expansion_work_budget_returns_no_partial_success() {
+    let definitions: String = (0..20)
+        .map(|n| format!("-define(M{n}, {{?M{next},?M{next}}}).\n", next = n + 1))
+        .collect();
+    let (db, _, form) = setup(&format!("{definitions}-define(M20, ok).\nf() -> ?M0."));
+    assert!(matches!(
+        form.expanded_form(&db),
+        Err(ExpansionError::ExpansionLimit)
+    ));
+}
+
+#[test]
+fn expands_many_mixed_shallow_macro_calls_in_one_form() {
+    let rows = 4096;
+    let calls = std::iter::repeat_n("?LINE,?VALUE,?APPLY()(item),?FUNCTION_NAME", rows)
+        .collect::<Vec<_>>()
+        .join(",");
     let (db, _, form) = setup(&format!(
-        r#"-define(A, ok).
-f() -> {calls}."#
+        "-define(VALUE, ok).\n-define(APPLY(), ?ID).\n-define(ID(X), X).\nf() -> [{calls}]."
+    ));
+    let expanded = form.expanded_form(&db).unwrap();
+    let values: Vec<_> = expanded
+        .tokens()
+        .filter(|token| matches!(token.kind(), SyntaxKind::ATOM | SyntaxKind::INTEGER))
+        .skip(1)
+        .map(ExpandedTokenId::text)
+        .collect();
+    let expected_values: Vec<_> = std::iter::repeat_n(["0", "ok", "item", "f"], rows)
+        .flatten()
+        .collect();
+    assert_eq_expected!(expected_values, values);
+    assert_eq_expected!(rows * 5, expanded.expansions().count());
+}
+
+#[test]
+fn expansion_byte_budget_counts_large_copies() {
+    let literal = "a".repeat(128 * 1024);
+    let calls = std::iter::repeat_n("?A", 129).collect::<Vec<_>>().join(",");
+    let (db, _, form) = setup(&format!("-define(A, \"{literal}\").\nf() -> [{calls}]."));
+    assert!(matches!(
+        form.expanded_form(&db),
+        Err(ExpansionError::ExpansionLimit)
+    ));
+}
+
+#[test]
+fn expansion_work_budget_covers_argument_copies() {
+    let literal = "a".repeat(128 * 1024);
+    let copies = std::iter::repeat_n("X", 129).collect::<Vec<_>>().join(",");
+    let (db, _, form) = setup(&format!(
+        "-define(A(X), [{copies}]).\nf() -> ?A(\"{literal}\")."
     ));
     assert!(matches!(
         form.expanded_form(&db),
         Err(ExpansionError::ExpansionLimit)
+    ));
+}
+
+#[test]
+fn expansion_work_budget_covers_growing_argument_memberships() {
+    let (db, _, form) = setup(
+        r#"-define(A(X, Y), Y(Y, X)).
+-define(B(X, Y), Y(Y, X)).
+f() -> ?A(?A, ?B)."#,
+    );
+    assert!(matches!(
+        form.expanded_form(&db),
+        Err(ExpansionError::ExpansionLimit)
+    ));
+}
+
+#[test]
+fn expansion_work_budget_covers_stringification() {
+    let literal = "a".repeat(128 * 1024);
+    let copies = std::iter::repeat_n("??X", 129)
+        .collect::<Vec<_>>()
+        .join(",");
+    let (db, _, form) = setup(&format!(
+        "-define(S(X), [{copies}]).\nf() -> ?S(\"{literal}\")."
+    ));
+    assert!(matches!(
+        form.expanded_form(&db),
+        Err(ExpansionError::ExpansionLimit)
+    ));
+}
+
+#[test]
+fn expansion_nesting_limit_is_independent_of_work_budget() {
+    let definitions: String = (0..128)
+        .map(|n| format!("-define(M{n}, ?M{}).\n", n + 1))
+        .collect();
+    let (db, _, form) = setup(&format!("{definitions}-define(M128, ok).\nf() -> ?M0."));
+    assert!(matches!(
+        form.expanded_form(&db),
+        Err(ExpansionError::ExpansionDepthLimit)
     ));
 }
 
@@ -403,21 +625,18 @@ f() -> ?FLAG."#,
             .token_range(flag, SourceRangePurpose::Substitutable)
             .unwrap()
     );
-    app.set_macros(&mut db)
-        .to(Arc::from([Term::Tuple(elp_base_db::eetf::Tuple {
-            elements: vec![
-                Term::Atom(elp_base_db::eetf::Atom {
-                    name: "FLAG".to_owned(),
-                }),
-                Term::Atom(elp_base_db::eetf::Atom {
-                    name: "configured_value".to_owned(),
-                }),
-            ],
-        })]));
-    assert!(matches!(
-        form.expanded_form(&db),
-        Err(ExpansionError::UnsupportedConfiguredValue)
-    ));
+    app.set_macros(&mut db).to(Arc::from([Tuple::from(vec![
+        Atom::from("FLAG").into(),
+        Atom::from("configured_value").into(),
+    ])
+    .into()]));
+    let current = form
+        .expanded_form(&db)
+        .expect("implemented configured value must expand");
+    assert_eq_expected!(
+        vec!["f", "(", ")", "->", "configured_value", "."],
+        significant(&current)
+    );
 }
 
 #[test]
@@ -774,9 +993,25 @@ f() -> ?S(changed)."#,
 #[test]
 fn unimplemented_contextual_capabilities_remain_explicit() {
     let (db, _, form) = setup("f() -> ?LINE.");
+    let expanded = form.expanded_form(&db).unwrap();
+    let line = expanded
+        .tokens()
+        .find(|token| token.kind() == SyntaxKind::INTEGER)
+        .unwrap();
+    assert_eq_expected!("0", line.text());
+    assert!(matches!(
+        line.origin(),
+        ExpandedTokenOrigin::BuiltIn {
+            kind: BuiltInMacroKind::Fixed(BuiltInMacro::LINE),
+            ..
+        }
+    ));
+    let source = "f() -> ?MODULE.";
+    let (db, file, form) = setup(source);
     assert!(matches!(
         form.expanded_form(&db),
-        Err(ExpansionError::UnsupportedBuiltin { .. })
+        Err(ExpansionError::UndefinedMacro { name, location })
+            if name == *known::MODULE && location.file_id == file && &source[location.range] == "?MODULE"
     ));
     let (db, _, form) = setup(
         r#"-define(S(X), ??X).
@@ -819,3 +1054,448 @@ g() -> ok."#,
         ))
     ));
 }
+
+#[test]
+fn expanded_line_matches_service_for_direct_nested_and_forwarded_calls() {
+    for (source, expected) in [
+        ("f() -> ?LINE.", vec!["0"]),
+        (
+            r#"f() -> ?
+LINE."#,
+            vec!["0"],
+        ),
+        (
+            r#"-define(AT, ?LINE).
+-define(ID(X), X).
+-define(FWD(X), ?ID(X)).
+f() ->
+    {?AT,
+     ?FWD(
+         ?LINE),
+     ?LINE}."#,
+            vec!["0", "0", "0"],
+        ),
+        (
+            r#"-define(AT, ?LINE).
+-define(ID(X), {X,X}).
+f() -> ?ID(
+    ?AT)."#,
+            vec!["0", "0"],
+        ),
+    ] {
+        let (db, _, form) = setup(source);
+        let expanded = form.expanded_form(&db).expect("valid LINE must expand");
+        assert_eq_expected!(
+            expected,
+            expanded
+                .tokens()
+                .filter(|token| token.kind() == SyntaxKind::INTEGER)
+                .map(ExpandedTokenId::text)
+                .collect::<Vec<_>>()
+        );
+        assert!(expanded.parse().is_ok());
+    }
+}
+
+#[test]
+fn expanded_line_has_display_provenance_but_no_physical_edit_projection() {
+    let (db, file, form) = setup(
+        r#"-define(AT, ?LINE).
+f() -> ?AT."#,
+    );
+    let expanded = form.expanded_form(&db).unwrap();
+    let line = expanded
+        .tokens()
+        .find(|token| token.kind() == SyntaxKind::INTEGER)
+        .unwrap();
+    let projection = expanded.projection();
+    assert_eq_expected!(None, projection.physical_token_source(line).unwrap());
+    for purpose in [SourceRangePurpose::Exact, SourceRangePurpose::Substitutable] {
+        assert_eq_expected!(None, projection.token_range(line, purpose).unwrap());
+    }
+    let display = projection
+        .token_range(line, SourceRangePurpose::Display)
+        .unwrap()
+        .unwrap();
+    assert_eq_expected!(file, display.file_id);
+    assert_eq_expected!("?AT", &db.file(file).text(&db)[display.range]);
+    let parsed = expanded.parse().unwrap();
+    let integer = parsed
+        .syntax()
+        .descendants()
+        .find_map(ast::Integer::cast)
+        .unwrap();
+    let parsed_projection = parsed.projection();
+    for purpose in [SourceRangePurpose::Exact, SourceRangePurpose::Substitutable] {
+        assert_eq_expected!(
+            None,
+            parsed_projection
+                .range(integer.syntax().text_range(), purpose)
+                .unwrap()
+        );
+    }
+}
+
+fn configured(value: &str) -> (Database, InFile<FormId<ast::Form>>) {
+    let fixture = format!(
+        r#"//- /app/src/main.erl macros:[{{VALUE,{value}}}]
+-define(ID(X), X).
+f() -> ?ID(?VALUE)."#,
+    );
+    let (db, file) = Database::with_single_file(&fixture);
+    let form = last_form(&db, file);
+    (db, form)
+}
+
+#[test]
+fn configured_atoms_and_integers_preserve_generated_provenance() {
+    let values = [
+        ("'and'", "'and'"),
+        ("-17", "-17"),
+        ("18446744073709551615", "18446744073709551615"),
+    ];
+    for (value, expected_value) in values {
+        let (db, form) = configured(value);
+        let expanded = form
+            .expanded_form(&db)
+            .expect("configured literal must expand");
+        assert_eq_expected!(
+            vec!["f", "(", ")", "->", expected_value, "."],
+            significant(&expanded)
+        );
+        assert!(expanded.parse().is_ok(), "generated literals must parse");
+        let projection = expanded.projection();
+        for token in expanded
+            .tokens()
+            .filter(|token| token.token.source.is_none() && !token.kind().is_trivia())
+        {
+            assert!(matches!(
+                token.origin(),
+                ExpandedTokenOrigin::ConfiguredValue { .. }
+            ));
+            assert!(projection.physical_token_source(token).unwrap().is_none());
+            assert!(
+                projection
+                    .token_range(token, SourceRangePurpose::Exact)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                projection
+                    .token_range(token, SourceRangePurpose::Substitutable)
+                    .unwrap()
+                    .is_none()
+            );
+            let display = projection
+                .token_range(token, SourceRangePurpose::Display)
+                .unwrap()
+                .unwrap();
+            assert_eq_expected!(
+                "?ID(?VALUE)",
+                &db.file(display.file_id).text(&db)[display.range]
+            );
+        }
+    }
+}
+
+#[test]
+fn unsupported_configured_values_stop_expansion() {
+    for value in [
+        "4.0",
+        r#""text""#,
+        "[]",
+        "[65, 66]",
+        "[1, ok | tail]",
+        "{ok, 4}",
+        "#{a => 1}",
+        "170141183460469231731687303715884105728",
+    ] {
+        let (db, form) = configured(value);
+        assert!(
+            matches!(
+                form.expanded_form(&db),
+                Err(ExpansionError::UnsupportedConfiguredValue)
+            ),
+            "expected the configured value to be unsupported: {value}"
+        );
+    }
+}
+
+#[test]
+fn source_name_tracks_physical_basename_and_before_form_file_transitions() {
+    let source = r#"-module(main).
+first() -> ?FILE.
+-file("generated/alpha.hrl",17).
+second() -> ?FILE.
+-file("next/omega.hrl",29).
+third() -> ?'FILE'."#;
+    let (db, file, _) = setup(source);
+    let forms = db.file_form_list_with_source(file).1;
+    for (index, expected) in [(1, "main.erl"), (3, "alpha.hrl"), (5, "omega.hrl")] {
+        let expanded = InFile::new(file, forms.forms().nth(index).unwrap())
+            .expanded_form(&db)
+            .expect("FILE must use the active source name");
+        let token = expanded
+            .tokens()
+            .find(|token| token.kind() == SyntaxKind::STRING)
+            .unwrap();
+        let value = unescape::unescape_string(token.text()).unwrap();
+        assert_eq_expected!(expected, value.as_ref());
+    }
+}
+
+#[test]
+fn source_name_uses_call_context_through_nested_and_forwarded_expansion() {
+    let source = r#"-module(main).
+-define(NAME,?FILE).
+-define(ID(X),X).
+-define(FWD(X),?ID(X)).
+-file("generated/東京.hrl",9).
+f() -> {?NAME,?FWD(?FILE)}."#;
+    let (db, _, form) = setup(source);
+    let expanded = form.expanded_form(&db).unwrap();
+    let values = expanded
+        .tokens()
+        .filter(|token| token.kind() == SyntaxKind::STRING)
+        .map(|token| {
+            unescape::unescape_string(token.text())
+                .unwrap()
+                .into_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq_expected!(vec!["東京.hrl".to_owned(), "東京.hrl".to_owned()], values);
+    let projection = expanded.projection();
+    let parsed = expanded.parse().unwrap();
+    let parsed_projection = parsed.projection();
+    for token in expanded
+        .tokens()
+        .filter(|token| token.kind() == SyntaxKind::STRING)
+    {
+        assert!(projection.physical_token_source(token).unwrap().is_none());
+        for purpose in [SourceRangePurpose::Exact, SourceRangePurpose::Substitutable] {
+            assert!(projection.token_range(token, purpose).unwrap().is_none());
+        }
+    }
+    for string in parsed.syntax().descendants().filter_map(ast::String::cast) {
+        for purpose in [SourceRangePurpose::Exact, SourceRangePurpose::Substitutable] {
+            assert!(
+                parsed_projection
+                    .range(string.syntax().text_range(), purpose)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn source_name_preserves_native_undef_redefinition_and_refreshes_source_names() {
+    let (db, _, form) = setup(
+        r#"-module(main).
+-undef(FILE).
+-define(FILE, changed).
+f() -> ?'FILE'."#,
+    );
+    assert_eq_expected!(
+        "f ( ) -> changed .",
+        significant(&form.expanded_form(&db).unwrap()).join(" ")
+    );
+    for source in [
+        r#"-module(main).
+-undef(FILE).
+f() -> ?FILE."#,
+        r#"-module(main).
+-define(FILE, changed).
+f() -> ?FILE."#,
+    ] {
+        let (db, _, form) = setup(source);
+        assert!(form.expanded_form(&db).is_err());
+    }
+    let (mut db, file, form) = setup(
+        r#"-module(main).
+-file("alpha.hrl",9).
+f() -> ?FILE."#,
+    );
+    assert!(
+        form.expanded_form(&db)
+            .unwrap()
+            .text()
+            .contains("alpha.hrl")
+    );
+    db.file(file).set_text(&mut db).to(Arc::from(
+        r#"-module(main).
+-file("beta.hrl",9).
+f() -> ?FILE."#,
+    ));
+    let form = InFile::new(
+        file,
+        db.file_form_list_with_source(file)
+            .1
+            .forms()
+            .last()
+            .unwrap(),
+    );
+    assert!(form.expanded_form(&db).unwrap().text().contains("beta.hrl"));
+}
+
+#[test]
+fn file_directive_errors_preserve_later_forms_and_bindings() {
+    let (db, file, _) = setup(
+        r#"-module(main).
+-define(OTHER, usable).
+-undef(FILE).
+-file("skipped.erl",1).
+undefined() -> ?FILE.
+-ifdef(FILE).
+inactive() -> ?FILE.
+-endif.
+-if(defined(FILE)).
+also_inactive() -> ?FILE.
+-endif.
+independent() -> ?OTHER.
+-define(FILE, again).
+redefined() -> ?FILE.
+-file("generated/next.erl",1).
+-define(FILE(X,Y), X).
+still_predefined() -> ?FILE."#,
+    );
+    let (_, map) = db.file_form_list_with_source(file);
+    let source = db.file(file).text(&db);
+    let errors = macro_directive_errors(&db, file).unwrap();
+    assert_eq_expected!(
+        vec![
+            (
+                r#"-file("skipped.erl",1)."#,
+                DirectiveError::MissingFileBinding
+            ),
+            (
+                "-define(FILE(X,Y), X).",
+                DirectiveError::RedefinedPredefined(*known::FILE)
+            ),
+        ],
+        errors
+            .into_iter()
+            .map(|(range, error)| (&source[range], error))
+            .collect::<Vec<_>>()
+    );
+    let expand = |index| InFile::new(file, map.forms().nth(index).unwrap()).expanded_form(&db);
+    assert!(matches!(
+        expand(4),
+        Err(ExpansionError::UndefinedMacro { name, location })
+            if name == *known::FILE && location.file_id == file && &source[location.range] == "?FILE"
+    ));
+    for index in [6, 9] {
+        assert!(matches!(
+            expand(index),
+            Err(ExpansionError::Context(MacroContextError::InactiveForm))
+        ));
+    }
+    for (index, expected) in [
+        (11, "independent ( ) -> usable ."),
+        (13, "redefined ( ) -> again ."),
+        (16, r#"still_predefined ( ) -> "next.erl" ."#),
+    ] {
+        assert_eq_expected!(expected, significant(&expand(index).unwrap()).join(" "));
+    }
+}
+
+#[test]
+fn malformed_file_directive_keeps_the_previous_binding() {
+    let (db, fixture) = Database::with_fixture(
+        r#"//- expect_parse_errors
+//- /app/src/main.erl
+-module(main).
+-file("active.erl",1).
+-file("broken.erl",nope).
+-export([f/0]).
+f() -> ?FILE.
+"#,
+    );
+    let file = fixture.files[0];
+    assert!(!db.parse(file).errors().is_empty());
+    let form = last_form(&db, file).expanded_form(&db).unwrap();
+    assert_eq_expected!(r#"f ( ) -> "active.erl" ."#, significant(&form).join(" "));
+}
+
+#[test]
+fn source_name_agrees_with_native_deterministic_file_context_on_same_connection() {
+    fn strings(term: &Term, values: &mut Vec<String>) {
+        match term {
+            Term::Tuple(tuple) => match tuple.elements.as_slice() {
+                [Term::Atom(tag), _, Term::List(list)] if tag.name == "string" => values.push(
+                    list.elements
+                        .iter()
+                        .map(|element| match element {
+                            Term::FixInteger(FixInteger { value }) => {
+                                char::from_u32(*value as u32).unwrap()
+                            }
+                            _ => panic!("native string character"),
+                        })
+                        .collect(),
+                ),
+                [Term::Atom(tag), _, Term::ByteList(list)] if tag.name == "string" => {
+                    values.push(list.bytes.iter().map(|byte| char::from(*byte)).collect())
+                }
+                elements => elements.iter().for_each(|element| strings(element, values)),
+            },
+            Term::List(list) => list
+                .elements
+                .iter()
+                .for_each(|element| strings(element, values)),
+            _ => {}
+        }
+    }
+    for source in [
+        r#"-module(main).
+f() -> {?FILE,?'FILE'}."#,
+        r#"-module(main).
+-define(NAME,?FILE).
+-file("generated/東京.hrl",9).
+f() -> {?NAME,?FILE}."#,
+    ] {
+        let (db, file, form) = setup(source);
+        let expanded = form.expanded_form(&db).unwrap();
+        let connection = elp_erlang_service::Connection::start().expect("start EPP oracle");
+        let native = connection.request_parse(
+            ParseRequest {
+                options: vec![],
+                file_id: file,
+                path: "main.erl".into(),
+                format: Format::OffsetEtf,
+                file_text: source.into(),
+            },
+            || (),
+            &|_, _, _| None,
+        );
+        assert!(
+            native.errors.is_empty(),
+            "native FILE context must complete: {:?}",
+            native.errors
+        );
+        let mut native_values = Vec::new();
+        strings(
+            &Term::decode(native.ast.as_slice()).unwrap(),
+            &mut native_values,
+        );
+        let expanded_values = expanded
+            .tokens()
+            .filter(|token| token.kind() == SyntaxKind::STRING)
+            .map(|token| {
+                unescape::unescape_string(token.text())
+                    .unwrap()
+                    .into_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            native_values, expanded_values,
+            "the same selected compiler agrees on active deterministic source names"
+        );
+    }
+}
+
+mod configured_dictionary;
+mod epp_tokens;
+mod function_context;
+mod header_context;
+mod module_context;
+mod predefinitions;

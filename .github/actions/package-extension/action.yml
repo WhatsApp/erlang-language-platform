@@ -1,0 +1,125 @@
+name: 'Package the VS Code extension'
+description: 'Bundle ELP, eqWAlizer, EDB and erlfmt into editors/code/erlang-language-platform.vsix'
+inputs:
+  os:
+    description: 'linux, macos or windows'
+    required: true
+  target:
+    description: 'Rust target triple ELP was built for'
+    required: true
+  vscode-target:
+    description: 'VS Code platform of the extension package'
+    required: true
+  otp-version:
+    description: 'Erlang/OTP version ELP was built against'
+    required: true
+  edb-version:
+    description: 'EDB release to bundle'
+    default: '1.0.0'
+  erlfmt-version:
+    description: 'erlfmt release to bundle'
+    default: '1.8.0'
+
+runs:
+  using: composite
+  steps:
+  - name: Setup Node
+    uses: actions/setup-node@v6
+    with:
+      node-version: 24
+  - name: Install VSCE
+    run: npm install -g vsce
+    shell: bash
+  - name: Prepare VS Code Extension to host binaries (No Windows)
+    if: inputs.os != 'windows'
+    run: mkdir -p editors/code/bin
+    shell: bash
+  - name: Prepare VS Code Extension to host binaries (Windows Only)
+    if: inputs.os == 'windows'
+    run: if not exist "editors\code\bin" mkdir "editors\code\bin"
+    shell: cmd
+  - name: Fetch EDB ${{ inputs.edb-version }}
+    env:
+      EDB_VERSION: ${{ inputs.edb-version }}
+    shell: bash
+    run: |
+      set -euo pipefail
+      curl --location --silent --show-error --fail --retry 5 \
+        "https://github.com/WhatsApp/edb/releases/download/${EDB_VERSION}/edb-${EDB_VERSION}.tar.gz" \
+        -o edb.tar.gz
+      mkdir -p edb
+      tar -xzf edb.tar.gz -C edb --strip-components=1
+  # The launcher requires OTP 28+ and bash.
+  - name: Verify EDB
+    if: inputs.os != 'windows' && inputs.otp-version != '27.3'
+    shell: bash
+    run: |
+      set -euo pipefail
+      # Without a subcommand, edb prints its usage and exits 1.
+      usage=$(./edb/edb || true)
+      grep -q 'Usage:' <<<"$usage"
+  - name: Package EDB into VS Code Extension
+    shell: bash
+    run: cp -R edb/. editors/code/bin/
+  - name: Build erlfmt ${{ inputs.erlfmt-version }}
+    env:
+      ERLFMT_VERSION: ${{ inputs.erlfmt-version }}
+    shell: bash
+    run: |
+      set -euo pipefail
+      curl --location --silent --show-error --fail --retry 5 \
+        "https://repo.hex.pm/tarballs/erlfmt-${ERLFMT_VERSION}.tar" \
+        -o erlfmt.tar
+      mkdir -p erlfmt
+      tar -xOf erlfmt.tar contents.tar.gz | tar -xz -C erlfmt
+      cd erlfmt
+      if [ "$RUNNER_OS" = "Windows" ]; then rebar3.cmd as release escriptize; else rebar3 as release escriptize; fi
+      escript _build/release/bin/erlfmt --version | grep -q "erlfmt version ${ERLFMT_VERSION}"
+  - name: Package erlfmt into VS Code Extension
+    shell: bash
+    run: cp erlfmt/_build/release/bin/erlfmt editors/code/bin/
+  - name: Package eqWAlizer binary into VS Code Extension (No Windows)
+    if: inputs.os != 'windows'
+    run: cp eqwalizer/eqwalizer/eqwalizer editors/code/bin
+    shell: bash
+  - name: Package eqWAlizer binary into VS Code Extension (Windows Only)
+    if: inputs.os == 'windows'
+    run: cp eqwalizer\eqwalizer\eqwalizer.exe editors\code\bin
+    shell: pwsh
+  - name: Package ELP binary into VS Code Extension (No Windows)
+    if: inputs.os != 'windows'
+    run: cp target/${{ inputs.target}}/release/elp editors/code/bin
+    shell: bash
+  - name: Package ELP binary into VS Code Extension (Windows Only)
+    if: inputs.os == 'windows'
+    run: cp target\${{ inputs.target}}\release\elp.exe editors\code\bin
+    shell: pwsh
+  - name: Ensure binaries are executable
+    run: chmod -R +x editors/code/bin
+    shell: bash
+  - name: npm install
+    working-directory: editors/code
+    run: npm install
+    shell: bash
+  - name: npm run compile
+    working-directory: editors/code
+    run: npm run compile
+    shell: bash
+  - name: Package Extension
+    working-directory: editors/code
+    run: vsce package --target ${{ inputs.vscode-target }}
+    shell: bash
+  - name: Rename Package
+    working-directory: editors/code
+    run: mv erlang-language-platform-*.vsix erlang-language-platform.vsix
+    shell: bash
+  - name: Check EDB is bundled in the extension (No Windows)
+    if: inputs.os != 'windows'
+    working-directory: editors/code
+    run: test "$(unzip -Z1 erlang-language-platform.vsix | grep -cE '^extension/bin/(otp-2[89]/)?edb$')" -eq 3
+    shell: bash
+  - name: Check erlfmt is bundled in the extension (No Windows)
+    if: inputs.os != 'windows'
+    working-directory: editors/code
+    run: unzip -Z1 erlang-language-platform.vsix | grep -qx 'extension/bin/erlfmt'
+    shell: bash

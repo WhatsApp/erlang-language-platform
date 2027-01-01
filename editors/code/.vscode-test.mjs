@@ -9,7 +9,7 @@
  */
 
 import { defineConfig } from '@vscode/test-cli';
-import { cpSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -24,6 +24,15 @@ cpSync(endToEnd, rebar3Workspace, { recursive: true });
 writeFileSync(join(rebar3Workspace, '.elp.toml'), '[docs]\nbase_url = "https://docs.example.com/"\n');
 writeFileSync(join(rebar3Workspace, 'rebar.config'), `{project_app_dirs, ["definitions", "docs", "lenses"]}.
 {erl_opts, [debug_info, beam_debug_info]}.
+`);
+
+// A copy of `end_to_end` without its Buck2 and rebar3 configuration, which ELP
+// loads from the `[build_info]` section of `.elp.toml`.
+const buildInfoWorkspace = mkdtempSync(join(tmpdir(), 'elp-vscode-test-build-info-'));
+cpSync(endToEnd, buildInfoWorkspace, { recursive: true });
+rmSync(join(buildInfoWorkspace, 'rebar.config'));
+writeFileSync(join(buildInfoWorkspace, '.elp.toml'), `[build_info]
+apps = ["assist_examples", "definitions", "hover", "single_errors"]
 `);
 
 const mocha = {
@@ -50,6 +59,19 @@ export default defineConfig([
 		label: 'rebar3',
 		files: ['client/out/test/rebar3/*.test.js', 'client/out/test/definition.test.js'],
 		workspaceFolder: rebar3Workspace,
+		launchArgs,
+		mocha,
+	},
+	{
+		label: 'build-info',
+		files: [
+			'client/out/test/code_actions.test.js',
+			'client/out/test/completion.test.js',
+			'client/out/test/definition.test.js',
+			'client/out/test/diagnostics.test.js',
+			'client/out/test/hover.test.js',
+		],
+		workspaceFolder: buildInfoWorkspace,
 		launchArgs,
 		mocha,
 	},

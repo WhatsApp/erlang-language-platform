@@ -1,0 +1,1 @@
+stderr | invalid rewrite '[$A, $C]': the rewrite uses `$C`, which the pattern does not bind

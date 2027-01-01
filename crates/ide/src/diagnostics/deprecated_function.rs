@@ -28,7 +28,6 @@ use elp_ide_db::elp_base_db::FileId;
 use elp_ide_db::source_change::SourceChange;
 use elp_ide_db::text_edit::TextEdit;
 use elp_ide_db::text_edit::TextSize;
-use elp_syntax::AstNode;
 use hir::Body;
 use hir::InFile;
 use hir::Literal;
@@ -141,11 +140,10 @@ impl FunctionCallLinter for DeprecatedFunctionLinter {
         match_ctx: &MatchCtx<Self::Context>,
         ctx: &LinterContext,
     ) -> Option<Vec<Assist>> {
-        let source = match_ctx.sema.parse(ctx.file_id).value;
         let form_list = match_ctx.sema.form_list(ctx.file_id);
 
         let offset = if let Some(module_attr) = form_list.module_attribute() {
-            let module_attr_range = module_attr.form_id.get(&source).syntax().text_range();
+            let module_attr_range = module_attr.form_id.range(match_ctx.sema.db, ctx.file_id);
             module_attr_range.end() + TextSize::from(1)
         } else {
             TextSize::from(0)

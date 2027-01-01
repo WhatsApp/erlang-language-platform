@@ -734,6 +734,20 @@ mod tests {
     }
 
     #[test]
+    fn no_fix_for_macro_defined_in_the_same_file() {
+        check_diagnostics(
+            r#"
+//- /src/m.erl
+-module(m).
+-define(ASSERT_NOT_EMPTY(List), case length(List) of 0 -> error; _ -> ok end).
+f(L) -> ?ASSERT_NOT_EMPTY(L).
+%%      ^^^^^^^^^^^^^^^^^^^^ weak: W0065: Use pattern matching on the list directly instead of checking length.
+%%                         | 💡 <suppression>
+           "#,
+        )
+    }
+
+    #[test]
     fn no_panic_when_match_is_in_included_header() {
         check_diagnostics(
             r#"

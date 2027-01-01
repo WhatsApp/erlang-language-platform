@@ -38,6 +38,7 @@ use crate::FormIdx;
 use crate::FunctionClauseDef;
 use crate::FunctionClauseId;
 use crate::FunctionDef;
+use crate::Import;
 use crate::InFile;
 use crate::MacroName;
 use crate::Name;
@@ -59,6 +60,7 @@ use crate::module_data::SpecDef;
 use crate::name::AsName;
 use crate::name::erlang_funs;
 use crate::preprocessor::MacroEnvironment;
+use crate::preprocessor::PreprocessorAnalysis;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DefMap {
@@ -70,7 +72,7 @@ pub struct DefMap {
     function_clauses: IndexMap<InFile<FunctionClauseId>, FunctionClauseDef, FxBuildHasher>,
     functions: FxHashMap<InFile<FunctionDefId>, FunctionDef>,
 
-    functions_by_fa: FxHashMap<NameArity, InFile<FunctionDefId>>,
+    functions_by_fa: FunctionIndex<InFile<FunctionDefId>>,
     function_by_function_id: FxHashMap<InFile<FunctionClauseId>, FunctionDefId>,
 
     /// Specs that aren't associated to any defined function
@@ -79,7 +81,7 @@ pub struct DefMap {
     exported_functions: FxHashSet<NameArity>,
     deprecated: Deprecated,
     optional_callbacks: FxHashSet<NameArity>,
-    imported_functions: FxHashMap<NameArity, Name>,
+    function_imports: FunctionImports,
     imported_records: FxHashMap<Name, Name>,
     exported_records: FxHashSet<Name>,
     types: FxHashMap<NameArity, TypeAliasDef>,
@@ -89,7 +91,6 @@ pub struct DefMap {
     behaviours: FxHashSet<Name>,
     macros: FxHashMap<MacroName, DefineDef>,
     export_all: bool,
-    no_auto_imports: NoAutoImports,
     /// Whether any active form here affects compilation by its presence alone,
     /// rather than by defining something a caller might refer to: a module,
     /// export, import, behaviour, callback, compile option, or an attribute
@@ -122,6 +123,61 @@ impl FunctionDefId {
     // #[cfg(test)]
     pub fn new(function_id: FunctionClauseId) -> FunctionDefId {
         FunctionDefId(function_id)
+    }
+}
+
+/// Index functions by name and arity using the backend's definition references.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionIndex<Definition> {
+    definitions: FxHashMap<NameArity, Definition>,
+}
+
+impl<Definition> Default for FunctionIndex<Definition> {
+    fn default() -> Self {
+        Self {
+            definitions: FxHashMap::default(),
+        }
+    }
+}
+
+impl<Definition> FunctionIndex<Definition> {
+    fn insert(&mut self, name: NameArity, definition: Definition) {
+        self.definitions.insert(name, definition);
+    }
+
+    fn get(&self, name: &NameArity) -> Option<&Definition> {
+        self.definitions.get(name)
+    }
+
+    /// Iterate the indexed names and their definition references.
+    pub fn iter(&self) -> impl Iterator<Item = (&NameArity, &Definition)> {
+        self.definitions.iter()
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &NameArity> {
+        self.definitions.keys()
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.definitions.shrink_to_fit();
+    }
+
+    fn merge(&mut self, other: &Self)
+    where
+        Definition: Clone,
+    {
+        self.definitions.extend(
+            other
+                .iter()
+                .map(|(&name, definition)| (name, definition.clone())),
+        );
+    }
+}
+
+impl<Clause> FunctionIndex<Vec<Clause>> {
+    /// Append a clause to its function in the order supplied by the caller.
+    pub fn record_clause(&mut self, name: NameArity, clause: Clause) {
+        self.definitions.entry(name).or_default().push(clause);
     }
 }
 
@@ -165,13 +221,50 @@ impl Deprecated {
 /// Auto-imported BIFs disabled for a module via
 /// `-compile({no_auto_import, [F/A]})` or `-compile(no_auto_import)`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct NoAutoImports {
+struct NoAutoImports {
     /// `-compile(no_auto_import)` disables every auto-imported BIF.
     all: bool,
     fas: FxHashSet<NameArity>,
 }
 
 impl NoAutoImports {
+    fn record(&mut self, atom: &ast::Atom) {
+        // Two forms:
+        //   `-compile({no_auto_import, [F/A, ...]})` -> disable specific BIFs
+        //   `-compile(no_auto_import)`               -> disable all BIFs
+        // In the first form the `no_auto_import` atom is the tag of a tuple
+        // whose list holds `F/A` entries (each a `name / arity` binary
+        // expression). Otherwise the atom stands alone as a compile option and
+        // disables every auto-imported BIF.
+        if let Some(tuple) = atom.syntax().parent().and_then(ast::Tuple::cast) {
+            for bin in tuple
+                .syntax()
+                .descendants()
+                .filter_map(ast::BinaryOpExpr::cast)
+            {
+                if let Some(na) = Self::fa_from_arity_expr(&bin) {
+                    self.fas.insert(na);
+                }
+            }
+        } else {
+            self.all = true;
+        }
+    }
+
+    /// Extract a `name/arity` pair from a `name / arity` binary expression, as
+    /// it appears inside `-compile({no_auto_import, [F/A]})`.
+    fn fa_from_arity_expr(bin: &ast::BinaryOpExpr) -> Option<NameArity> {
+        if !matches!(
+            bin.op(),
+            Some((ast::BinaryOp::ArithOp(ast::ArithOp::FloatDiv), _))
+        ) {
+            return None;
+        }
+        let name = ast::Atom::cast(bin.lhs()?.syntax().clone())?.as_name();
+        let arity: u32 = ast::Integer::cast(bin.rhs()?.syntax().clone())?.into();
+        Some(NameArity::new(name, arity))
+    }
+
     fn is_no_auto_import(&self, fa: &NameArity) -> bool {
         self.all || self.fas.contains(fa)
     }
@@ -179,6 +272,73 @@ impl NoAutoImports {
     fn shrink_to_fit(&mut self) {
         self.fas.shrink_to_fit();
     }
+}
+
+/// The part of a definition map needed to resolve imports and Erlang BIFs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FunctionImports {
+    imported_functions: FxHashMap<NameArity, Name>,
+    no_auto_imports: NoAutoImports,
+}
+
+impl FunctionImports {
+    /// Add an import selected by the caller's preprocessor.
+    pub fn record_import(&mut self, forms: &FormList, import: &Import) {
+        for entry in import.entries.clone() {
+            self.imported_functions
+                .insert(forms[entry].name, import.from);
+        }
+    }
+
+    /// Record auto-import settings from a selected compile option.
+    pub fn record_compile_atom(&mut self, atom: &ast::Atom) {
+        if atom.as_name() == *known::no_auto_import {
+            self.no_auto_imports.record(atom);
+        }
+    }
+
+    /// Apply another map's imports, with explicit imports from it taking precedence.
+    pub fn merge(&mut self, other: &Self) {
+        self.imported_functions.extend(
+            other
+                .imported_functions
+                .iter()
+                .map(|(&function, &module)| (function, module)),
+        );
+        self.no_auto_imports.all |= other.no_auto_imports.all;
+        self.no_auto_imports
+            .fas
+            .extend(other.no_auto_imports.fas.iter().copied());
+    }
+
+    /// Resolve a bare function name against explicit imports, then enabled BIFs.
+    pub fn module(&self, function: NameArity) -> Option<Name> {
+        self.imported_functions.get(&function).copied().or_else(|| {
+            (erlang_funs().contains(&function)
+                && !self.no_auto_imports.is_no_auto_import(&function))
+            .then_some(*known::erlang)
+        })
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.imported_functions.shrink_to_fit();
+        self.no_auto_imports.shrink_to_fit();
+    }
+}
+
+/// Resolve the includes selected by a backend, with their incoming environments.
+pub fn def_map_includes<'a>(
+    db: &'a dyn DefDatabase,
+    file_id: FileId,
+    forms: &'a FormList,
+    env: &'a MacroEnvironment,
+    analysis: &'a PreprocessorAnalysis,
+) -> impl Iterator<Item = (FileId, Arc<MacroEnvironment>)> + 'a {
+    forms.includes().filter_map(move |(id, _)| {
+        let incoming = analysis.include_env(id)?;
+        let included = db.resolve_include(env.orig_app, InFile::new(file_id, id))?;
+        Some((included, incoming.clone()))
+    })
 }
 
 impl DefMap {
@@ -264,12 +424,9 @@ impl DefMap {
                     }
                 }
                 FormIdx::Import(idx) => {
-                    for import_id in form_list[idx].entries.clone() {
-                        let module = form_list[idx].from.clone();
-                        def_map
-                            .imported_functions
-                            .insert(form_list[import_id].name.clone(), module);
-                    }
+                    def_map
+                        .function_imports
+                        .record_import(&form_list, &form_list[idx]);
                 }
                 FormIdx::TypeAlias(idx) => {
                     let type_alias = form_list[idx].clone();
@@ -327,8 +484,7 @@ impl DefMap {
                 },
                 FormIdx::CompileOption(idx) => {
                     let option = &form_list[idx];
-                    let source = db.parse(file_id);
-                    let ast_option = option.form_id.get(&source.tree());
+                    let ast_option = option.form_id.get_ast(db, file_id);
                     if let Some(options) = ast_option.options() {
                         // Blindly search for any atom with value `export_all`, or `parse_transform`.
                         options.syntax().descendants().for_each(|n| {
@@ -341,9 +497,7 @@ impl DefMap {
                                         if a.as_name() == *known::parse_transform {
                                             def_map.parse_transform = true;
                                         }
-                                        if a.as_name() == *known::no_auto_import {
-                                            Self::def_map_no_auto_import(&mut def_map, &a);
-                                        }
+                                        def_map.function_imports.record_compile_atom(&a);
                                     },
                                     _ => {},
                                 }
@@ -447,43 +601,6 @@ impl DefMap {
         };
     }
 
-    fn def_map_no_auto_import(def_map: &mut DefMap, atom: &ast::Atom) {
-        // Two forms:
-        //   `-compile({no_auto_import, [F/A, ...]})` -> disable specific BIFs
-        //   `-compile(no_auto_import)`               -> disable all BIFs
-        // In the first form the `no_auto_import` atom is the tag of a tuple
-        // whose list holds `F/A` entries (each a `name / arity` binary
-        // expression). Otherwise the atom stands alone as a compile option and
-        // disables every auto-imported BIF.
-        if let Some(tuple) = atom.syntax().parent().and_then(ast::Tuple::cast) {
-            for bin in tuple
-                .syntax()
-                .descendants()
-                .filter_map(ast::BinaryOpExpr::cast)
-            {
-                if let Some(na) = Self::fa_from_arity_expr(&bin) {
-                    def_map.no_auto_imports.fas.insert(na);
-                }
-            }
-        } else {
-            def_map.no_auto_imports.all = true;
-        }
-    }
-
-    /// Extract a `name/arity` pair from a `name / arity` binary expression, as
-    /// it appears inside `-compile({no_auto_import, [F/A]})`.
-    fn fa_from_arity_expr(bin: &ast::BinaryOpExpr) -> Option<NameArity> {
-        if !matches!(
-            bin.op(),
-            Some((ast::BinaryOp::ArithOp(ast::ArithOp::FloatDiv), _))
-        ) {
-            return None;
-        }
-        let name = ast::Atom::cast(bin.lhs()?.syntax().clone())?.as_name();
-        let arity: u32 = ast::Integer::cast(bin.rhs()?.syntax().clone())?.into();
-        Some(NameArity::new(name, arity))
-    }
-
     pub(crate) fn def_map_dispatch(db: &dyn DefDatabase, file_id: FileId) -> Arc<DefMap> {
         db.def_map_interned(elp_base_db::InternedFileId::new(db, file_id))
     }
@@ -529,29 +646,8 @@ impl DefMap {
         let form_list = db.file_form_list(file_id);
         let analysis = db.file_preprocessor_analysis(file_id, Arc::clone(&env));
 
-        let active_includes: Vec<_> = form_list
-            .includes()
-            .filter(|(_id, include)| {
-                form_list.is_form_active_with_env(db, file_id, include.pp_ctx(), Arc::clone(&env))
-                    != PPConditionResult::Inactive
-            })
-            .map(|(id, _include)| id)
-            .collect();
-
         let mut remote = Self::default();
-
-        active_includes
-            .into_iter()
-            .filter_map(|idx| {
-                let included_file_id =
-                    db.resolve_include(env.orig_app, InFile::new(file_id, idx))?;
-                // Guard against naive cycles of headers including themselves
-                if included_file_id == file_id {
-                    return None;
-                }
-                let include_env = analysis.include_env(idx)?;
-                Some((included_file_id, Arc::clone(include_env)))
-            })
+        def_map_includes(db, file_id, &form_list, &env, &analysis)
             .map(|(id, ie)| (id, db.def_map_with_env(id, ie)))
             .for_each(|(file_id, def_map)| {
                 remote.included.insert(file_id);
@@ -595,7 +691,9 @@ impl DefMap {
     }
 
     pub fn is_no_auto_import(&self, name: &NameArity) -> bool {
-        self.no_auto_imports.is_no_auto_import(name)
+        self.function_imports
+            .no_auto_imports
+            .is_no_auto_import(name)
     }
 
     pub fn get_unowned_specs(&self) -> &FxHashMap<NameArity, SpecDef> {
@@ -660,7 +758,7 @@ impl DefMap {
     }
 
     pub fn get_imports(&self) -> &FxHashMap<NameArity, Name> {
-        &self.imported_functions
+        &self.function_imports.imported_functions
     }
 
     pub fn get_erlang_module(&self) -> Option<&Name> {
@@ -766,12 +864,7 @@ impl DefMap {
                 .iter()
                 .map(|(name, def)| (*name, def.clone())),
         );
-        self.functions_by_fa.extend(
-            other
-                .functions_by_fa
-                .iter()
-                .map(|(name, def)| (name.clone(), *def)),
-        );
+        self.functions_by_fa.merge(&other.functions_by_fa);
         self.function_by_function_id.extend(
             other
                 .function_by_function_id
@@ -788,12 +881,7 @@ impl DefMap {
             .extend(other.exported_functions.iter().cloned());
         self.optional_callbacks
             .extend(other.optional_callbacks.iter().cloned());
-        self.imported_functions.extend(
-            other
-                .imported_functions
-                .iter()
-                .map(|(name_arity, module)| (name_arity.clone(), module.clone())),
-        );
+        self.function_imports.merge(&other.function_imports);
         self.imported_records.extend(
             other
                 .imported_records
@@ -843,10 +931,6 @@ impl DefMap {
                 .iter()
                 .map(|(name, desc)| (name.clone(), desc.clone())),
         );
-        self.no_auto_imports.all |= other.no_auto_imports.all;
-        self.no_auto_imports
-            .fas
-            .extend(other.no_auto_imports.fas.iter().cloned());
         self.behaviours.extend(other.behaviours.iter().cloned());
     }
 
@@ -1038,7 +1122,7 @@ impl DefMap {
             unowned_specs: specs,
             deprecated,
             exported_functions,
-            imported_functions,
+            function_imports,
             imported_records,
             exported_records,
             types,
@@ -1047,7 +1131,6 @@ impl DefMap {
             callbacks,
             macros,
             export_all: _,
-            no_auto_imports,
             has_effectful_form: _,
             parse_transform: _,
             optional_callbacks,
@@ -1063,7 +1146,7 @@ impl DefMap {
         functions.shrink_to_fit();
         specs.shrink_to_fit();
         exported_functions.shrink_to_fit();
-        imported_functions.shrink_to_fit();
+        function_imports.shrink_to_fit();
         imported_records.shrink_to_fit();
         exported_records.shrink_to_fit();
         types.shrink_to_fit();
@@ -1073,7 +1156,6 @@ impl DefMap {
         callbacks.shrink_to_fit();
         macros.shrink_to_fit();
         deprecated.shrink_to_fit();
-        no_auto_imports.shrink_to_fit();
         function_by_form_id.shrink_to_fit();
         functions_by_fa.shrink_to_fit();
         behaviours.shrink_to_fit();

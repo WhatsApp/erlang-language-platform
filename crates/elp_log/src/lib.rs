@@ -37,16 +37,16 @@ use crate::telemetry::send_with_duration;
 pub trait ReconfigureLog: Send + Sync {
     fn filter(&self) -> &Filter;
 
-    fn reconfigure(&mut self, filter: Builder);
+    fn reconfigured(&self, filter: Builder) -> Arc<dyn ReconfigureLog>;
 
     fn write(&self, record: &Record);
 
     fn flush(&self);
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Shared {
-    writers: FxHashMap<String, Box<dyn ReconfigureLog>>,
+    writers: FxHashMap<String, Arc<dyn ReconfigureLog>>,
 }
 
 impl Shared {
@@ -62,32 +62,37 @@ impl Shared {
 /// Re-configurable logger writer
 #[derive(Default, Clone)]
 pub struct Logger {
-    shared: Arc<RwLock<Shared>>,
+    shared: Arc<RwLock<Arc<Shared>>>,
 }
 
 impl Logger {
-    pub fn register_logger<S: Into<String>>(&self, name: S, logger: Box<dyn ReconfigureLog>) {
-        let mut shared = self.shared.write();
-        shared.writers.insert(name.into(), logger);
-
-        log::set_max_level(shared.max_level());
+    pub fn register_logger<S: Into<String>>(&self, name: S, logger: Arc<dyn ReconfigureLog>) {
+        self.update(|shared| shared.writers.insert(name.into(), logger));
     }
 
     pub fn remove_logger(&self, name: &str) {
-        let mut shared = self.shared.write();
-        shared.writers.remove(name);
-
-        log::set_max_level(shared.max_level());
+        self.update(|shared| shared.writers.remove(name));
     }
 
     pub fn reconfigure(&self, name: &str, filter: Builder) {
+        self.update(|shared| {
+            let logger = shared.writers.get_mut(name)?;
+            let replacement = logger.reconfigured(filter);
+            Some(std::mem::replace(logger, replacement))
+        });
+    }
+
+    fn update(&self, update: impl FnOnce(&mut Shared) -> Option<Arc<dyn ReconfigureLog>>) {
         let mut shared = self.shared.write();
-
-        if let Some(logger) = shared.writers.get_mut(name) {
-            logger.reconfigure(filter);
-        }
-
+        let previous = update(Arc::make_mut(&mut shared));
         log::set_max_level(shared.max_level());
+        drop(shared);
+        drop(previous);
+    }
+
+    // Formatting and sink I/O can re-enter the logger. Copy the registry only on updates.
+    fn snapshot(&self) -> Arc<Shared> {
+        Arc::clone(&self.shared.read())
     }
 
     pub fn install(&self) {
@@ -108,7 +113,7 @@ impl Log for Logger {
     }
 
     fn log(&self, record: &Record) {
-        for logger in self.shared.read().writers.values() {
+        for logger in self.snapshot().writers.values() {
             if logger.filter().matches(record) {
                 logger.write(record);
             }
@@ -116,7 +121,7 @@ impl Log for Logger {
     }
 
     fn flush(&self) {
-        for logger in self.shared.read().writers.values() {
+        for logger in self.snapshot().writers.values() {
             logger.flush();
         }
     }
@@ -257,6 +262,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::io::Read;
+    use std::sync::Arc;
 
     use regex::Regex;
     use tempfile::NamedTempFile;
@@ -279,7 +285,7 @@ mod tests {
         let file_logger = FileLogger::new(Some(log_file), true, None);
 
         let logger = Logger::default();
-        logger.register_logger("test", Box::new(file_logger));
+        logger.register_logger("test", Arc::new(file_logger));
         logger.install();
 
         log::error!("This will be logged!");

@@ -149,7 +149,7 @@ pub enum MsgFromEqWAlizer {
 
 #[derive(Serialize, Debug)]
 pub enum MsgToEqWAlizer {
-    ELPEnteringModule,
+    ELPEnteringModule { is_test: bool },
     ELPExitingModule,
     GetAstBytesReply { len: u32 },
     ValidatedType { len: u32 },

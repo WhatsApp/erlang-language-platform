@@ -1,0 +1,1 @@
+stderr | --apply needs --rewrite TEMPLATE or a rule with a `fix`: there is nothing to rewrite

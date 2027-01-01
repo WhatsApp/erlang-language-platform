@@ -30,6 +30,7 @@ use elp_project_model::rebar::RebarProject;
 use elp_project_model::test_fixture::DiagnosticsEnabled;
 use elp_project_model::test_fixture::FixtureWithProjectMeta;
 use elp_project_model::test_fixture::RangeOrOffset;
+use elp_project_model::test_fixture::fixture_abs_path;
 use elp_syntax::TextRange;
 use fxhash::FxHashMap;
 use paths::AbsPathBuf;
@@ -152,6 +153,11 @@ impl Builder {
     }
 }
 
+/// The VFS path of a `/`-rooted test path: see [`fixture_abs_path`].
+pub fn fixture_vfs_path(path: &str) -> VfsPath {
+    VfsPath::from(fixture_abs_path(path))
+}
+
 impl Fixture {
     /// Loads the files of `test_fixture` into `db` and a new file map, sets
     /// their source roots, and lowers the fixture's project as the language
@@ -172,7 +178,6 @@ impl Fixture {
         let file_map = FileMap::default();
 
         let mut files = Vec::new();
-        let source_root_prefix = "/".to_string();
 
         let mut file_position = None;
         let mut app_map = AppMap::default();
@@ -189,8 +194,6 @@ impl Fixture {
         let mut has_buck_metadata = false;
 
         for entry in fixture.clone() {
-            assert!(entry.path.starts_with(&source_root_prefix));
-
             let app_name = entry.app_data.name.clone();
 
             if let Some(otp_extra) = entry.otp
@@ -215,7 +218,7 @@ impl Fixture {
                     .or_default()
                     .extend(entry.distributed_deps.iter().cloned());
             }
-            let abs_entry_path = AbsPathBuf::assert(entry.path.clone().into());
+            let abs_entry_path = fixture_abs_path(&entry.path);
             app_file_paths
                 .entry(app_name.clone())
                 .or_default()
@@ -229,7 +232,7 @@ impl Fixture {
 
             app_map.combine(entry.app_data);
 
-            let path = VfsPath::new_real_path(entry.path);
+            let path = VfsPath::from(abs_entry_path);
             let file_id = add_file(db, &file_map, path.clone(), Arc::from(entry.text));
             if let Some(range) = entry.marker_pos {
                 assert!(file_position.is_none());
@@ -281,10 +284,10 @@ impl Fixture {
 
         let otp = otp.unwrap_or_else(|| Otp {
             // We only care about the otp lib_dir for the tests
-            lib_dir: AbsPathBuf::assert("/".into()),
+            lib_dir: fixture_abs_path("/"),
         });
 
-        let root = AbsPathBuf::assert("/".into());
+        let root = fixture_abs_path("/");
         let mut apps: Vec<ProjectAppData> = app_map.all_apps().cloned().collect();
         let mut project_buck_index = None;
 
@@ -579,6 +582,7 @@ impl SourceRootMap {
 mod tests {
     use elp_project_model::AppName;
     use elp_project_model::AppType;
+    use elp_project_model::test_fixture::fixture_abs_path;
     use paths::AbsPathBuf;
 
     use super::Fixture;
@@ -596,9 +600,7 @@ mod tests {
     }
 
     fn dirs(dirs: &[&str]) -> Vec<AbsPathBuf> {
-        dirs.iter()
-            .map(|dir| AbsPathBuf::assert(dir.into()))
-            .collect()
+        dirs.iter().map(|dir| fixture_abs_path(dir)).collect()
     }
 
     #[test]
@@ -676,7 +678,7 @@ foo() -> ?BAR.
     }
 
     #[test]
-    #[should_panic(expected = "the fixture lists /src/a.erl more than once")]
+    #[should_panic(expected = "a.erl more than once")]
     fn a_repeated_path_panics() {
         TestDB::with_fixture(
             r#"

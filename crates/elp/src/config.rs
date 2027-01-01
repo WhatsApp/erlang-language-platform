@@ -380,9 +380,13 @@ impl Config {
         }
     }
 
+    pub(crate) fn log_setting(&self) -> &str {
+        &self.data.log
+    }
+
     pub fn log_filter(&self) -> elp_log::Builder {
         let mut builder = elp_log::Builder::new();
-        builder.parse(&self.data.log);
+        builder.parse(self.log_setting());
         builder
     }
 

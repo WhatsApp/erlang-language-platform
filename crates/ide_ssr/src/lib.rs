@@ -42,16 +42,13 @@
 // template-side support).
 //
 // Map and record entries are unordered in Erlang, but SSR visits them
-// in source order — a node yields at most one match, never one per
-// possible assignment. Literal (non-placeholder) key entries are
-// assigned first, then placeholder-key entries in source order over
-// the entries that remain. In both passes a pattern entry commits to
-// the first candidate whose *key* matches; if that entry's value then
-// fails to match, the map match fails rather than retrying a later
-// entry. So a placeholder key (`#{_@K => _@V, _@@Rest => _}`) takes
-// the first *unclaimed* entry irrespective of any further constraints
-// on it (e.g. a `where` guard), and a repeated key
-// (`#{a => 1, a => 2}`) is two entries, not one.
+// in source order and keeps the first assignment of pattern entries to
+// code entries that succeeds — a node yields at most one match, never
+// one per possible assignment. A pattern whose key is a placeholder
+// (`#{_@K => _@V, _@@Rest => _}`) therefore binds the first entry that
+// lets the rest of the pattern match, including its `where` clause,
+// rather than the first entry the key alone happens to fit. A repeated
+// key (`#{a => 1, a => 2}`) is two entries, not one.
 //
 // ```erlang
 // // ssr: {a, _@@Rest} matches {a, b, c, d}; Rest binds to [b, c, d]
@@ -278,8 +275,24 @@ pub(crate) type Conjunction = FxHashMap<SsrPlaceholder, Vec<Condition>>;
 #[derive(Debug)]
 pub enum Condition {
     Literal(GuardLiteral),
+    Relation(SsrPlaceholder),
     Not(Box<Condition>),
     Kind(NodeKind),
+}
+
+impl Condition {
+    /// The other binding needed by a relational condition, including negations.
+    pub(crate) fn relation_rhs(&self) -> Option<&SsrPlaceholder> {
+        match self {
+            Condition::Relation(rhs) => Some(rhs),
+            Condition::Not(condition) => condition.relation_rhs(),
+            Condition::Literal(_) | Condition::Kind(_) => None,
+        }
+    }
+
+    pub(crate) fn is_relational(&self) -> bool {
+        self.relation_rhs().is_some()
+    }
 }
 
 /// HIR node kinds usable in `where is_<kind>(_@X)` guard clauses. The
@@ -329,6 +342,7 @@ impl SsrRule {
             // mis-matching.
             let placeholder_cache = matching::PlaceholderCache::build(&body);
             matching::validate_glob_usage(&ssr_body, &body, &placeholder_cache)?;
+            placeholder_cache.validate_where_bindings(&ssr_body, &body)?;
             Ok(SsrRule {
                 parsed_rule: ssr_body.clone(),
                 conditions,
@@ -419,17 +433,21 @@ fn condition_from_expr(
 ) -> Option<(SsrPlaceholder, Condition)> {
     match &body[*cond] {
         Expr::BinaryOp { lhs, rhs, op } => {
-            let var = body[*lhs].as_var()?;
-            let ssr_placeholder = SsrPlaceholder::from_var(var)?;
+            let ssr_placeholder = SsrPlaceholder::from_expr(&body[*lhs])?;
             match op {
                 ast::BinaryOp::CompOp(CompOp::Eq { strict: _, negated }) => {
-                    let Some(lit_rhs) =
-                        get_literal_subid(body, &SubId::AnyExprId(AnyExprId::Expr(*rhs)))
-                    else {
-                        *error = Some(SsrError::new("Invalid `where` RHS, expecting a literal"));
-                        return None;
+                    let inner = if let Some(rhs) = SsrPlaceholder::from_expr(&body[*rhs]) {
+                        Condition::Relation(rhs)
+                    } else {
+                        let Some(lit_rhs) =
+                            get_literal_subid(body, &SubId::AnyExprId(AnyExprId::Expr(*rhs)))
+                        else {
+                            *error =
+                                Some(SsrError::new("Invalid `where` RHS, expecting a literal"));
+                            return None;
+                        };
+                        Condition::Literal(lit_rhs)
                     };
-                    let inner = Condition::Literal(lit_rhs);
                     let condition = if *negated {
                         Condition::Not(Box::new(inner))
                     } else {
@@ -453,7 +471,7 @@ fn condition_from_expr(
             if args.len() != 1 {
                 return None;
             }
-            let placeholder_arg = body[args[0]].as_var().and_then(SsrPlaceholder::from_var)?;
+            let placeholder_arg = SsrPlaceholder::from_expr(&body[args[0]])?;
             let kind = call_target_to_node_kind(body, source_map, target, error)?;
             Some((placeholder_arg, Condition::Kind(kind)))
         }
@@ -823,8 +841,8 @@ impl Match {
         if pm.is_glob() { Some(pm) } else { None }
     }
 
-    /// The code-side `SubId`s bound by a glob placeholder, in source
-    /// order. Returns `None` for non-glob placeholders or unmatched
+    /// The code-side `SubId`s bound by a glob placeholder, in expanded
+    /// element order. Returns `None` for non-glob placeholders or unmatched
     /// names.
     pub fn placeholder_glob_subids(&self, placeholder_name: &str) -> Option<Vec<SubId>> {
         Some(
@@ -834,7 +852,7 @@ impl Match {
         )
     }
 
-    /// Per-element source texts of a glob binding, in source order.
+    /// Per-element source texts of a glob binding, in expanded element order.
     /// Empty vector for an empty glob.
     pub fn placeholder_glob_texts(
         &self,
@@ -846,11 +864,13 @@ impl Match {
         Some(pm.texts(sema, &body))
     }
 
-    /// The overall byte range spanning the glob's matched elements. For
+    /// The overall byte range spanning the glob's matched elements, when
+    /// their source origins form an ordered, non-overlapping range in one file.
+    /// Returns `None` when no contiguous range represents the binding. For
     /// an empty glob this is an empty range anchored where the elements
     /// would have appeared (see `Matcher::glob_range`).
     pub fn placeholder_glob_range(&self, placeholder_name: &str) -> Option<TextRange> {
-        Some(self.get_placeholder_glob_match(placeholder_name)?.range())
+        self.get_placeholder_glob_match(placeholder_name)?.range()
     }
 
     /// Per-element byte ranges of a glob binding. Empty vector for an
@@ -901,12 +921,12 @@ impl Match {
 
     pub fn placeholder_ranges(&self, placeholder_name: &str) -> Option<Vec<TextRange>> {
         let placeholder_matches = self.get_placeholder_matches(placeholder_name)?;
-        Some(placeholder_matches.iter().map(|pm| pm.range()).collect())
+        placeholder_matches.iter().map(|pm| pm.range()).collect()
     }
 
     pub fn placeholder_range(&self, placeholder_name: &str) -> Option<TextRange> {
         let placeholder_match = self.get_placeholder_match(placeholder_name)?;
-        Some(placeholder_match.range())
+        placeholder_match.range()
     }
 
     pub fn placeholder_is_string(

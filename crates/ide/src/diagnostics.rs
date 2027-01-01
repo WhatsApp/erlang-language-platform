@@ -78,13 +78,16 @@ use glob::Pattern;
 use glob::PatternError;
 use hir::FormIdx;
 use hir::InFile;
+use hir::InFunctionClauseBody;
 use hir::IncludeAttributeId;
 use hir::MacroName;
+use hir::Name;
 use hir::PPConditionId;
 use hir::PPConditionResult;
 use hir::PPDirective;
 use hir::Semantic;
 use hir::db::DefDatabase;
+use hir::fold::AnyCallBackCtx;
 use hir::fold::MacroStrategy;
 use hir::fold::ParenStrategy;
 use hir::fold::Strategy;
@@ -104,6 +107,7 @@ use crate::codemod_helpers::UseRange;
 use crate::codemod_helpers::find_call_in_function_with_matchers;
 
 mod application_env;
+mod ast_grep_match;
 mod atoms_exhaustion;
 mod attribute_order;
 mod avoid_any_type;
@@ -113,12 +117,14 @@ mod binary_string_to_sigil;
 mod boolean_precedence;
 mod bound_variable;
 mod cannot_evaluate_ct_callbacks;
+mod cannot_interpret_ct_callback;
 mod could_be_a_string_literal;
 mod cross_node_eval;
 mod debugging_function;
 mod dependent_header;
 mod deprecated_function;
 mod discouraged_type;
+mod duplicate_ct_callback_clause;
 mod duplicate_include;
 mod duplicate_module;
 mod dynamic_calls;
@@ -179,6 +185,7 @@ mod replace_in_spec;
 mod sets_version_2;
 mod simplify_maps_merge;
 mod simplify_negation;
+mod ssr;
 mod trivial_match;
 mod unavailable_function;
 mod unavailable_module;
@@ -207,6 +214,8 @@ mod unused_macro;
 mod unused_record_field;
 mod used_ignored_variable;
 
+pub use ast_grep_match::AstGrepSearch;
+pub use ast_grep_match::ast_grep_diagnostics;
 pub use discouraged_type::DiscouragedTypeConfig;
 pub use dynamic_calls::DynamicCallsConfig;
 pub use dynamic_calls::parse_dynamic_call_pattern;
@@ -219,6 +228,11 @@ pub use from_config::ReplaceCallAction;
 pub use from_config::SsrPattern;
 pub use replace_call::Replacement;
 pub use replace_in_spec::TypeReplacement;
+pub use ssr::SsrCapture;
+pub use ssr::SsrCaptureElement;
+pub use ssr::SsrCaptureKind;
+pub use ssr::SsrMatchInfo;
+pub use ssr::SsrSourceRange;
 
 use self::eqwalizer_assists::add_eqwalizer_assists;
 
@@ -272,6 +286,8 @@ pub enum DiagnosticExtra {
         /// Optional human-readable label for the pattern (CLI-supplied).
         pattern_label: Option<String>,
         placeholders: Vec<PlaceholderBinding>,
+        /// Lossless SSR search data; absent for ast-grep diagnostics.
+        ssr: Option<SsrMatchInfo>,
     },
 }
 
@@ -610,7 +626,7 @@ impl Diagnostic {
             range: self.range,
         };
         let context_diagnostic = self.as_assist_context_diagnostic();
-        let code_action_assists = elp_ide_assists::assists(
+        let code_action_assists = elp_ide_assists::assists_for_diagnostic(
             db,
             &AssistConfig {
                 snippet_cap: None,
@@ -618,11 +634,9 @@ impl Diagnostic {
             },
             AssistResolveStrategy::All,
             range,
-            &[context_diagnostic],
-            None,
+            &context_diagnostic,
         );
         // Make sure the assists are related to the original diagnostic.
-        let context_diagnostic = self.as_assist_context_diagnostic();
         let assists = code_action_assists
             .into_iter()
             .filter(|assist| assist.original_diagnostic == Some(context_diagnostic.clone()));
@@ -890,7 +904,7 @@ fn should_run(
     is_test: bool,
     is_header: bool,
 ) -> bool {
-    if !config.matches_diagnostic_filter(&linter.id()) {
+    if config.disabled.contains(&linter.id()) || !config.matches_diagnostic_filter(&linter.id()) {
         return false;
     }
     let runs_on_save_only = if let Some(lint_config) = config.lint_config.as_ref() {
@@ -980,6 +994,14 @@ pub(crate) trait FunctionCallLinter: Linter {
         Some(Self::Context::default())
     }
 
+    fn check_match_with_context(
+        &self,
+        check_call_context: &CheckCallCtx<'_, ()>,
+        _ctx: &LinterContext,
+    ) -> Option<Self::Context> {
+        self.check_match(check_call_context)
+    }
+
     /// Customize the range of each match.
     /// By default, the `module:function` part of the call.
     fn match_range(&self, match_ctx: &MatchCtx<Self::Context>) -> FileRange {
@@ -998,6 +1020,44 @@ pub(crate) trait FunctionCallLinter: Linter {
     /// Return an optional diagnostic tag (e.g. Deprecated, Unused) for the diagnostic.
     fn diagnostic_tag(&self, _ctx: &Self::Context) -> Option<DiagnosticTag> {
         None
+    }
+}
+
+fn call_diagnostic<T: FunctionCallLinter>(
+    linter: &T,
+    context: &T::Context,
+    range: TextRange,
+    severity: LintSeverity,
+) -> Diagnostic {
+    Diagnostic::new(linter.id(), linter.match_description(context), range)
+        .with_lint_severity(severity)
+        .with_tag(linter.diagnostic_tag(context))
+}
+
+struct FunctionCallPatterns {
+    include: Vec<FunctionMatch>,
+    exclude: Vec<FunctionMatch>,
+}
+
+impl FunctionCallPatterns {
+    fn new(linter: &impl FunctionCallLinter, config: &FunctionCallLinterConfig) -> Self {
+        let mut include = linter.matches_functions();
+        include.extend(config.include.iter().flatten().cloned());
+        let mut exclude = linter.excludes_functions();
+        exclude.extend(config.exclude.iter().flatten().cloned());
+        Self { include, exclude }
+    }
+
+    fn with_matchers<T>(
+        &self,
+        f: impl FnOnce(&FunctionMatcher<'_, ()>, &FunctionMatcher<'_, ()>) -> T,
+    ) -> T {
+        let include: Vec<_> = self.include.iter().map(|m| (m, ())).collect();
+        let exclude: Vec<_> = self.exclude.iter().map(|m| (m, ())).collect();
+        f(
+            &FunctionMatcher::new(&include),
+            &FunctionMatcher::new(&exclude),
+        )
     }
 }
 
@@ -1024,63 +1084,46 @@ impl<T: FunctionCallLinter> FunctionCallDiagnostics for T {
         include_fixes: bool,
     ) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
-        let matches = self.matches_functions();
-        let included_matches_from_config = &config.include.clone().unwrap_or_default();
-        let excluded_matches = self.excludes_functions();
-        let excluded_matches_from_config = &config.exclude.clone().unwrap_or_default();
-        let mfas: Vec<(&FunctionMatch, ())> = matches
-            .iter()
-            .chain(included_matches_from_config)
-            .map(|m| (m, ()))
-            .collect();
-        let excluded_mfas: Vec<(&FunctionMatch, ())> = excluded_matches
-            .iter()
-            .chain(excluded_matches_from_config)
-            .map(|m| (m, ()))
-            .collect();
-        let matcher = FunctionMatcher::new(&mfas);
-        let excluded_matcher = FunctionMatcher::new(&excluded_mfas);
-        let defaults = LintSeverity::from_linter_context(self, ctx.sema, ctx.file_id);
-        ctx.sema
-            .def_map_local(ctx.file_id)
-            .get_functions()
-            .for_each(|(_, def)| {
-                find_call_in_function_with_matchers(
-                    &mut diagnostics,
-                    ctx.sema,
-                    def,
-                    &matcher,
-                    &excluded_matcher,
-                    &move |check_ctx| self.check_match(&check_ctx),
-                    &move |match_ctx @ MatchCtx {
-                               sema,
-                               def_fb,
-                               extra,
-                               ..
-                           }| {
-                        let range = self.match_range(&match_ctx);
-                        if range.file_id == def.file.file_id {
-                            let fixes =
-                                include_fixes.then(|| self.fixes(&match_ctx, ctx)).flatten();
-                            let description = self.match_description(extra);
-                            let severity = severity
-                                .for_function_call(defaults, || self.match_severity(extra, ctx));
-                            let mut diag = Diagnostic::new(self.id(), description, range.range)
-                                .with_fixes(fixes)
-                                .with_lint_severity(severity);
-                            if let Some(tag) = self.diagnostic_tag(extra) {
-                                diag.tag = Some(tag);
+        FunctionCallPatterns::new(self, config).with_matchers(|matcher, excluded_matcher| {
+            let defaults = LintSeverity::from_linter_context(self, ctx.sema, ctx.file_id);
+            ctx.sema
+                .def_map_local(ctx.file_id)
+                .get_functions()
+                .for_each(|(_, def)| {
+                    find_call_in_function_with_matchers(
+                        &mut diagnostics,
+                        ctx.sema,
+                        def,
+                        matcher,
+                        excluded_matcher,
+                        &move |check_ctx| self.check_match_with_context(&check_ctx, ctx),
+                        &move |match_ctx @ MatchCtx {
+                                   sema,
+                                   def_fb,
+                                   extra,
+                                   ..
+                               }| {
+                            let range = self.match_range(&match_ctx);
+                            if range.file_id == def.file.file_id {
+                                let fixes =
+                                    include_fixes.then(|| self.fixes(&match_ctx, ctx)).flatten();
+                                let severity = severity.for_function_call(defaults, || {
+                                    self.match_severity(extra, ctx)
+                                });
+                                let mut diag = call_diagnostic(self, extra, range.range, severity)
+                                    .with_fixes(fixes);
+                                if include_fixes && self.can_be_suppressed() {
+                                    diag =
+                                        diag.with_default_suppression_fixes(sema, def_fb.file_id());
+                                };
+                                Some(diag)
+                            } else {
+                                None
                             }
-                            if include_fixes && self.can_be_suppressed() {
-                                diag = diag.with_default_suppression_fixes(sema, def_fb.file_id());
-                            };
-                            Some(diag)
-                        } else {
-                            None
-                        }
-                    },
-                );
-            });
+                        },
+                    );
+                });
+        });
         diagnostics
     }
 }
@@ -1116,6 +1159,12 @@ pub(crate) trait SsrPatternsLinter: Linter {
         _ctx: &LinterContext,
     ) -> Option<bool> {
         Some(true)
+    }
+
+    /// Whole-match rewrites normally require written source and local captures.
+    /// A linter that independently validates its precise edit can opt out.
+    fn restrict_fixes_to_written_source(&self) -> bool {
+        true
     }
 
     /// Calculate fixes for a specific match
@@ -1176,9 +1225,12 @@ impl<T: SsrPatternsLinter> SsrPatternsDiagnostics for T {
         &self,
         ctx: &LinterContext,
         severity: LintSeverity,
-        _linter_config: &SsrPatternsLinterConfig,
+        linter_config: &SsrPatternsLinterConfig,
         include_fixes: bool,
     ) -> Vec<Diagnostic> {
+        let restrict_fixes = linter_config
+            .restrict_fixes_to_written_source
+            .unwrap_or_else(|| self.restrict_fixes_to_written_source());
         let mut res = Vec::new();
         for (pattern, context) in self.patterns() {
             let strategy = self.strategy();
@@ -1190,9 +1242,12 @@ impl<T: SsrPatternsLinter> SsrPatternsDiagnostics for T {
                 }
                 if Some(true) == self.is_match_valid(context, matched, ctx) {
                     let message = self.pattern_description(context);
-                    let fixes = include_fixes
-                        .then(|| self.fixes(context, matched, ctx))
-                        .flatten();
+                    let can_fix = include_fixes
+                        && (!restrict_fixes
+                            || matched
+                                .written_replacement_range(ctx.sema, ctx.file_id, strategy.macros)
+                                .is_some());
+                    let fixes = can_fix.then(|| self.fixes(context, matched, ctx)).flatten();
                     let categories = self.add_categories(context);
                     let range = match self.range(ctx, matched) {
                         None => matched.range.range,
@@ -1218,6 +1273,7 @@ pub(crate) struct LinterContext<'a> {
     pub file_id: FileId,
     db: &'a RootDatabase,
     lint_config: Option<&'a LintConfig>,
+    non_strict_mocks: OnceCell<FxHashSet<Name>>,
 }
 
 impl<'a> LinterContext<'a> {
@@ -1232,7 +1288,14 @@ impl<'a> LinterContext<'a> {
             file_id,
             db,
             lint_config,
+            non_strict_mocks: OnceCell::new(),
         }
+    }
+
+    pub(crate) fn is_non_strict_mock(&self, module: &Name) -> bool {
+        self.non_strict_mocks
+            .get_or_init(|| undefined_function::non_strict_mocks(self.sema, self.file_id))
+            .contains(module)
     }
 
     pub(crate) fn lint_config(&self) -> Option<&LintConfig> {
@@ -1241,6 +1304,21 @@ impl<'a> LinterContext<'a> {
 
     pub(crate) fn ct_info(&self) -> Arc<CommonTestInfo> {
         ct_info(self.db, self.file_id)
+    }
+}
+
+/// Visit the folded nodes of each lowered clause, retaining its HIR and source map.
+fn for_each_lowered_clause_node<T>(
+    clauses: &[InFunctionClauseBody<'_, T>],
+    macros: MacroStrategy,
+    mut visit: impl FnMut(&InFunctionClauseBody<'_, T>, AnyCallBackCtx),
+) {
+    let strategy = Strategy {
+        macros,
+        parens: ParenStrategy::InvisibleParens,
+    };
+    for clause in clauses {
+        clause.fold_clause(strategy, (), &mut |(), ctx| visit(clause, ctx));
     }
 }
 
@@ -1331,6 +1409,12 @@ impl<T: GenericLinter> GenericDiagnostics for T {
         include_fixes: bool,
     ) -> Vec<Diagnostic> {
         let mut res = Vec::new();
+        // Syntax written once can be lowered more than once, e.g. a macro
+        // argument used in several clauses the macro expands to: report each
+        // identical diagnostic once. The context is part of the key, so
+        // distinct matches at the same range, e.g. with different fixes,
+        // are all reported.
+        let mut reported: FxHashSet<(TextRange, String, String)> = FxHashSet::default();
         if let Some(matches) = self.matches(ctx) {
             for matched in matches {
                 if !self.filter_match(&matched, ctx.file_id) {
@@ -1338,6 +1422,10 @@ impl<T: GenericLinter> GenericDiagnostics for T {
                 }
                 let range = matched.range.range;
                 let message = self.match_description(&matched.context);
+                if !reported.insert((range, message.to_string(), format!("{:?}", matched.context)))
+                {
+                    continue;
+                }
                 let fixes = include_fixes
                     .then(|| self.fixes(&matched.context, range, ctx))
                     .flatten();
@@ -1454,6 +1542,7 @@ pub struct DiagnosticsConfig {
     pub include_fixes: bool,
     pub use_cli_severity: bool,
     pub recursive: bool,
+    pub ssr_expanded_captures: bool,
     /// Used in `elp lint` to request erlang service diagnostics if
     /// needed.
     pub request_erlang_service_diagnostics: bool,
@@ -1473,6 +1562,7 @@ impl Default for DiagnosticsConfig {
             include_fixes: true,
             use_cli_severity: false,
             recursive: false,
+            ssr_expanded_captures: false,
             request_erlang_service_diagnostics: false,
         }
     }
@@ -1826,6 +1916,7 @@ pub struct ErlangServiceConfig {
 }
 
 #[derive(Deserialize, Serialize, Default, Debug, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct FunctionCallLinterConfig {
     include: Option<Vec<FunctionMatch>>,
     exclude: Option<Vec<FunctionMatch>>,
@@ -1859,12 +1950,18 @@ impl FunctionCallLinterConfig {
 }
 
 #[derive(Deserialize, Serialize, Default, Debug, Clone)]
-pub struct SsrPatternsLinterConfig {}
+#[serde(deny_unknown_fields)]
+pub struct SsrPatternsLinterConfig {
+    restrict_fixes_to_written_source: Option<bool>,
+}
 
 impl SsrPatternsLinterConfig {
-    /// Merges this SsrPatternsLinterConfig with another (trivial since it's empty).
-    pub fn merge(self, _other: SsrPatternsLinterConfig) -> SsrPatternsLinterConfig {
-        self
+    pub fn merge(self, other: SsrPatternsLinterConfig) -> SsrPatternsLinterConfig {
+        SsrPatternsLinterConfig {
+            restrict_fixes_to_written_source: other
+                .restrict_fixes_to_written_source
+                .or(self.restrict_fixes_to_written_source),
+        }
     }
 }
 
@@ -1876,8 +1973,8 @@ pub enum LinterTraitConfig {
 }
 
 impl LinterTraitConfig {
-    /// Merges this LinterTraitConfig with another. Only merges if both are the same variant.
-    /// If variants differ, returns the other config.
+    /// Merges this LinterTraitConfig with another. An empty overlay leaves
+    /// the base alone; a nonempty overlay of a different kind takes precedence.
     pub fn merge(self, other: LinterTraitConfig) -> LinterTraitConfig {
         match (self, other) {
             (
@@ -1888,8 +1985,19 @@ impl LinterTraitConfig {
                 LinterTraitConfig::SsrPatternsLinterConfig(self_config),
                 LinterTraitConfig::SsrPatternsLinterConfig(other_config),
             ) => LinterTraitConfig::SsrPatternsLinterConfig(self_config.merge(other_config)),
-            // If variants differ, other takes precedence
+            (base, overlay) if overlay.is_empty() => base,
             (_, other) => other,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::FunctionCallLinterConfig(config) => {
+                config.include.is_none() && config.exclude.is_none()
+            }
+            Self::SsrPatternsLinterConfig(config) => {
+                config.restrict_fixes_to_written_source.is_none()
+            }
         }
     }
 }
@@ -2488,6 +2596,7 @@ const GENERIC_LINTERS: &[&dyn GenericDiagnostics] = &[
     &module_mismatch::LINTER,
     &meck_missing_no_link_in_init_per_suite::LINTER,
     &cannot_evaluate_ct_callbacks::LINTER,
+    &cannot_interpret_ct_callback::LINTER,
     &unreachable_test::LINTER,
     &avoid_any_type::LINTER,
     &avoid_type_defs_in_header::LINTER,
@@ -2497,6 +2606,7 @@ const GENERIC_LINTERS: &[&dyn GenericDiagnostics] = &[
     &used_ignored_variable::LINTER,
     &manual_integer_range_check::LINTER,
     &unused_callback::LINTER,
+    &duplicate_ct_callback_clause::LINTER,
 ];
 
 /// Unified registry for all types of linters, initialized once and reused.
@@ -2700,7 +2810,7 @@ pub fn collect_body_diagnostics(sema: &Semantic, file_id: FileId) -> Vec<hir::Bo
             FormIdx::FunctionClause(function_clause_id) => {
                 let (_, body_map) = sema
                     .db
-                    .function_clause_body_with_source(InFile::new(file_id, *function_clause_id));
+                    .function_form_body_with_source(InFile::new(file_id, *function_clause_id));
                 Some(body_map)
             }
             FormIdx::TypeAlias(type_alias_id) => {
@@ -3479,10 +3589,7 @@ pub(crate) fn compute_pp_condition_range(
                 .unwrap_or_else(|| form.syntax().text_range())
         }
         // For other conditions, return the whole directive range
-        _ => {
-            let form_id = condition.form_id();
-            form_id.get(&tree).syntax().text_range()
-        }
+        _ => condition.form_id().range(db, file_id),
     }
 }
 
@@ -3493,12 +3600,10 @@ fn include_directive_range(
     file_id: FileId,
     file_attribute_location: TextRange,
 ) -> Option<TextRange> {
-    let parsed = db.parse(file_id);
     let form_list = db.file_form_list(file_id);
 
     form_list.includes().find_map(|(_, include)| {
-        let form = include.form_id().get(&parsed.tree());
-        let form_range = form.syntax().text_range();
+        let form_range = include.form_id().range(db, file_id);
 
         // Check if this form starts after directive_location
         if form_range.start() >= file_attribute_location.start() {
@@ -3733,6 +3838,129 @@ mod tests {
     use crate::tests::check_diagnostics_with_config_and_ad_hoc;
     use crate::tests::check_diagnostics_with_config_and_extra;
     use crate::tests::check_specific_fix;
+
+    #[test]
+    fn ssr_whole_match_fixes_require_written_source() {
+        for (code, expression) in [
+            ("W0028", "length(lists:flatten([[X], [b]]))"),
+            ("W0029", "hd(lists:reverse([a, X]))"),
+            ("W0033", "lists:zip(lists:seq(2, length([a, X])), [a, X])"),
+            (
+                "W0035",
+                "lists:foldl(fun({K, V}, Acc) -> Acc#{K => V} end, #{}, [{a, X}])",
+            ),
+            ("W0056", "lists:reverse([X, a]) ++ [b]"),
+            (
+                "W0065",
+                "case length([a, X]) of 0 -> empty; _ -> non_empty end",
+            ),
+            ("W0069", "X and true"),
+            ("W0070", "[A + 1 || A <- [B * 2 || B <- [X, 2]]]"),
+            ("W0072", "string:lowercase(binary:encode_hex(<<X>>))"),
+            // @fb-only: ("WA034", "ct_helper:setup_many([], [{key, X}])"),
+        ] {
+            let config = DiagnosticsConfig::default()
+                .configure_diagnostics(&LintConfig::default(), &[code.to_owned()], &[])
+                .unwrap()
+                .set_experimental(true);
+            let fixture_header = format!(
+                "//- /include/macros.hrl include_path:/include\n-define(HEADER(X), {expression}).\n\
+                 //- /src/probe.erl\n-module(probe).\n-include(\"macros.hrl\").\n\
+                 -define(LOCAL(X), {expression}).\n"
+            );
+            for (body, expected_fix) in [
+                ("?HEADER(X)", false),
+                ("?LOCAL(X)", false),
+                (expression, true),
+            ] {
+                let source = format!("{fixture_header}~probe(X) -> {body}.\n");
+                let (db, fixture) = RootDatabase::with_fixture(&source);
+                let diags = native_diagnostics(
+                    &db,
+                    &config,
+                    &DiagnosticsTrigger::Cli,
+                    &Vec::new(),
+                    fixture.file_id(),
+                );
+                let [diag] = diags.normal.as_slice() else {
+                    panic!(
+                        "expected one {code} diagnostic for {body}, got {:?}",
+                        diags.normal
+                    );
+                };
+                let has_rewrite = diag.fixes.iter().flatten().any(|fix| {
+                    fix.group != Some(GroupLabel::ignore())
+                        && fix.group != Some(GroupLabel::fixme())
+                });
+                assert!(
+                    has_rewrite == expected_fix,
+                    "{code} on {body}: rewrite = {has_rewrite}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ssr_linter_config_can_override_written_source_fix_restriction() {
+        let source = r#"
+//- /include/macros.hrl include_path:/include
+-define(REVERSE(X), lists:reverse([X, a]) ++ [b]).
+//- /src/probe.erl
+-module(probe).
+-include("macros.hrl").
+~probe(Actual) -> ?REVERSE(Actual).
+"#;
+        let (db, fixture) = RootDatabase::with_fixture(source);
+        for (restrict, expected_rewrite) in [(true, false), (false, true)] {
+            let lint_config: LintConfig = toml::from_str(&format!(
+                "[linters.lists_reverse_append]\nrestrict_fixes_to_written_source = {restrict}"
+            ))
+            .unwrap();
+            let config = DiagnosticsConfig::default()
+                .configure_diagnostics(&lint_config, &["W0056".to_owned()], &[])
+                .unwrap();
+            let diags = native_diagnostics(
+                &db,
+                &config,
+                &DiagnosticsTrigger::Cli,
+                &Vec::new(),
+                fixture.file_id(),
+            );
+            let [diag] = diags.normal.as_slice() else {
+                panic!("expected one W0056 diagnostic, got {:?}", diags.normal);
+            };
+            let has_rewrite = diag
+                .fixes
+                .iter()
+                .flatten()
+                .any(|fix| fix.id.0 == "lists_reverse_append");
+            assert_eq_expected!(expected_rewrite, has_rewrite);
+        }
+    }
+
+    #[test]
+    fn ssr_fix_restriction_survives_layered_lint_config() {
+        let code = DiagnosticCode::ListsReverseAppend;
+        let base: LintConfig = toml::from_str(
+            "[linters.lists_reverse_append]\nrestrict_fixes_to_written_source = false",
+        )
+        .unwrap();
+        let common: LintConfig =
+            toml::from_str("[linters.lists_reverse_append]\nenabled = true").unwrap();
+        let override_restriction: LintConfig = toml::from_str(
+            "[linters.lists_reverse_append]\nrestrict_fixes_to_written_source = true",
+        )
+        .unwrap();
+        let merged = base.merge(common);
+        assert_eq_expected!(Some(true), merged.get_is_enabled_override(&code));
+        let restriction = |config: &LintConfig| {
+            config
+                .get_ssr_patterns_linter_config(&code)
+                .and_then(|config| config.restrict_fixes_to_written_source)
+        };
+        assert_eq_expected!(Some(false), restriction(&merged));
+        assert_eq_expected!(Some(true), restriction(&merged.merge(override_restriction)));
+    }
 
     #[test]
     fn syntax_error() {
@@ -5915,5 +6143,40 @@ foo() -> ?UNDEFINED_MACRO.
                 "File with both markers should be detected as Generated"
             );
         }
+    }
+
+    #[test]
+    fn should_run_skips_disabled_linter() {
+        let config = DiagnosticsConfig {
+            experimental: true,
+            disabled: FxHashSet::from_iter([DiagnosticCode::TrivialMatch]),
+            ..DiagnosticsConfig::default()
+        };
+        assert!(
+            !should_run(
+                &trivial_match::LINTER,
+                &config,
+                &DiagnosticsTrigger::Cli,
+                &None,
+                &None,
+                false,
+                false,
+                false,
+            ),
+            "disabled linter should be skipped before running"
+        );
+    }
+
+    #[test]
+    fn top_level_macro_multi_clause_function_with_nested_macro() {
+        check_diagnostics(
+            r#"
+-module(main).
+-export([p/1]).
+-define(LIST, [y]).
+-define(P, p(a) -> ok; p(?LIST) -> ok).
+?P.
+"#,
+        );
     }
 }

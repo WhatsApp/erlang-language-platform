@@ -67,6 +67,195 @@ fn replacement(
 }
 
 #[test]
+fn local_function_definitions_index_active_heads_without_lowering_bodies() {
+    use hir::ExpandedClauseOrdinal;
+    use hir::NameArity;
+
+    let (db, file) = fixture(
+        r#"-module(main).
+-define(CLAUSES, generated(a) -> ok; generated(b) -> ok).
+-ifdef(NEVER_DEFINED).
+inactive() -> ok.
+-else.
+?CLAUSES.
+-endif.
+ordinary() -> ?UNRESOLVED."#,
+    );
+    let definitions = local_function_definitions(&db, file).unwrap();
+    let forms: Vec<_> = definitions.function_forms().collect();
+    let [generated, ordinary] = forms.as_slice() else {
+        panic!("expected two active physical forms, got {forms:?}");
+    };
+    let functions: FxHashMap<_, _> = definitions.functions().collect();
+    let name = |name, arity| NameArity::new(Name::from_erlang_service(name), arity);
+    let expected_generated = [
+        (*generated, ExpandedClauseOrdinal::new(0)),
+        (*generated, ExpandedClauseOrdinal::new(1)),
+    ];
+    let expected_ordinary = [(*ordinary, ExpandedClauseOrdinal::new(0))];
+    assert_eq_expected!(
+        expected_generated.as_slice(),
+        functions[&name("generated", 1)]
+    );
+    assert_eq_expected!(
+        expected_ordinary.as_slice(),
+        functions[&name("ordinary", 0)]
+    );
+    assert_eq_expected!(2, functions.len());
+}
+
+#[test]
+fn local_function_definitions_index_clauses_generated_by_a_body_macro() {
+    use hir::ExpandedClauseOrdinal;
+    use hir::NameArity;
+
+    use crate::macro_input::FormExpansion;
+
+    let (db, file) = Database::with_single_file(
+        r#"//- expect_parse_errors
+//- /app/src/main.erl
+-module(main).
+-define(TAIL, ok; f(b) -> ok).
+f(a) -> ?TAIL."#,
+    );
+    let definitions = db.def_map_local(file).unwrap();
+    let form = definitions.function_forms().next().unwrap();
+    let parsed = form.parsed_expanded_form(&db).unwrap();
+    assert_eq_expected!(2, parsed.function_clauses().unwrap().count());
+    let functions: FxHashMap<_, _> = definitions.functions().collect();
+    let expected_clauses = [
+        (form, ExpandedClauseOrdinal::new(0)),
+        (form, ExpandedClauseOrdinal::new(1)),
+    ];
+    assert_eq_expected!(
+        expected_clauses.as_slice(),
+        functions[&NameArity::new(Name::from_erlang_service("f"), 1)]
+    );
+    assert_eq_expected!(None, definitions.head_error);
+}
+
+#[test]
+fn local_function_definitions_keep_written_heads_when_body_expansion_fails() {
+    use hir::ExpandedClauseOrdinal;
+    use hir::NameArity;
+
+    use crate::macro_input::FormExpansion;
+
+    let (db, file) = fixture(
+        r#"-module(main).
+ordinary() -> ?UNRESOLVED."#,
+    );
+    let definitions = db.def_map_local(file).unwrap();
+    let form = definitions.function_forms().next().unwrap();
+    let functions: FxHashMap<_, _> = definitions.functions().collect();
+    let expected_clauses = [(form, ExpandedClauseOrdinal::new(0))];
+    assert_eq_expected!(
+        expected_clauses.as_slice(),
+        functions[&NameArity::new(Name::from_erlang_service("ordinary"), 0)]
+    );
+    assert_eq_expected!(None, definitions.head_error);
+    assert!(matches!(
+        form.parsed_expanded_form(&db),
+        Err(ExpansionError::Context(MacroContextError::Unresolved { name }))
+            if name.as_str() == "UNRESOLVED"
+    ));
+}
+
+#[test]
+fn local_function_definitions_stop_indexing_after_preprocessor_failure() {
+    use hir::NameArity;
+
+    use crate::macro_input::FormExpansion;
+
+    for (directive, expected_error) in [
+        (
+            r#"-include("missing.hrl")."#,
+            MacroContextError::IncludeResolution,
+        ),
+        (
+            "-if(unknown()).\n-endif.",
+            MacroContextError::ConditionalSelection,
+        ),
+    ] {
+        let (db, file) = fixture(&format!(
+            "-module(main).\nbefore() -> ok.\n{directive}\nafterwards() -> ok.\n-callback later() -> ok."
+        ));
+        let definitions = db.def_map_local(file).unwrap();
+        let expected_name = NameArity::new(Name::from_erlang_service("before"), 0);
+        let names: Vec<_> = definitions.functions().map(|(name, _)| name).collect();
+        assert_eq_expected!(vec![&expected_name], names);
+        assert!(!definitions.has_callbacks);
+        let expected_head_error = Some(ExpansionError::Context(expected_error.clone()));
+        assert_eq_expected!(expected_head_error, definitions.head_error);
+
+        let forms: Vec<_> = definitions.function_forms().collect();
+        let [before, after] = forms.as_slice() else {
+            panic!("expected both physical function forms, got {forms:?}");
+        };
+        assert!(before.parsed_expanded_form(&db).is_ok());
+        assert!(matches!(
+            after.parsed_expanded_form(&db),
+            Err(ExpansionError::Context(error)) if error == expected_error
+        ));
+    }
+}
+
+#[test]
+fn expanded_function_imports_follow_the_incoming_header_condition() {
+    use hir::NameArity;
+
+    let (db, file) = fixture(
+        r#"-module(main).
+-define(LEVEL, 1 + 2).
+-include("imports.hrl").
+check() -> garbage_collect().
+//- /app/src/imports.hrl
+-if(?LEVEL * 3 =:= 7).
+-import(erlang, [garbage_collect/0]).
+-compile({no_auto_import, [garbage_collect/1]}).
+-else.
+-import(other, [garbage_collect/0]).
+-endif.
+"#,
+    );
+    let imports = expanded_function_imports(&db, file).unwrap();
+    let name = Name::from_erlang_service("garbage_collect");
+    assert_eq_expected!(
+        Some(*known::erlang),
+        imports.module(NameArity::new(name, 0))
+    );
+    assert_eq_expected!(None, imports.module(NameArity::new(name, 1)));
+    assert_eq_expected!(
+        Some(*known::erlang),
+        imports.module(NameArity::new(name, 2))
+    );
+}
+
+#[test]
+fn guarded_self_include_can_add_imports_on_reentry() {
+    let (db, file) = fixture(
+        r#"-module(main).
+-include("imports.hrl").
+check() -> imported().
+//- /app/src/imports.hrl
+-ifndef(REENTERED).
+-define(REENTERED, true).
+-include("imports.hrl").
+-else.
+-import(other, [imported/0]).
+-endif.
+"#,
+    );
+    let imports = expanded_function_imports(&db, file).unwrap();
+    let name = Name::from_erlang_service("imported");
+    assert_eq_expected!(
+        Some(Name::from_erlang_service("other")),
+        imports.module(hir::NameArity::new(name, 0))
+    );
+    assert!(include_depth_errors(&db, file).unwrap().is_empty());
+}
+
+#[test]
 fn snapshots_before_forms_and_undef_removes_all_overloads() {
     let (db, file) = fixture(
         r#"-module(main).
@@ -244,14 +433,10 @@ fn equal_incoming_include_environments_reuse_header_analysis() {
     );
     let file = fixture.file_id();
     let context = file_macro_contexts(&db, file).unwrap();
-    let environment = Arc::new(
-        (*db.project_macro_environment(file))
-            .clone()
-            .for_expanded_forms(),
-    );
+    let environment = expanded_environment(&db, file, &context.values);
     assert!(Arc::ptr_eq(
         &context.analysis,
-        &db.file_preprocessor_analysis(file, environment)
+        &expanded_preprocessor_analysis(&db, InternedFileId::new(&db, file), environment)
     ));
     let mut included = context.form_list.includes();
     let (first, _) = included.next().unwrap();
@@ -259,8 +444,16 @@ fn equal_incoming_include_environments_reuse_header_analysis() {
     let first = context.analysis.include_env(first).unwrap();
     let second = context.analysis.include_env(second).unwrap();
     assert!(Arc::ptr_eq(
-        &db.file_preprocessor_analysis(fixture.files[1], first.clone()),
-        &db.file_preprocessor_analysis(fixture.files[1], second.clone())
+        &expanded_preprocessor_analysis(
+            &db,
+            InternedFileId::new(&db, fixture.files[1]),
+            first.clone(),
+        ),
+        &expanded_preprocessor_analysis(
+            &db,
+            InternedFileId::new(&db, fixture.files[1]),
+            second.clone(),
+        )
     ));
 }
 

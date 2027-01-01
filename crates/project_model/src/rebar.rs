@@ -366,7 +366,7 @@ impl RebarProject {
 impl Default for RebarProject {
     fn default() -> Self {
         RebarProject {
-            root: AbsPathBuf::assert("/".into()).normalize(),
+            root: crate::filesystem_root(),
             rebar_config: Default::default(),
         }
     }
@@ -375,7 +375,7 @@ impl Default for RebarProject {
 impl Default for RebarConfig {
     fn default() -> Self {
         RebarConfig {
-            config_file: AbsPathBuf::assert("/".into()).normalize(),
+            config_file: crate::filesystem_root(),
             profile: Default::default(),
         }
     }

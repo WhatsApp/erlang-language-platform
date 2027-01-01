@@ -142,13 +142,13 @@ pub(crate) fn print_attribute(body: &AttributeBody, form: &AnyAttribute) -> Stri
 pub(crate) fn print_function(body: &FunctionBody, strategy: Strategy) -> String {
     let mut out = String::new();
 
-    if let Some((_, clause)) = body.clauses.iter().next()
+    if let Some((_, clause)) = body.clauses().next()
         && let Some(na) = clause.name.clone()
     {
         write!(out, "function: {na}").ok();
     };
     let mut sep = "";
-    for (_idx, clause) in body.clauses.iter() {
+    for (_idx, clause) in body.clauses() {
         write!(out, "{sep}").unwrap();
         sep = ";";
         let fold_body = fold_body(strategy, &clause.body);
@@ -1761,8 +1761,10 @@ mod tests {
     use expect_test::Expect;
     use expect_test::expect;
 
+    use crate::InFile;
     use crate::Strategy;
     use crate::body::tree_print::print_form_list;
+    use crate::db::DefDatabase;
     use crate::fold::MacroStrategy;
     use crate::fold::ParenStrategy;
     use crate::test_db::TestDB;
@@ -1781,6 +1783,122 @@ mod tests {
         let (db, file_id) = TestDB::with_single_file(fixture);
         let pretty = print_form_list(&db, file_id, strategy);
         expect.assert_eq(pretty.trim_start());
+    }
+
+    #[track_caller]
+    fn check_function(fixture: &str, expect: Expect) {
+        let (db, file_id) = TestDB::with_single_file(fixture);
+        let def_map = db.def_map(file_id);
+        let mut functions = def_map.get_functions();
+        let (_, function) = functions
+            .next()
+            .expect("fixture should define one function");
+        assert!(
+            functions.next().is_none(),
+            "fixture should define one function"
+        );
+        let body = db.function_body(InFile::new(file_id, function.function_id));
+        expect.assert_eq(&body.tree_print(Strategy {
+            macros: MacroStrategy::Expand,
+            parens: ParenStrategy::InvisibleParens,
+        }));
+    }
+
+    #[test]
+    fn function_with_written_clauses() {
+        check_function(
+            r#"
+            p(a) -> first;
+            p(b) -> second.
+            "#,
+            expect![[r#"
+                function: p/1
+                Clause {
+                    pats
+                        Pat<0>:Literal(Atom('a')),
+                    guards
+                    exprs
+                        Expr<1>:Literal(Atom('first')),
+                };
+                Clause {
+                    pats
+                        Pat<0>:Literal(Atom('b')),
+                    guards
+                    exprs
+                        Expr<1>:Literal(Atom('second')),
+                }.
+            "#]],
+        );
+    }
+
+    #[test]
+    fn function_with_macro_generated_clauses() {
+        check_function(
+            r#"
+            -define(CLAUSES, p(a) -> first; p(b) -> second).
+            ?CLAUSES.
+            "#,
+            expect![[r#"
+                function: p/1
+                Clause {
+                    pats
+                        Pat<0>:Literal(Atom('a')),
+                    guards
+                    exprs
+                        Expr<1>:Literal(Atom('first')),
+                };
+                Clause {
+                    pats
+                        Pat<1>:Literal(Atom('b')),
+                    guards
+                    exprs
+                        Expr<3>:Literal(Atom('second')),
+                }.
+            "#]],
+        );
+    }
+
+    #[test]
+    fn function_with_written_and_macro_generated_clauses() {
+        check_function(
+            r#"
+            -define(MIDDLE, p(b) -> second; p(c) -> third).
+            p(a) -> first;
+            ?MIDDLE;
+            p(d) -> last.
+            "#,
+            expect![[r#"
+                function: p/1
+                Clause {
+                    pats
+                        Pat<0>:Literal(Atom('a')),
+                    guards
+                    exprs
+                        Expr<1>:Literal(Atom('first')),
+                };
+                Clause {
+                    pats
+                        Pat<0>:Literal(Atom('b')),
+                    guards
+                    exprs
+                        Expr<1>:Literal(Atom('second')),
+                };
+                Clause {
+                    pats
+                        Pat<1>:Literal(Atom('c')),
+                    guards
+                    exprs
+                        Expr<3>:Literal(Atom('third')),
+                };
+                Clause {
+                    pats
+                        Pat<0>:Literal(Atom('d')),
+                    guards
+                    exprs
+                        Expr<1>:Literal(Atom('last')),
+                }.
+            "#]],
+        );
     }
 
     #[test]

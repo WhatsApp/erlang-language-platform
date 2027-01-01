@@ -84,6 +84,51 @@ mod tests {
     }
 
     #[test]
+    fn top_level_macro_argument_variable_resolves_in_each_clause() {
+        check(
+            r#"
+//- /src/main.erl
+-module(main).
+-define(P(E),
+  p(a, X) -> E;
+%%     ^
+  p(b, X) -> E).
+%%     ^
+?P(~X).
+"#,
+        );
+    }
+
+    #[test]
+    fn top_level_macro_argument_variable_resolves_as_pattern_and_expression() {
+        check(
+            r#"
+//- /src/main.erl
+-module(main).
+-define(P(E),
+  p(a, E) -> ok;
+  p(b, X) -> E).
+%%     ^
+   ?P(~X).
+%%    ^
+"#,
+        );
+    }
+
+    #[test]
+    fn top_level_macro_argument_variable_deduplicates_the_same_source_binding() {
+        check(
+            r#"
+//- /src/main.erl
+-module(main).
+-define(P(E), p(a, E) -> ok; p(b, E) -> ok).
+   ?P(~X).
+%%    ^
+"#,
+        );
+    }
+
+    #[test]
     fn module_name() {
         check(
             r#"
@@ -4173,7 +4218,7 @@ foo() ->
             -module(main_SUITE).
 
             -export([all/0, groups/0]).
-            all() -> [{group, [], my_group}].
+            all() -> [{group, my_group}].
             groups() -> [{my_group, [], [my_tes~tcase]}].
             my_testcase(_Config) ->
          %% ^^^^^^^^^^^
@@ -4192,7 +4237,7 @@ foo() ->
             -module(main_SUITE).
 
             -export([all/0, groups/0]).
-            all() -> [{group, [], my_group}].
+            all() -> [{group, my_group}].
             groups() -> [{my_group, [], [my_tes~tcase]}].
          //- /src/my_testcase.erl
             -module(my_testcase).

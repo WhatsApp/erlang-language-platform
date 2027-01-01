@@ -14,13 +14,13 @@ The extension lives under [editors/code](https://github.com/WhatsApp/erlang-lang
 
 ### Try a build from CI
 
-Every CI run packages the extension, with ELP and its tools bundled, for each platform and OTP release. To try the extension of a pull request:
+Every CI run packages the extension, with ELP and its tools bundled: on Linux x64 for each supported OTP release, and on Apple silicon macOS and Windows for the latest one. To try the extension of a pull request:
 
-1. Open the run from the *Checks* tab of the pull request and download the artifact for your platform and OTP release from its *Artifacts* section, e.g. `elp-macos-aarch64-apple-darwin-otp-28.5.vsix`. The artifact is a zip file that contains `erlang-language-platform.vsix`.
+1. Open the run from the *Checks* tab of the pull request and download the artifact for your platform from its *Artifacts* section, e.g. `elp-macos-aarch64-apple-darwin-otp-29.2.vsix`. The artifact is a zip file that contains `erlang-language-platform.vsix`.
 2. Install it in a VS Code profile of its own, so that it doesn't replace the extension you use day to day:
 
 ```bash
-unzip elp-macos-aarch64-apple-darwin-otp-28.5.vsix.zip
+unzip elp-macos-aarch64-apple-darwin-otp-29.2.vsix.zip
 code --profile elp-test --install-extension erlang-language-platform.vsix --force
 ```
 
@@ -40,7 +40,7 @@ A CI build has the version in `editors/code/package.json`, which a release from 
 
 The end-to-end tests start VS Code with the extension and check its features on the test projects. They need the same tools as the extension, on the `PATH`: Erlang/OTP, `rebar3` and Buck2. Debugging tests also need OTP 28 or later, and are skipped on earlier releases.
 
-Build ELP [from source](../get-started/install.md#from-source) and put the binaries the extension bundles in `editors/code/bin`, as the *Package ... into VS Code Extension* steps of [ci.yml](https://github.com/WhatsApp/erlang-language-platform/blob/main/.github/workflows/ci.yml) do: at least `elp`, and `edb` from an [EDB release](https://github.com/WhatsApp/edb/releases) for the debugging tests. Then:
+Build ELP [from source](../get-started/install.md#from-source) and put the binaries the extension bundles in `editors/code/bin`, as the *Package ... into VS Code Extension* steps of the [package-extension](https://github.com/WhatsApp/erlang-language-platform/blob/main/.github/actions/package-extension/action.yml) action do: at least `elp`, and `edb` from an [EDB release](https://github.com/WhatsApp/edb/releases) for the debugging tests. Then:
 
 ```bash
 cd editors/code
@@ -48,7 +48,7 @@ npm install
 npm test
 ```
 
-`npm test` compiles the extension, downloads VS Code and runs the tests in three workspaces: `end_to_end` as a Buck2 project (`--label buck2`), `codegen_test` (`--label buck2-codegen`) and a copy of `end_to_end` as a rebar3 project (`--label rebar3`). To run only one of them, or only some tests:
+`npm test` compiles the extension, downloads VS Code and runs the tests in four workspaces: `end_to_end` as a Buck2 project (`--label buck2`), `codegen_test` (`--label buck2-codegen`), a copy of `end_to_end` as a rebar3 project (`--label rebar3`) and a copy of `end_to_end` configured with the `[build_info]` section of `.elp.toml` (`--label build-info`). To run only one of them, or only some tests:
 
 ```bash
 npx vscode-test --label buck2 --grep 'Run in REPL'

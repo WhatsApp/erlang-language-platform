@@ -109,29 +109,23 @@ pub(crate) fn inline_function(acc: &mut Assists, ctx: &AssistContext) -> Option<
             }
             for call in references {
                 let infile_ast_fun = InFile::new(fun.file.file_id, &ast_fun);
-                let function_body = ctx
-                    .db()
-                    .function_body(InFile::new(fun.file.file_id, fun.function_id));
+                let function = ctx
+                    .sema
+                    .to_function_body(InFile::new(fun.file.file_id, fun.function_id));
                 if ast_fun.len() == 1 {
                     if let Some(ast::FunctionOrMacroClause::FunctionClause(ast_clause)) =
                         ast_fun[0].clause()
-                        && let Some(clause) =
-                            function_body.clauses.iter().next().map(|(_, clause)| {
-                                InFunctionClauseBody::new(
-                                    &ctx.sema,
-                                    clause.clone(),
-                                    InFile::new(fun.file.file_id, function_body.clause_ids[0]),
-                                    None,
-                                    (),
-                                )
-                            })
+                        && let Some(clause) = function
+                            .clauses()
+                            .next()
+                            .map(|(clause_id, _)| function.in_clause(clause_id))
                         && let Some((range, replacement)) = inline_single_function_clause(
                             &ctx.sema,
                             file_id,
                             &infile_ast_fun,
                             &ast_clause,
                             &call,
-                            &clause,
+                            clause,
                         )
                     {
                         builder.replace(range, replacement)
@@ -478,7 +472,7 @@ fn param_substitution(mvar: &ast::Name, val: &ast::Expr) -> bool {
 fn has_vars_in_clause(sema: &Semantic, file_id: FileId, fun_clause: &ast::FunctionClause) -> bool {
     let has_vars = || -> Option<bool> {
         let ast_expr = fun_clause.body()?.exprs().next()?;
-        let vars = sema.find_vars_in_clause_ast(&InFile::new(file_id, &ast_expr))?;
+        let vars = sema.find_vars_in_form_ast(&InFile::new(file_id, &ast_expr))?;
         Some(!vars.is_empty())
     }();
 
@@ -738,39 +732,22 @@ fn is_safe(ctx: &AssistContext, fun: &FunctionDef, references: &[ast::Call]) -> 
         fun: &FunctionDef,
         references: &[ast::Call],
     ) -> Option<bool> {
-        let function_body = ctx
-            .db()
-            .function_body(InFile::new(fun.file.file_id, fun.function_id));
-        let fun_vars = function_body
-            .clauses
-            .iter()
-            .filter_map(|(_, clause)| {
-                ScopeAnalysis::clause_vars_in_scope(
-                    &ctx.sema,
-                    &InFunctionClauseBody::new(
-                        &ctx.sema,
-                        clause.clone(),
-                        InFile::new(fun.file.file_id, function_body.clause_ids[0]),
-                        None,
-                        (),
-                    ),
-                )
+        let function = ctx
+            .sema
+            .to_function_body(InFile::new(fun.file.file_id, fun.function_id));
+        let fun_vars = function
+            .clauses()
+            .filter_map(|(clause_id, _)| {
+                ScopeAnalysis::clause_vars_in_scope(&ctx.sema, function.in_clause(clause_id))
             })
             .fold(FxHashSet::default(), move |mut acc, new: FxHashSet<Var>| {
                 acc.extend(new);
                 acc
             });
-        let simple_param_vars = function_body
-            .clauses
-            .iter()
-            .filter_map(|(_, clause)| {
-                simple_param_vars(&InFunctionClauseBody::new(
-                    &ctx.sema,
-                    clause.clone(),
-                    InFile::new(fun.file.file_id, function_body.clause_ids[0]),
-                    None,
-                    clause,
-                ))
+        let simple_param_vars = function
+            .clauses()
+            .filter_map(|(clause_id, clause)| {
+                simple_param_vars(&function.in_clause(clause_id).with_value(clause.as_ref()))
             })
             .fold(FxHashSet::default(), move |mut acc, new: FxHashSet<Var>| {
                 acc.extend(new);
@@ -781,42 +758,24 @@ fn is_safe(ctx: &AssistContext, fun: &FunctionDef, references: &[ast::Call]) -> 
         // At each call site, check that no param clashes with the fun_vars.
         let file_id = ctx.file_id();
         let ok = references.iter().all(|call| {
-            // clause_vars is all the top-level vars in the function
-            // clause containing the call, before and after it, at the
-            // top level.
-
             let expr = ast::Expr::Call(call.clone());
-            let clause_vars = || -> Option<FxHashSet<Var>> {
-                let call_function = ctx.sema.to_expr(InFile::new(ctx.file_id(), &expr))?;
-                ScopeAnalysis::clause_vars_in_scope(&ctx.sema, &call_function.with_value(()))
-            }()
-            .unwrap_or_default();
+            let Some(call) = ctx.sema.to_expr(InFile::new(file_id, &expr)) else {
+                return false;
+            };
+            let resolver = call.resolver();
+            let Some(scope) = resolver.scope_for_expr(call.value) else {
+                return false;
+            };
 
             // We also need to check in the actual scope we are
             // currently in. e.g. a catch clause, where vars are not exported
-            if let Some(mut vars) = call_vars_in_scope(&ctx.sema, file_id, call) {
-                vars.extend(clause_vars.iter());
-                vars.intersection(&fun_vars).count() == 0
-            } else {
-                false
-            }
+            let mut vars = resolver.all_vars_in_scope(scope);
+            vars.extend(call.vars_for_edit().unwrap_or_default());
+            vars.is_disjoint(&fun_vars)
         });
         Some(ok)
     }
     check_is_safe(ctx, fun, references).unwrap_or(false)
-}
-
-fn call_vars_in_scope(
-    sema: &Semantic,
-    file_id: FileId,
-    call: &ast::Call,
-) -> Option<FxHashSet<Var>> {
-    let resolver = sema.function_clause_resolver(file_id, call.syntax())?;
-    let call_expr_id =
-        resolver.expr_id_ast(InFile::new(file_id, &ast::Expr::Call(call.clone())))?;
-    let scope = resolver.value.scope_for_expr(call_expr_id)?;
-    let vars = resolver.value.all_vars_in_scope(scope);
-    Some(vars)
 }
 
 // ---------------------------------------------------------------------
@@ -1741,6 +1700,24 @@ mod tests {
                 X = 1,
                 Y = 2,
                 (A + 1) * (B + Y).
+              "#,
+        )
+    }
+
+    #[test]
+    fn test_inline_function_check_variable_name_clash_in_later_clause() {
+        cov_mark::check!(inline_function_is_safe);
+        check_assist_not_applicable(
+            inline_function,
+            r#"
+              foo(X) ->
+                X = 1,
+                b~az(X).
+
+              baz(0) -> 0;
+              baz(B) ->
+                X = 2,
+                B + X.
               "#,
         )
     }

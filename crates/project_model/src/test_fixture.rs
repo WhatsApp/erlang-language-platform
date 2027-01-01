@@ -45,7 +45,8 @@
 //!
 //! Use `macros:[TEST,{VALUE,"A + B"}]` on a file's metadata line to set
 //! external macros for its app. Bare names are flags, and `{Name, Value}`
-//! pairs provide literal Erlang values.
+//! pairs provide literal Erlang values. `{Name, Value, redefine}` sets a
+//! predefined macro explicitly.
 //!
 //! Certain diagnostics (e.g. Common Test) need to operate on the filesystem directly.
 //! The default behaviour (`scratch_buffer:false`) uses the in-memory representation of the file system.
@@ -86,6 +87,7 @@
 //! ```
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::fs::File;
 use std::io::Write;
@@ -101,7 +103,6 @@ use elp_syntax::ast::ExprMax;
 use elp_syntax::ast::MapOp;
 use elp_syntax::ast::UnaryOp;
 use elp_syntax::unescape::unescape_string;
-use paths::AbsPath;
 use paths::AbsPathBuf;
 use paths::Utf8Path;
 use paths::Utf8PathBuf;
@@ -114,8 +115,47 @@ use url::Url;
 use crate::AppName;
 use crate::AppType;
 use crate::ProjectAppData;
+use crate::filesystem_root;
 use crate::otp::Otp;
+use crate::slash_separated_path;
 use crate::temp_dir::TempDir;
+
+/// The absolute path a `/`-rooted test path stands for: the same path below
+/// [`filesystem_root`], which is on drive `C:` on Windows, where a path
+/// without a drive is not absolute. A path that is already absolute, such as
+/// one in a temporary directory, stays as it is.
+pub fn fixture_abs_path(path: &str) -> AbsPathBuf {
+    if Utf8Path::new(path).is_absolute() {
+        return AbsPathBuf::assert(Utf8PathBuf::from(path));
+    }
+    path.split('/')
+        .filter(|component| !component.is_empty())
+        .fold(filesystem_root(), |dir, component| dir.join(component))
+}
+
+/// The `/`-rooted spelling of a path below [`filesystem_root`], the inverse
+/// of [`fixture_abs_path`], for test output that is the same on every
+/// platform. Other paths stay as they are.
+pub fn fixture_display_path(path: impl fmt::Display) -> String {
+    let path = path.to_string();
+    match Utf8Path::new(&path).strip_prefix(filesystem_root()) {
+        Ok(relative) => format!("/{}", slash_separated_path(relative)),
+        Err(_) => path,
+    }
+}
+
+/// [`fixture_display_path`] for the fixture paths in the `{:#?}` output of a
+/// value.
+pub fn fixture_display_debug(debug: &str) -> String {
+    if !cfg!(windows) {
+        return debug.to_string();
+    }
+    // `{:?}` escapes the separators: the root starts `"C:\\` in the output.
+    let root = format!("{:?}", filesystem_root().as_str());
+    debug
+        .replace(root.trim_end_matches('"'), "\"/")
+        .replace(r"\\", "/")
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Fixture {
@@ -350,7 +390,7 @@ impl FixtureWithProjectMeta {
         let (path, mut remaining) = split_meta_word(meta);
         let path = path.to_string();
         assert!(
-            path.starts_with('/'),
+            path.starts_with('/') || Utf8Path::new(&path).is_absolute(),
             "fixture path does not start with `/`: {path:?}"
         );
 
@@ -383,11 +423,10 @@ impl FixtureWithProjectMeta {
                 .unwrap_or_else(|| panic!("invalid meta line: {meta:?}"));
             match key {
                 "app" => app_name = Some(AppName(value.to_string())),
-                "include_path" => include_dirs
-                    .push(AbsPath::assert(&Utf8PathBuf::from(value.to_string())).normalize()),
+                "include_path" => include_dirs.push(fixture_abs_path(value).normalize()),
                 "otp_app" => {
                     // We have an app directory, the OTP lib dir is its parent
-                    let path = AbsPathBuf::assert(Utf8PathBuf::from(value.to_string()));
+                    let path = fixture_abs_path(value);
                     let lib_dir = path.parent().unwrap().normalize();
                     let versioned_name = path.file_name().unwrap();
                     let app = ProjectAppData::otp_app_data(versioned_name, &path);
@@ -436,10 +475,10 @@ impl FixtureWithProjectMeta {
             (Some(otp), app)
         } else {
             // Try inferring dir - parent once to get to ./src, parent twice to get to app root
-            let dir = AbsPath::assert(Utf8Path::new(&path)).parent().unwrap();
+            let abs_path = fixture_abs_path(&path);
+            let dir = abs_path.parent().unwrap();
             let dir = dir.parent().unwrap_or(dir).normalize();
             let app_name = app_name.unwrap_or(AppName("test-fixture".to_string()));
-            let abs_path = AbsPathBuf::assert(Utf8PathBuf::from(path.clone()));
             let mut src_dirs = vec![];
             if let Some(ext) = abs_path.extension()
                 && ext == "erl"
@@ -516,12 +555,20 @@ fn fixture_macro(expr: Expr) -> Option<Term> {
     match expr {
         Expr::ExprMax(ExprMax::Tuple(tuple)) => {
             let mut items = tuple.expr();
-            let name = fixture_macro_name(items.next()?)?;
-            let value = fixture_macro_value(items.next()?)?;
-            if items.next().is_some() {
-                return None;
+            let mut elements = vec![
+                fixture_macro_name(items.next()?)?,
+                fixture_macro_value(items.next()?)?,
+            ];
+            if let Some(marker) = items.next() {
+                let marker = fixture_macro_value(marker)?;
+                if !matches!(&marker, Term::Atom(atom) if atom.name == "redefine")
+                    || items.next().is_some()
+                {
+                    return None;
+                }
+                elements.push(marker);
             }
-            Some(eetf::Tuple::from(vec![name, value]).into())
+            Some(eetf::Tuple::from(elements).into())
         }
         expr => fixture_macro_name(expr),
     }
@@ -1459,8 +1506,6 @@ mod tests {
     use eetf::Term;
     use elp_base_db::assert_eq_expected;
     use expect_test::expect;
-    use paths::AbsPath;
-    use paths::Utf8PathBuf;
 
     use super::FixtureWithProjectMeta;
     use crate::AppName;
@@ -1468,6 +1513,8 @@ mod tests {
     use crate::test_fixture::contains_annotation;
     use crate::test_fixture::extract_annotations;
     use crate::test_fixture::extract_tags;
+    use crate::test_fixture::fixture_abs_path;
+    use crate::test_fixture::fixture_display_debug;
     use crate::test_fixture::remove_annotations;
     use crate::test_fixture::render_annotations;
 
@@ -1594,7 +1641,7 @@ bar() -> ok.
 
         let app_data = &parsed[0].app_data;
         assert_eq!(
-            vec![AbsPath::assert(&Utf8PathBuf::from("/include")).normalize()],
+            vec![fixture_abs_path("/include").normalize()],
             app_data.include_dirs
         );
         let meta0 = &parsed[0];
@@ -1641,7 +1688,7 @@ bar() -> ok.
                 is_test_target: None,
                 is_buck_generated: None,
             }"#]]
-        .assert_eq(format!("{:#?}", meta0.app_data).as_str());
+        .assert_eq(&fixture_display_debug(&format!("{:#?}", meta0.app_data)));
     }
 
     #[test]
@@ -2065,7 +2112,7 @@ foo() -> ok.
     fn parse_fixture_macros_with_values_and_other_metadata() {
         let fixture = FixtureWithProjectMeta::parse(
             r#"
-//- /src/foo.erl macros:[DEBUG, {VALUE, {ok, "text ] with, spaces"}}] app:my_app
+//- /src/foo.erl macros:[DEBUG, {VALUE, {ok, "text ] with, spaces"}}, {MACHINE, chosen, redefine}] app:my_app
 -module(foo).
 "#,
         );
@@ -2078,6 +2125,12 @@ foo() -> ok.
         let expected_macros = vec![
             Term::from(eetf::Atom::from("DEBUG")),
             eetf::Tuple::from(vec![eetf::Atom::from("VALUE").into(), value.into()]).into(),
+            eetf::Tuple::from(vec![
+                eetf::Atom::from("MACHINE").into(),
+                eetf::Atom::from("chosen").into(),
+                eetf::Atom::from("redefine").into(),
+            ])
+            .into(),
         ];
         assert_eq_expected!(expected_macros, app.macros);
     }

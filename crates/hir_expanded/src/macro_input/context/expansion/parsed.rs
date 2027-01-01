@@ -13,15 +13,91 @@
 
 use elp_syntax::Parse;
 use elp_syntax::SyntaxNode;
+use hir::ExpandedBodySourceMap;
+use hir::ExpandedClauseOrdinal;
+use hir::ExpandedTextRange;
+use hir::ExprId;
+use hir::FunctionClauseBody;
 
 use super::*;
 
-/// The complete parse of one successful expansion, without its transient tokens.
+/// A complete, macro-free parse of one expanded form, without its transient tokens.
 #[derive(Clone, Debug)]
 pub struct ParsedExpandedForm<'db> {
     pub(super) db: &'db Database,
     pub(super) form: InFile<FormId<ast::Form>>,
     pub(super) data: &'db ParsedData,
+}
+
+/// A clause arena with projection through the parse that supplied its source.
+pub struct ExpandedFunctionClause<'form, 'db> {
+    parsed: &'form ParsedExpandedForm<'db>,
+    clause: &'db FunctionClauseBody,
+    source_map: &'db ExpandedBodySourceMap,
+}
+
+impl ExpandedFunctionClause<'_, '_> {
+    /// Shared HIR for this clause, whose expression IDs are local to this arena.
+    pub fn body(&self) -> &FunctionClauseBody {
+        self.clause
+    }
+
+    /// Project the span of one expression, or the span from it to another.
+    pub fn project_expr(
+        &self,
+        expr: ExprId,
+        end: Option<ExprId>,
+        purpose: SourceRangePurpose,
+    ) -> Result<Option<FileRange>, ExpansionError> {
+        let Some(start) = self.source_map.expr_range(expr) else {
+            return Ok(None);
+        };
+        let range = match end {
+            Some(end) => {
+                let Some(end) = self.source_map.expr_range(end) else {
+                    return Ok(None);
+                };
+                start.cover(end)
+            }
+            None => start,
+        };
+        self.parsed.projection().expanded_range(range, purpose)
+    }
+}
+
+#[salsa::tracked]
+fn expanded_function_clauses(
+    db: &dyn DefDatabase,
+    fid: InternedFileId,
+    form: FormId<ast::Form>,
+) -> Result<Vec<(FunctionClauseBody, ExpandedBodySourceMap)>, ExpansionError> {
+    let file_id = fid.file_id(db);
+    let data = parse_expanded_form(db, file_id, form)?;
+    let imports = expanded_function_imports(db, file_id)?;
+    let tree = data.parse.tree();
+    let clauses = tree
+        .forms_only()
+        .enumerate()
+        .map(|(ordinal, declaration)| {
+            let ast::Form::FunDecl(declaration) = declaration else {
+                return Err(ExpansionError::ExpandedSyntax);
+            };
+            let Some(ast::FunctionOrMacroClause::FunctionClause(clause)) = declaration.clause()
+            else {
+                return Err(ExpansionError::ExpandedSyntax);
+            };
+            Ok(FunctionClauseBody::from_expanded_clause(
+                InFile::new(file_id, form),
+                ExpandedClauseOrdinal::new(ordinal),
+                &clause,
+                &imports,
+            ))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if clauses.is_empty() {
+        return Err(ExpansionError::ExpandedSyntax);
+    }
+    Ok(clauses)
 }
 
 #[derive(Debug, PartialEq)]
@@ -31,6 +107,12 @@ pub(super) struct ParsedData {
     runs: Vec<OriginRun>,
     origins: Vec<Origin>,
     sources: Vec<InFile<FormId<ast::Form>>>,
+}
+
+impl ParsedData {
+    pub(super) fn tree(&self) -> ast::SourceFile {
+        self.parse.tree()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +148,7 @@ pub enum MacroBoundaryKind {
 pub struct MacroBoundary<'form> {
     owner: &'form ExpansionProvenance,
     kind: MacroBoundaryKind,
-    expansion: usize,
+    expansion: ExpansionIndex,
     virtual_ranges: Vec<TextRange>,
 }
 
@@ -85,7 +167,7 @@ impl<'form> MacroBoundary<'form> {
     /// The outermost written call containing this boundary's expansion.
     pub fn outermost(&self) -> ExpansionId<'form> {
         let mut index = self.expansion;
-        while let Some(parent) = self.owner.expansions[index].parent {
+        while let Some(parent) = self.owner.expansions[index.0].parent {
             index = parent;
         }
         ExpansionId {
@@ -99,11 +181,39 @@ impl<'form> MacroBoundary<'form> {
     }
 
     fn written(&self) -> Option<PhysicalSource> {
-        let expansion = &self.owner.expansions[self.expansion];
+        let expansion = &self.owner.expansions[self.expansion.0];
         match self.kind {
             MacroBoundaryKind::Call => Some(expansion.source),
             MacroBoundaryKind::Argument(index) => expansion.arguments.get(index).copied().flatten(),
         }
+    }
+}
+
+/// Call and argument boundaries collected once for an analysis of a parsed form.
+pub struct MacroBoundaryIndex<'form> {
+    parsed: &'form ParsedExpandedForm<'form>,
+    boundaries: Vec<MacroBoundary<'form>>,
+    indices: FxHashMap<(ExpansionIndex, MacroBoundaryKind), usize>,
+}
+
+impl<'form> MacroBoundaryIndex<'form> {
+    /// Whether the form has any written macro boundaries.
+    pub fn is_empty(&self) -> bool {
+        self.boundaries.is_empty()
+    }
+
+    /// The boundary whose immediate expansion emitted the token covering `range`.
+    pub fn immediate_boundary(&self, range: TextRange) -> Option<&MacroBoundary<'form>> {
+        let key = self.parsed.immediate_boundary_key(range)?;
+        Some(&self.boundaries[*self.indices.get(&key)?])
+    }
+
+    /// Contiguous occurrences; argument occurrences split at surrounding text.
+    pub fn occurrence_ranges(
+        &self,
+        boundary: &MacroBoundary<'_>,
+    ) -> Result<Vec<TextRange>, ExpansionError> {
+        self.parsed.occurrence_ranges(boundary)
     }
 }
 
@@ -154,6 +264,18 @@ fn parse_expanded_form_interned(
     let mut source_indices = FxHashMap::default();
     let mut offset = TextSize::from(0);
     for token in &expanded.tokens {
+        // A question mark is only legal in macro-free syntax as part of `:?`.
+        if token.kind == SyntaxKind::ANON_QMARK
+            && !data
+                .parse
+                .syntax_node()
+                .token_at_offset(offset)
+                .right_biased()
+                .and_then(|token| token.parent())
+                .is_some_and(|parent| parent.kind() == SyntaxKind::DYN_PATTERN_MARKER)
+        {
+            return Err(ExpansionError::ExpandedSyntax);
+        }
         let next_origin = u32::try_from(data.origins.len()).expect("origin indices fit in u32");
         let origin = *origin_indices
             .entry(token.origin.clone())
@@ -208,9 +330,26 @@ fn parse_expanded_form_interned(
     Ok(data)
 }
 
-impl ParsedExpandedForm<'_> {
+impl<'db> ParsedExpandedForm<'db> {
     pub fn syntax(&self) -> SyntaxNode {
         self.data.parse.syntax_node()
+    }
+
+    /// Lower every clause of this physical function form, including clauses generated by macros.
+    pub fn function_clauses(
+        &self,
+    ) -> Result<impl Iterator<Item = ExpandedFunctionClause<'_, 'db>>, ExpansionError> {
+        let fid = InternedFileId::new(self.db, self.form.file_id);
+        let clauses = expanded_function_clauses(self.db, fid, self.form.value)
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok(clauses
+            .iter()
+            .map(|(clause, source_map)| ExpandedFunctionClause {
+                parsed: self,
+                clause,
+                source_map,
+            }))
     }
 
     fn run_range(&self, index: usize) -> TextRange {
@@ -233,7 +372,13 @@ impl ParsedExpandedForm<'_> {
         let selected = first.zip(last).map_or(range, |(first, last)| {
             TextRange::new(first.text_range().start(), last.text_range().end())
         });
-        let range = selected;
+        self.origins_in_range(selected)
+    }
+
+    fn origins_in_range(
+        &self,
+        range: TextRange,
+    ) -> impl Iterator<Item = (TextRange, OriginView<'_>)> {
         let start = self
             .data
             .runs
@@ -270,10 +415,22 @@ impl ParsedExpandedForm<'_> {
 
     /// Every written call/argument boundary and its virtual occurrences.
     pub fn boundaries(&self) -> Vec<MacroBoundary<'_>> {
+        self.boundary_index().boundaries
+    }
+
+    /// Prepare repeated boundary lookups without rebuilding the form's boundaries.
+    pub fn boundary_index(&self) -> MacroBoundaryIndex<'_> {
         let data = &self.data.provenance;
-        let mut boundaries: Vec<MacroBoundary<'_>> = Vec::new();
-        let mut indices = FxHashMap::default();
-        for (expansion, recorded) in data.expansions.iter().enumerate() {
+        let mut index = MacroBoundaryIndex {
+            parsed: self,
+            boundaries: Vec::new(),
+            indices: FxHashMap::default(),
+        };
+        if data.expansions.is_empty() {
+            return index;
+        }
+        for (position, recorded) in data.expansions.iter().enumerate() {
+            let expansion = ExpansionIndex(position);
             let kinds = std::iter::once(MacroBoundaryKind::Call).chain(
                 recorded
                     .arguments
@@ -284,8 +441,10 @@ impl ParsedExpandedForm<'_> {
                     }),
             );
             for kind in kinds {
-                indices.insert((expansion, kind), boundaries.len());
-                boundaries.push(MacroBoundary {
+                index
+                    .indices
+                    .insert((expansion, kind), index.boundaries.len());
+                index.boundaries.push(MacroBoundary {
                     owner: data,
                     kind,
                     expansion,
@@ -294,8 +453,8 @@ impl ParsedExpandedForm<'_> {
             }
         }
         let mut add = |expansion, kind, range| {
-            if let Some(&index) = indices.get(&(expansion, kind)) {
-                push_virtual_range(&mut boundaries[index].virtual_ranges, range);
+            if let Some(&position) = index.indices.get(&(expansion, kind)) {
+                push_virtual_range(&mut index.boundaries[position].virtual_ranges, range);
             }
         };
         for (range, token) in self.origins(self.syntax().text_range()) {
@@ -303,14 +462,14 @@ impl ParsedExpandedForm<'_> {
                 let mut ancestor = Some(immediate);
                 while let Some(expansion) = ancestor {
                     add(expansion, MacroBoundaryKind::Call, range);
-                    ancestor = data.expansions[expansion].parent;
+                    ancestor = data.expansions[expansion.0].parent;
                 }
             }
             for &(expansion, argument) in &*data.memberships[token.membership.0 as usize] {
                 add(expansion, MacroBoundaryKind::Argument(argument), range);
             }
         }
-        boundaries
+        index
     }
 
     /// Contiguous occurrences; argument occurrences split at surrounding text.
@@ -319,7 +478,7 @@ impl ParsedExpandedForm<'_> {
         boundary: &MacroBoundary<'_>,
     ) -> Result<Vec<TextRange>, ExpansionError> {
         self.owns(boundary)?;
-        if boundary.kind == MacroBoundaryKind::Call {
+        let MacroBoundaryKind::Argument(argument) = boundary.kind else {
             return Ok(boundary
                 .virtual_ranges
                 .first()
@@ -327,31 +486,14 @@ impl ParsedExpandedForm<'_> {
                 .map(|(first, last)| TextRange::new(first.start(), last.end()))
                 .into_iter()
                 .collect());
-        }
-        let separators: Vec<_> = self
-            .syntax()
-            .descendants_with_tokens()
-            .filter_map(|element| element.into_token())
-            .filter(|token| !token.kind().is_trivia())
-            .map(|token| token.text_range())
-            .filter(|&range| {
-                self.origins(range).any(|(_, token)| {
-                    !self.data.provenance.memberships[token.membership.0 as usize].contains(&(
-                        boundary.expansion,
-                        match boundary.kind {
-                            MacroBoundaryKind::Argument(argument) => argument,
-                            MacroBoundaryKind::Call => unreachable!(),
-                        },
-                    ))
-                })
-            })
-            .collect();
+        };
+        let argument = (boundary.expansion, argument);
         Ok(boundary.virtual_ranges.iter().fold(
             Vec::new(),
             |mut occurrences: Vec<TextRange>, &range| {
                 if let Some(previous) = occurrences.last_mut() {
                     let gap = TextRange::new(previous.end(), range.start());
-                    if !separators.iter().any(|token| gap.contains_range(*token)) {
+                    if !self.has_argument_separator(gap, argument) {
                         *previous = TextRange::new(previous.start(), range.end());
                         return occurrences;
                     }
@@ -362,9 +504,34 @@ impl ParsedExpandedForm<'_> {
         ))
     }
 
+    fn has_argument_separator(&self, gap: TextRange, argument: (ExpansionIndex, usize)) -> bool {
+        let first = self.syntax().token_at_offset(gap.start()).right_biased();
+        std::iter::successors(first, |token| token.next_token())
+            .take_while(|token| token.text_range().end() <= gap.end())
+            .any(|token| {
+                let range = token.text_range();
+                !token.kind().is_trivia()
+                    && gap.contains_range(range)
+                    && self.origins_in_range(range).any(|(_, origin)| {
+                        !self.data.provenance.memberships[origin.membership.0 as usize]
+                            .contains(&argument)
+                    })
+            })
+    }
+
     /// The boundary whose immediate expansion emitted the token covering `range`.
     pub fn immediate_boundary(&self, range: TextRange) -> Option<MacroBoundary<'_>> {
-        let (expansion, kind) = self.origins(range).find_map(|(token_range, token)| {
+        let key = self.immediate_boundary_key(range)?;
+        let index = self.boundary_index();
+        let position = *index.indices.get(&key)?;
+        index.boundaries.into_iter().nth(position)
+    }
+
+    fn immediate_boundary_key(
+        &self,
+        range: TextRange,
+    ) -> Option<(ExpansionIndex, MacroBoundaryKind)> {
+        self.origins(range).find_map(|(token_range, token)| {
             token_range.contains_range(range).then_some(())?;
             let expansion = token.origin.expansion()?;
             let kind = match token.origin {
@@ -372,10 +539,7 @@ impl ParsedExpandedForm<'_> {
                 _ => MacroBoundaryKind::Call,
             };
             Some((expansion, kind))
-        })?;
-        self.boundaries()
-            .into_iter()
-            .find(|boundary| boundary.expansion == expansion && boundary.kind == kind)
+        })
     }
 
     /// Whether `range` contains definition text of the boundary's expansion.
@@ -422,6 +586,14 @@ impl ParsedProjection<'_> {
         self.physical(self.parsed.data.provenance.display_source(id.index))
     }
 
+    fn expanded_range(
+        &self,
+        range: ExpandedTextRange,
+        purpose: SourceRangePurpose,
+    ) -> Result<Option<FileRange>, ExpansionError> {
+        self.range(range.into_text_range(), purpose)
+    }
+
     /// Display falls back to the outermost written call. Exact needs one complete
     /// verbatim use-site segment of direct or argument text in the owning form;
     /// definition text is observable through token sources, not here.
@@ -454,9 +626,11 @@ impl ParsedProjection<'_> {
             match token.origin {
                 Origin::Direct | Origin::Argument { .. } => {}
                 Origin::Definition(_) => use_site = false,
-                Origin::Flag(_) | Origin::Stringified { .. } | Origin::Separator => {
-                    verbatim = false
-                }
+                Origin::Flag(_)
+                | Origin::Configured(_)
+                | Origin::BuiltIn { .. }
+                | Origin::Stringified { .. }
+                | Origin::Separator => verbatim = false,
             }
             let Some(source) = token.source else {
                 continue;
@@ -543,7 +717,7 @@ impl ParsedProjection<'_> {
                         called
                     } else {
                         let called =
-                            is_within(self.parsed.data.provenance.expansions[expansion].source)?;
+                            is_within(self.parsed.data.provenance.expansions[expansion.0].source)?;
                         call_is_within.insert(expansion, called);
                         called
                     }

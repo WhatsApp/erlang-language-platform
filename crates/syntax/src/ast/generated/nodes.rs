@@ -934,6 +934,39 @@ impl std::fmt::Display for CaseExpr {
 }
 #[doc = r" Via NodeType::Node 2 struct inner"]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CastType {
+    pub(crate) syntax: SyntaxNode,
+}
+impl CastType {
+    pub fn ty(&self) -> Option<Expr> {
+        support::child(&self.syntax, 0usize)
+    }
+}
+#[doc = r" Via NodeType::Node 2 struct"]
+impl AstNode for CastType {
+    fn can_cast(kind: SyntaxKind) -> bool {
+        kind == CAST_TYPE
+    }
+    #[doc = r" Via field_casts"]
+    fn cast(syntax: SyntaxNode) -> Option<Self> {
+        if Self::can_cast(syntax.kind()) {
+            Some(Self { syntax })
+        } else {
+            None
+        }
+    }
+    fn syntax(&self) -> &SyntaxNode {
+        &self.syntax
+    }
+}
+#[doc = r" Via NodeType::Node 2 display"]
+impl std::fmt::Display for CastType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self.syntax(), f)
+    }
+}
+#[doc = r" Via NodeType::Node 2 struct inner"]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CatchClause {
     pub(crate) syntax: SyntaxNode,
 }
@@ -4983,6 +5016,9 @@ pub struct ParenExpr {
 }
 impl ParenExpr {
     pub fn expr(&self) -> Option<Expr> {
+        support::child(&self.syntax, 0usize)
+    }
+    pub fn cast_type(&self) -> Option<CastType> {
         support::child(&self.syntax, 0usize)
     }
 }

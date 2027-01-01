@@ -31,9 +31,7 @@ use elp_ide_db::elp_base_db::FileRange;
 use hir::AnyExpr;
 use hir::Expr;
 use hir::Semantic;
-use hir::Strategy;
 use hir::fold::MacroStrategy;
-use hir::fold::ParenStrategy;
 
 use crate::diagnostics::DiagnosticCode;
 use crate::diagnostics::GenericLinter;
@@ -41,6 +39,7 @@ use crate::diagnostics::GenericLinterMatchContext;
 use crate::diagnostics::Linter;
 use crate::diagnostics::LinterContext;
 use crate::diagnostics::Severity;
+use crate::diagnostics::for_each_lowered_clause_node;
 
 pub(crate) struct MutableVariableLinter;
 
@@ -74,14 +73,10 @@ impl GenericLinter for MutableVariableLinter {
             .get_function_clauses()
             .for_each(|(_, def)| {
                 if let Some(bound_vars) = bound_vars_by_function.get(&def.function_clause_id) {
-                    let in_clause = def.in_clause(sema, def);
-                    in_clause.fold_clause(
-                        Strategy {
-                            macros: MacroStrategy::Expand,
-                            parens: ParenStrategy::InvisibleParens,
-                        },
-                        (),
-                        &mut |acc, ctx| {
+                    for_each_lowered_clause_node(
+                        &def.in_clauses(sema, def),
+                        MacroStrategy::Expand,
+                        |in_clause, ctx| {
                             if let AnyExpr::Expr(Expr::Match { lhs: _, rhs }) = ctx.item
                                 && let Expr::Match { lhs, rhs: _ } = &in_clause[rhs]
                                 && bound_vars.contains(lhs)
@@ -95,8 +90,7 @@ impl GenericLinter for MutableVariableLinter {
                                     },
                                     context: (),
                                 });
-                            };
-                            acc
+                            }
                         },
                     );
                 }
@@ -111,6 +105,20 @@ pub(crate) static LINTER: MutableVariableLinter = MutableVariableLinter;
 mod tests {
 
     use crate::tests::check_diagnostics;
+
+    #[test]
+    fn mutable_variable_in_later_clause_of_macro_generated_function() {
+        check_diagnostics(
+            r#"
+//- /src/test.erl
+-module(test).
+-define(P, p(a) -> ok; p(b) -> Zero = 0, One = 1, Result = One = Zero, Result).
+%%                                                ^^^^^^^^^^^^^^^^^^^ error: W0005: Possible mutable variable bug
+%%                                                                  | 💡 <suppression>
+?P.
+"#,
+        );
+    }
 
     #[test]
     fn mutable_variable_1() {

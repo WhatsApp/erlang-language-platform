@@ -163,6 +163,7 @@ mod tests {
     use crate::LineEndings;
     use crate::SourceDatabase;
     use crate::assert_eq_expected;
+    use crate::fixture::fixture_vfs_path;
     use crate::test_db::TestDB;
 
     fn fixture_vfs_path(path: &str) -> VfsPath {

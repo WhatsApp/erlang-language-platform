@@ -123,7 +123,7 @@ pub(crate) fn function_clause_implicit_calls_inner(
     fid: crate::InternedInFileFunctionClause,
 ) -> Arc<Vec<ImplicitCall>> {
     let clause_id = fid.value(db);
-    let clause = db.function_clause_body(clause_id);
+    let clause = db.function_form_body(clause_id).first_clause();
     let Some(function) = &clause.name else {
         return Arc::default();
     };
@@ -174,7 +174,7 @@ pub(crate) fn reference(
             if calls.is_empty() {
                 return None;
             }
-            let (clause, source_map) = sema.db.function_clause_body_with_source(clause_id);
+            let (clause, source_map) = sema.db.function_form_body_with_source(clause_id);
             (calls, clause.body.clone(), source_map)
         }
         FormIdx::PPDirective(directive) => {
@@ -352,7 +352,7 @@ fn uses_state_functions(db: &dyn DefDatabase, file_id: FileId) -> bool {
         return false;
     };
     let function = db.function_body(InFile::new(file_id, callback_mode.function_id));
-    function.clauses.iter().any(|(_, clause)| {
+    function.clauses().any(|(_, clause)| {
         let body = &clause.body;
         let is_state_functions =
             |expr| atom_name(body, expr).is_some_and(|name| name == *known::state_functions);

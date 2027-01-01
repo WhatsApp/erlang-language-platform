@@ -55,16 +55,50 @@ pub fn assists(
     let ctx = AssistContext::new(db, config, range, context_diagnostics, user_input);
     let mut acc = Assists::new(&ctx, resolve);
     handlers::all().iter().for_each(|handler| {
-        handler(&mut acc, &ctx);
+        handler.handler()(&mut acc, &ctx);
     });
     acc.finish()
 }
 
+pub fn assists_for_diagnostic(
+    db: &RootDatabase,
+    config: &AssistConfig,
+    resolve: AssistResolveStrategy,
+    range: FileRange,
+    diagnostic: &AssistContextDiagnostic,
+) -> Vec<Assist> {
+    let mut handlers = handlers::for_diagnostic(&diagnostic.code).peekable();
+    if handlers.peek().is_none() {
+        return Vec::new();
+    }
+    let ctx = AssistContext::new(db, config, range, std::slice::from_ref(diagnostic), None);
+    let mut acc = Assists::new(&ctx, resolve);
+    for handler in handlers {
+        handler(&mut acc, &ctx);
+    }
+    acc.finish()
+}
+
 mod handlers {
+    use elp_ide_db::assists::AssistContextDiagnosticCode;
+
     use crate::AssistContext;
     use crate::Assists;
 
     pub(crate) type Handler = fn(&mut Assists, &AssistContext) -> Option<()>;
+
+    pub(crate) enum HandlerEntry {
+        General(Handler),
+        Diagnostic(&'static [AssistContextDiagnosticCode], Handler),
+    }
+
+    impl HandlerEntry {
+        pub(crate) fn handler(&self) -> Handler {
+            match self {
+                HandlerEntry::General(handler) | HandlerEntry::Diagnostic(_, handler) => *handler,
+            }
+        }
+    }
 
     mod add_doc;
     mod add_format;
@@ -84,28 +118,49 @@ mod handlers {
     mod inline_function;
     mod inline_local_variable;
 
-    pub(crate) fn all() -> &'static [Handler] {
+    pub(crate) fn all() -> &'static [HandlerEntry] {
+        use HandlerEntry::Diagnostic;
+        use HandlerEntry::General;
+
         &[
             // These affect the order of display in the UI
-            add_doc::add_doc,
-            add_format::add_format,
-            add_impl::add_impl,
-            add_spec::add_spec,
-            bump_variables::bump_variables,
-            case_to_function_clauses::case_to_function_clauses,
-            create_function::create_function,
-            delete_function::delete_function,
-            export_function::export_function,
-            export_type::export_type,
+            General(add_doc::add_doc),
+            General(add_format::add_format),
+            General(add_impl::add_impl),
+            General(add_spec::add_spec),
+            General(bump_variables::bump_variables),
+            General(case_to_function_clauses::case_to_function_clauses),
+            Diagnostic(
+                &[AssistContextDiagnosticCode::UndefinedFunction],
+                create_function::create_function,
+            ),
+            Diagnostic(
+                &[AssistContextDiagnosticCode::UnusedFunction],
+                delete_function::delete_function,
+            ),
+            General(export_function::export_function),
+            General(export_type::export_type),
             // Put extract variable before extract function, so it is
             // easier to access, as it is used more frequently
-            extract_variable::extract_variable,
-            extract_function::extract_function,
-            flip_sep::flip_sep,
-            ignore_variable::ignore_variable,
-            implement_behaviour::implement_behaviour,
-            inline_function::inline_function,
-            inline_local_variable::inline_local_variable,
+            General(extract_variable::extract_variable),
+            General(extract_function::extract_function),
+            General(flip_sep::flip_sep),
+            Diagnostic(
+                &[AssistContextDiagnosticCode::UnusedVariable],
+                ignore_variable::ignore_variable,
+            ),
+            General(implement_behaviour::implement_behaviour),
+            General(inline_function::inline_function),
+            General(inline_local_variable::inline_local_variable),
         ]
+    }
+
+    pub(crate) fn for_diagnostic(
+        code: &AssistContextDiagnosticCode,
+    ) -> impl Iterator<Item = Handler> + '_ {
+        all().iter().filter_map(move |entry| match entry {
+            HandlerEntry::Diagnostic(codes, handler) if codes.contains(code) => Some(*handler),
+            _ => None,
+        })
     }
 }

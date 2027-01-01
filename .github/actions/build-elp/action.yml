@@ -1,0 +1,100 @@
+name: 'Build ELP'
+description: 'Set up the toolchains and Erlang/OTP, then build eqWAlizer and a release ELP binary'
+inputs:
+  os:
+    description: 'linux, macos or windows'
+    required: true
+  target:
+    description: 'Rust target triple'
+    required: true
+  otp-version:
+    description: 'Erlang/OTP version to build against'
+    required: true
+
+runs:
+  using: composite
+  steps:
+  - name: Set up GraalVM
+    uses: graalvm/setup-graalvm@v1
+    with:
+      # 17.0.12 is the last Oracle GraalVM for JDK 17 under the GFTC;
+      # asking for '17' resolves to it with a warning.
+      java-version: '17.0.12'
+      distribution: 'graalvm'
+      github-token: ${{ github.token }}
+  - name: Set up SBT
+    uses: sbt/setup-sbt@v1
+    with:
+      sbt-runner-version: 1.10.10
+  - name: Set up rust toolchain
+    uses: dtolnay/rust-toolchain@stable
+    with:
+      target: ${{ inputs.target }}
+      components: rustfmt
+  - name: Set up cross-compiler
+    if: inputs.target == 'aarch64-unknown-linux-gnu'
+    run: |
+      sudo apt-get update
+      sudo apt-get install -y crossbuild-essential-arm64
+    shell: bash
+  # The arm64 runner image (since ~2026-05-31) reports ImageOS=ubuntu22-arm64,
+  # which erlef/setup-beam's OS map does not recognise (it only knows ubuntu22 /
+  # ubuntu24, with the arch chosen separately). Override it back to the
+  # recognised value so setup-beam fetches the arm64 OTP build as it did before.
+  - name: Work around setup-beam ImageOS mapping on arm runner
+    if: inputs.target == 'aarch64-unknown-linux-gnu'
+    run: echo "ImageOS=ubuntu22" >> "$GITHUB_ENV"
+    shell: bash
+  - id: setup-erlang
+    uses: ./.github/actions/setup-erlang
+    with:
+      os: ${{ inputs.os }}
+      otp-version: ${{ inputs.otp-version }}
+  - name: Assemble eqwalizer.jar (No Windows)
+    if: inputs.os != 'windows'
+    working-directory: eqwalizer/eqwalizer
+    run: "sbt assembly"
+    shell: bash
+  - name: Assemble eqwalizer.jar (Windows Only)
+    if: inputs.os == 'windows'
+    working-directory: eqwalizer\eqwalizer
+    run: "sbt assembly"
+    shell: bash
+  - name: Assemble eqwalizer binary (No Windows)
+    if: inputs.os != 'windows'
+    working-directory: eqwalizer/eqwalizer
+    run: 'native-image -H:IncludeResources=application.conf --no-server --no-fallback -jar target/scala-3.6.4/eqwalizer.jar eqwalizer'
+    shell: bash
+  - name: Assemble eqwalizer binary (Windows Only)
+    if: inputs.os == 'windows'
+    working-directory: eqwalizer\eqwalizer
+    run: 'native-image -H:IncludeResources=application.conf --no-server --no-fallback -jar target\scala-3.6.4\eqwalizer.jar eqwalizer'
+    shell: pwsh
+  - name: Configure Environment (No Windows)
+    if: inputs.os != 'windows'
+    run: |
+      echo "EQWALIZER_DIR=${{ github.workspace }}/eqwalizer/eqwalizer" >> $GITHUB_ENV
+      echo "ELP_EQWALIZER_PATH=${{ github.workspace }}/eqwalizer/eqwalizer/eqwalizer" >> $GITHUB_ENV
+    shell: bash
+  - name: Configure Environment (Windows Only)
+    if: inputs.os == 'windows'
+    run: |
+      echo "EQWALIZER_DIR=${{ github.workspace }}\eqwalizer\eqwalizer" >> $env:GITHUB_ENV
+      echo "ELP_EQWALIZER_PATH=${{ github.workspace }}\eqwalizer\eqwalizer\eqwalizer.exe" >> $env:GITHUB_ENV
+    shell: pwsh
+  - name: Build elp (No Windows)
+    if: inputs.os != 'windows'
+    run: 'cargo build --release  --target ${{ inputs.target }} --config target.aarch64-unknown-linux-gnu.linker=\"aarch64-linux-gnu-gcc\"'
+    shell: bash
+  - name: Build elp (Windows Only)
+    if: inputs.os == 'windows'
+    run: 'cargo build --release --target ${{ inputs.target }} --no-default-features'
+    shell: pwsh
+  - name: Add elp to path (No Windows)
+    if: inputs.os != 'windows'
+    run: 'echo "$GITHUB_WORKSPACE/target/${{ inputs.target}}/release" >> $GITHUB_PATH'
+    shell: bash
+  - name: Add elp to path (Windows Only)
+    if: inputs.os == 'windows'
+    run: '"$env:GITHUB_WORKSPACE\target\${{ inputs.target }}\release" | Out-File -FilePath "$env:GITHUB_PATH" -Append'
+    shell: pwsh
