@@ -12,6 +12,7 @@ license.workspace = true
 anyhow.workspace = true
 dashmap.workspace = true
 dissimilar.workspace = true
+dunce.workspace = true
 eetf.workspace = true
 elp_project_model.workspace = true
 elp_syntax.workspace = true
@@ -26,6 +27,9 @@ smallvec.workspace = true
 stdx.workspace = true
 url.workspace = true
 vfs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

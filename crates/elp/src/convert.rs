@@ -43,6 +43,7 @@ pub fn abs_path(uri: &lsp_types::Uri) -> Result<AbsPathBuf> {
     let path = uri
         .to_file_path()
         .map_err(|()| anyhow!("URI '{uri}' is not a file"))?;
+
     Ok(AbsPathBuf::assert_utf8(path))
 }
 
@@ -389,4 +390,9 @@ pub fn extract_arc_fix(
         });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
 }
